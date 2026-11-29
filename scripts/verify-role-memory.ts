@@ -104,6 +104,23 @@ try {
     await Promise.all([remoteWithoutRole.server.connect(lx),legacy.connect(ly)]);
     try{assert((await call(legacy,'memory_directory')).r.isError,'remote legacy account cannot fall back to human memory');}finally{await legacy.close();await remoteWithoutRole.close();}
     const bounded=(await call(memory,'memory_search',{query:'knowledge',contextBudgetBytes:2048},'chat-a')).data;assert.equal(Buffer.byteLength(JSON.stringify({results:bounded.results})),bounded.contextBudget.used);assert(bounded.contextBudget.used<=2048);
+    const wireOnly=await graph.saveMemory('Unique wirebudgetmarker for the recall receipt.',{
+        domain:await graph.memoryOwners.domain({kind:'agent',id:a.roleId}),
+        tags:['wirebudgetmarker'],
+    });
+    const unbounded=(await call(memory,'memory_search',{query:'wirebudgetmarker',tags:['wirebudgetmarker']},'chat-a')).data;
+    assert.deepEqual(unbounded.results.map((result:{id:string})=>result.id),[wireOnly.id]);
+    const filler=await graph.getNodeById(wireOnly.id,{trackAccess:false});
+    await graph.editMemory(wireOnly.id,{expectedUpdatedAt:filler!.updatedAt,reason:'Synthetic budget boundary',
+        content:filler!.content+' x'.repeat(Math.max(1,Math.floor((2049-unbounded.contextBudget.used)/2))+1),
+    });
+    const tight=(await call(memory,'memory_search',{query:'wirebudgetmarker',tags:['wirebudgetmarker'],contextBudgetBytes:2048},'chat-a')).data;
+    assert.deepEqual(tight.results,[]);
+    assert(tight.contextBudget.omitted.some((entry:{memoryId:string})=>entry.memoryId===wireOnly.id));
+    const db=(graph as any).db;
+    const receipt=await db.get('SELECT result_ids FROM memory_recalls WHERE id=?',[tight.recallId]);
+    assert.deepEqual(JSON.parse(receipt.result_ids),[]);
+    assert.equal((await db.get("SELECT COUNT(*) n FROM memory_action_log WHERE action='memory_read' AND json_extract(reason,'$.recallId')=?",[tight.recallId])).n,0);
     console.log('PASS owner isolation, independent copies and explicit human management');
     // Codex uses _meta.threadId, including on a shared transport with an old
     // fixed installation label. The same textual ID in OpenCode is distinct.

@@ -15,36 +15,65 @@ export interface RecallBudget {
   omitted:Array<{memoryId:string;reason:'over_budget'|'result_limit'}>;
   appliesTo:'JSON.stringify({results})';
 }
-/** Ownership and provenance are added at the service boundary. Account for
- * their actual wire bytes without truncating a knowledge unit. */
-export function assemblePresentedRecall<T extends {id:string}>(entries:T[],budget?:RecallBudget) {
-  if(!budget)return {results:entries};
-  const results:T[]=[],omitted=[...budget.omitted];
-  let used=Buffer.byteLength(JSON.stringify({results:[]}),'utf8');
-  for(const entry of entries){
-    const added=Buffer.byteLength(JSON.stringify(entry),'utf8')+(results.length?1:0);
-    if(used+added>budget.limit)omitted.push({memoryId:entry.id,reason:'over_budget'});
-    else{results.push(entry);used+=added;}
-  }
-  return {results,contextBudget:{...budget,used,selected:results.length,omitted}};
-}
 export function validateContextBudget(budget:unknown): asserts budget is number|undefined {
   if(budget!==undefined&&(!Number.isInteger(budget)||Number(budget)<32||Number(budget)>2000000))
     throw new MindPondError('invalid_input','contextBudgetBytes must be an integer from 32 to 2000000',{field:'contextBudgetBytes',nextAction:'Choose a byte budget for complete result records; this is not an exact tokenizer count.'});
 }
-export function assembleRecall(results:SearchResult[],limit:number,maxRecords=500) {
-  validateContextBudget(limit);
+function rankedUnique(results:SearchResult[]) {
   const unique=new Map<string,SearchResult>();
-  for(const r of results) {const old=unique.get(r.node.id);if(!old||r.score>old.score)unique.set(r.node.id,r);}
-  const ordered=[...unique.values()].sort((a,b)=>a.rerankScore!==undefined&&b.rerankScore!==undefined?b.rerankScore-a.rerankScore||b.score-a.score:
-    a.rerankScore!==undefined?-1:b.rerankScore!==undefined?1:b.score-a.score||a.depth-b.depth||a.node.id.localeCompare(b.node.id));
-  const selected:SearchResult[]=[],omitted:RecallBudget['omitted']=[];
-  let used=Buffer.byteLength(JSON.stringify({results:[]}),'utf8');
-  for(const r of ordered) {
-    const added=Buffer.byteLength(JSON.stringify(recallEntry(r)),'utf8')+(selected.length?1:0);
-    if(selected.length>=maxRecords)omitted.push({memoryId:r.node.id,reason:'result_limit'});
-    else if(used+added>limit)omitted.push({memoryId:r.node.id,reason:'over_budget'});
-    else {selected.push(r);used+=added;}
+  for(const result of results) {
+    const previous=unique.get(result.node.id);
+    if(!previous||result.score>previous.score) unique.set(result.node.id,result);
   }
-  return {results:selected,contextBudget:{unit:'utf8_bytes',limit,used,candidates:unique.size,selected:selected.length,omitted,appliesTo:'JSON.stringify({results})'} as RecallBudget};
+  return [...unique.values()].sort((a,b)=>a.rerankScore!==undefined&&b.rerankScore!==undefined?b.rerankScore-a.rerankScore||b.score-a.score:
+    a.rerankScore!==undefined?-1:b.rerankScore!==undefined?1:b.score-a.score||a.depth-b.depth||a.node.id.localeCompare(b.node.id));
+}
+
+function recallBudget(limit:number,candidates:number,maxRecords:number) {
+  validateContextBudget(limit);
+  const budget:RecallBudget={unit:'utf8_bytes',limit,used:Buffer.byteLength(JSON.stringify({results:[]})),candidates,
+    selected:0,omitted:[],appliesTo:'JSON.stringify({results})'};
+  return {
+    budget,
+    reachedLimit(memoryId:string) {
+      if(budget.selected<maxRecords) return false;
+      budget.omitted.push({memoryId,reason:'result_limit'});
+      return true;
+    },
+    fits(memoryId:string,entry:unknown) {
+      const added=Buffer.byteLength(JSON.stringify(entry),'utf8')+(budget.selected?1:0);
+      if(budget.used+added>limit) {
+        budget.omitted.push({memoryId,reason:'over_budget'});
+        return false;
+      }
+      budget.used+=added;
+      budget.selected++;
+      return true;
+    },
+  };
+}
+
+export function assembleRecall(results:SearchResult[],limit:number,maxRecords=500) {
+  const ordered=rankedUnique(results);
+  const {budget,reachedLimit,fits}=recallBudget(limit,ordered.length,maxRecords);
+  const selected=ordered.filter(result=>!reachedLimit(result.node.id)&&fits(result.node.id,recallEntry(result)));
+  return {results:selected,contextBudget:budget};
+}
+
+/** Pack final wire entries and keep the matching source records for audit. */
+export async function assemblePresentedRecall<T>(
+  candidates:SearchResult[],limit:number|undefined,maxRecords:number,present:(result:SearchResult)=>Promise<T>,
+) {
+  const ordered=limit===undefined?candidates:rankedUnique(candidates);
+  const meter=limit===undefined?undefined:recallBudget(limit,ordered.length,maxRecords);
+  const selected:SearchResult[]=[],results:T[]=[];
+  for(const result of ordered) {
+    if(meter?.reachedLimit(result.node.id)) continue;
+    if(!meter&&selected.length>=maxRecords) break;
+    const entry=await present(result);
+    if(meter&&!meter.fits(result.node.id,entry)) continue;
+    selected.push(result);
+    results.push(entry);
+  }
+  return {selected,results,contextBudget:meter?.budget};
 }

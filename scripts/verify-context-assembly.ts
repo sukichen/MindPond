@@ -32,5 +32,15 @@ try {
   await assert.rejects(g.recall({nodeId:small.id,contextBudgetBytes:NaN}),/contextBudgetBytes/);
   assert.equal((await g.recallFeedbackSummary()).recalls,1,'invalid budgets do not create receipts');
   const tiny=await g.recall({query:'proxy',embedding:vector,contextBudgetBytes:32});assert.deepEqual(tiny.results,[]);assert(tiny.contextBudget!.omitted.length>0);
+  const decorated=await g.recallPresented({query:'proxy',embedding:vector,contextBudgetBytes:2500,limit:1,minScore:0},
+    hit=>Promise.resolve({...recallEntry(hit),provenance:'x'.repeat(hit.node.id===small.id?3000:200)}));
+  assert.deepEqual(decorated.results.map(entry=>entry.id),[different.id],'presentation bytes must be applied before consuming the one result slot');
+  assert.equal(decorated.contextBudget!.used,Buffer.byteLength(JSON.stringify({results:decorated.results})));
+  const decoratedReceipt=JSON.parse((await (g as any).db.get('SELECT result_ids FROM memory_recalls WHERE id=?',[decorated.recallId])).result_ids);
+  assert.deepEqual(decoratedReceipt.map((r:{id:string})=>r.id),[different.id]);
+  await assert.rejects(g.reportRecallFeedback({recallId:decorated.recallId,decisions:[{memoryId:small.id,disposition:'used'}]}),/returned by this recall/);
+  const previous=await g.recallFeedbackSummary();
+  await assert.rejects(g.recallPresented({nodeId:different.id},hit=>Promise.resolve(recallEntry(hit)),async()=>{throw new Error('changed grant');}),/changed grant/);
+  assert.deepEqual(await g.recallFeedbackSummary(),previous);
   console.log('PASS whole-unit context budget, canonical dedup, honest omissions, selected-only versioned receipts and atomic feedback');
 } finally {await g.close();await fs.rm(temp,{recursive:true,force:true});}

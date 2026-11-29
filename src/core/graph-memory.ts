@@ -19,7 +19,7 @@ import { MemoryWorkflow } from './memory-workflow.js';
 import { initializeTextIndex, trigramExpression } from './text-index.js';
 import { PriorityQueue } from './priority-queue.js';
 import { DEFAULT_DIMENSION_CONFIGURATION, LEGACY_DIMENSION_CONFIGURATION, validateDimensionConfiguration, migrateDimensionPresentation, dimensionPolicy, type DimensionConfiguration } from './dimension-config.js';
-import { assembleRecall, recallEntry, validateContextBudget, type RecallBudget } from './context-assembly.js';
+import { assembleRecall, assemblePresentedRecall, recallEntry, validateContextBudget, type RecallBudget } from './context-assembly.js';
 /**
  * Graph Memory — canonical bodies, independent space memberships, and ripple.
  *
@@ -4415,13 +4415,33 @@ export class GraphMemory {
 
   /** Search plus a durable, privacy-preserving recall receipt for host feedback. */
   async recall(query: MemoryQuery & { runId?: string; hostId?: string }): Promise<RecallResult> {
+    const {candidates,resultLimit}=await this.recallCandidates(query);
+    const assembled=query.contextBudgetBytes===undefined?undefined:assembleRecall(candidates,query.contextBudgetBytes,resultLimit);
+    const results=assembled?.results??candidates.slice(0,resultLimit);
+    const recallId=await this.recordRecall(query,results);
+    return {recallId,results,retrieval:candidates.retrieval,...(assembled?{contextBudget:assembled.contextBudget}:{})};
+  }
+
+  async recallPresented<T>(
+    query:MemoryQuery & {runId?:string; hostId?:string},
+    present:(result:SearchResult)=>Promise<T>,
+    authorize?:()=>Promise<void>,
+  ) {
+    const {candidates,resultLimit}=await this.recallCandidates(query);
+    const {selected,results,contextBudget}=await assemblePresentedRecall(candidates,query.contextBudgetBytes,resultLimit,present);
+    const recallId=await this.recordRecall(query,selected,authorize);
+    return {recallId,results,retrieval:candidates.retrieval,...(contextBudget?{contextBudget}:{})};
+  }
+
+  private async recallCandidates(query:MemoryQuery) {
     validateContextBudget(query.contextBudgetBytes);
     if(query.candidateLimit!==undefined && (!Number.isInteger(query.candidateLimit)||query.candidateLimit<1||query.candidateLimit>500))throw new MindPondError('invalid_input','candidateLimit requires 1–500');
     const resultLimit=Math.min(500,Math.max(1,Math.floor(query.limit??20)));
     const exploration=query.candidateLimit??(query.contextBudgetBytes===undefined?resultLimit:Math.max(resultLimit,40));
-    const candidates = await this.search({...query,limit:exploration});
-    const assembled = query.contextBudgetBytes === undefined ? undefined : assembleRecall(candidates,query.contextBudgetBytes,resultLimit);
-    const results = assembled?.results ?? candidates.slice(0,resultLimit);
+    return {candidates:await this.search({...query,limit:exploration}),resultLimit};
+  }
+
+  private async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>) {
     const recallId = crypto.randomUUID();
     const resultIds = results.map(result => ({ id: result.node.id, score: result.score, depth: result.depth,
       updatedAt:result.node.updatedAt,contentHash:digest(result.node.content) }));
@@ -4430,7 +4450,8 @@ export class GraphMemory {
       sessionId: query.sessionId ?? null, spaceId: query.spaceId ?? null, memoryType: query.memoryType ?? null,
       maxDepth: query.maxDepth ?? null, minScore: query.minScore ?? null,
     })).digest('hex');
-    await this.withWriteLock(async () => {
+    await this.growthWrite(async () => {
+      await authorize?.();
       await this.db!.run(
         'INSERT INTO memory_recalls(id,run_id,host_id,query_hash,result_ids,created_at) VALUES (?,?,?,?,?,?)',
         [recallId, query.runId ?? null, query.hostId ?? null, queryHash, stableJSON(resultIds), Date.now()]
@@ -4446,7 +4467,7 @@ export class GraphMemory {
         }) });
       }
     });
-    return { recallId, results, retrieval:candidates.retrieval, ...(assembled?{contextBudget:assembled.contextBudget}:{}) };
+    return recallId;
   }
 
   /** Idempotent host feedback. A conflicting re-write is rejected so an agent
@@ -4611,17 +4632,16 @@ export class GraphMemory {
   }
 
   async recallFeedbackSummary(): Promise<RecallFeedbackSummary> {
-    const recalls = await this.db!.get<{ count: number }>('SELECT COUNT(*) AS count FROM memory_recalls');
-    const receipts = await this.db!.all<Array<{ result_ids: string }>>('SELECT result_ids FROM memory_recalls');
-    const rows = await this.db!.all<Array<{ disposition: RecallDisposition; count: number }>>('SELECT disposition, COUNT(*) AS count FROM memory_recall_feedback GROUP BY disposition');
-    const decisions: Record<RecallDisposition, number> = { used: 0, rejected: 0, unassessed: 0 };
-    for (const row of rows) decisions[row.disposition] = row.count;
-    const returned = receipts.reduce((total, receipt) => {
-      try { return total + (JSON.parse(receipt.result_ids) as unknown[]).length; }
-      catch { throw new Error('Invalid persisted recall result ids'); }
-    }, 0);
+    const counts = await this.db!.get<{recalls:number;returned:number;decisions:string}>(`
+      SELECT COUNT(*) AS recalls, COALESCE(SUM(json_array_length(result_ids)),0) AS returned,
+        (SELECT json_group_object(disposition,total) FROM (
+          SELECT disposition,COUNT(*) AS total FROM memory_recall_feedback GROUP BY disposition
+        )) AS decisions
+      FROM memory_recalls`);
+    const {recalls,returned}=counts!;
+    const decisions:Record<RecallDisposition,number> = {used:0,rejected:0,unassessed:0,...JSON.parse(counts!.decisions)};
     const reported = decisions.used + decisions.rejected + decisions.unassessed;
-    return { recalls: recalls?.count ?? 0, returned, decisions, unreported: Math.max(0, returned - reported) };
+    return { recalls, returned, decisions, unreported: Math.max(0, returned - reported) };
   }
 
   /** Apply the same privacy/state eligibility to every retrieval channel.
