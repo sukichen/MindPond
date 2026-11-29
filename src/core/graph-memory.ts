@@ -4668,17 +4668,11 @@ export class GraphMemory {
     return true;
   }
 
-  /** Scope-aware seed filtering.  The vector index is keyed by canonical
-   * bodies, so membership predicates are resolved in SQLite before candidates
-   * become entry points. */
-  private async eligibleNodeIds(nodeIds: string[], query: MemoryQuery): Promise<Set<string>> {
-    if (!this.db || nodeIds.length === 0) return new Set();
+  /** Eligibility shared by every ranked seed channel. SQL refers to the canonical node as n. */
+  private seedScope(query: MemoryQuery) {
     const domains = this.queryDomains(query);
-    if (!query.operatorAll && !domains.length) return new Set();
-    // JSON table parameters avoid both the SQLite variable limit and one query
-    // per 500 indexed rows. Resolve eligibility before any channel cuts to top K.
-    const clauses = ["n.id IN (SELECT value FROM json_each(?))"];
-    const params: string[] = [JSON.stringify(nodeIds)];
+    const clauses: string[] = [];
+    const params: string[] = [];
     if (!query.operatorAll) {
       clauses.push(`(n.domain_kind,n.domain_id) IN (SELECT json_extract(value,'$.kind'),json_extract(value,'$.id') FROM json_each(?))`,
         "(n.domain_kind!='session' OR EXISTS (SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused')))");
@@ -4716,7 +4710,16 @@ export class GraphMemory {
       params.push(JSON.stringify([query.memoryType].flat()));
     }
     clauses.push(`EXISTS (SELECT 1 FROM memory_memberships m WHERE ${placement.join(' AND ')})`);
-    const rows = await this.db.all<Array<{id:string}>>(`SELECT n.id FROM nodes n WHERE ${clauses.join(' AND ')}`, params);
+    return {where: clauses.join(' AND '), params};
+  }
+
+  private async eligibleNodeIds(nodeIds: string[], query: MemoryQuery): Promise<Set<string>> {
+    if (!this.db || !nodeIds.length) return new Set();
+    const scope = this.seedScope(query);
+    const rows = await this.db.all<Array<{id:string}>>(
+      `SELECT n.id FROM json_each(?) candidate CROSS JOIN nodes n ON n.id=candidate.value WHERE ${scope.where}`,
+      [JSON.stringify(nodeIds), ...scope.params],
+    );
     return new Set(rows.map(row => row.id));
   }
 
@@ -4989,44 +4992,49 @@ export class GraphMemory {
     const params = discriminative.flatMap(t => [`%${escapeLike(t)}%`, `%${escapeLike(t)}%`]);
     const expression=this.textIndexReady?trigramExpression(discriminative):undefined;
     const scored: { node: MemoryNode; score: number }[] = [];
+    const scope = this.seedScope(query);
+    const textFilter = expression ? 'AND n.rowid IN (SELECT rowid FROM memory_text WHERE memory_text MATCH ?)'
+      : conditions ? `AND (${conditions})` : '';
+    const sql = `SELECT n.rowid AS search_rowid, ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n
+      WHERE n.rowid > ? ${textFilter} AND ${scope.where} ORDER BY n.rowid LIMIT 256`;
+    const filters = [...(expression ? [expression] : params), ...scope.params];
+    const tokenWeight = (token:string) => token.length >= 3 ? 1 : token.length === 2 ? .8 : .2;
+    const maxScore = queryTokens.reduce((sum, token) => sum + tokenWeight(token), 0);
     let cursor = 0;
     for (;;) {
-      const allRows = await this.db.all<any[]>(`SELECT rowid AS search_rowid, ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE rowid > ? ${expression ? 'AND rowid IN (SELECT rowid FROM memory_text WHERE memory_text MATCH ?)' : conditions ? `AND (${conditions})` : ''} ORDER BY rowid LIMIT 256`, [cursor, ...(expression?[expression]:params)]);
+      const allRows = await this.db.all<Array<NodeRow & {search_rowid:number}>>(sql, [cursor, ...filters]);
       if (!allRows.length) break;
       cursor = allRows.at(-1)!.search_rowid;
-      const eligible = await this.eligibleNodeIds(allRows.map(row => row.id), query);
       for (const row of allRows) {
-      if (!eligible.has(row.id)) continue;
-      const content = (row.content || '').toLowerCase();
-      const tags = (row.tags || '[]').toLowerCase();
-      const searchable = content + ' ' + tags;
+        const content = (row.content || '').toLowerCase();
+        const tags = (row.tags || '[]').toLowerCase();
+        const searchable = content + ' ' + tags;
 
-      let hitScore = 0;
-      for (const token of queryTokens) {
-        if (searchable.includes(token)) {
-          // Longer tokens are more discriminative;
-          // unigrams (single CJK chars) are very common and add little signal
-          hitScore += token.length >= 3 ? 1.0 : token.length === 2 ? 0.8 : 0.2;
+        let hitScore = 0;
+        for (const token of queryTokens) {
+          if (searchable.includes(token)) {
+            // Longer tokens are more discriminative;
+            // unigrams (single CJK chars) are very common and add little signal
+            hitScore += tokenWeight(token);
+          }
+        }
+
+        if (hitScore > 0) {
+          const node = this.rowToNode(row);
+          if (!this.matchesNodeScope(node, query)) continue;
+
+          // Normalize score: hits / max possible
+          const normalizedScore = hitScore / maxScore;
+
+          // Boost by importance (1-10 → 0.9-1.1 multiplier)
+          const importanceBoost = 0.9 + (node.importance / 10) * 0.2;
+
+          // Length, punctuation and author role do not establish knowledge value.
+          // Rich procedures and useful open questions deserve the same entrances.
+          const score = normalizedScore * importanceBoost;
+          if (score >= (query.minScore ?? this.DEFAULT_MIN_SCORE)) scored.push({ node, score });
         }
       }
-
-      if (hitScore > 0) {
-        const node = this.rowToNode(row);
-        if (!this.matchesNodeScope(node, query)) continue;
-
-        // Normalize score: hits / max possible
-        const maxScore = queryTokens.reduce((sum, t) => sum + (t.length >= 3 ? 1.0 : t.length === 2 ? 0.8 : 0.2), 0);
-        const normalizedScore = hitScore / maxScore;
-
-        // Boost by importance (1-10 → 0.9-1.1 multiplier)
-        const importanceBoost = 0.9 + (node.importance / 10) * 0.2;
-
-        // Length, punctuation and author role do not establish knowledge value.
-        // Rich procedures and useful open questions deserve the same entrances.
-        const score = normalizedScore * importanceBoost;
-        if (score >= (query.minScore ?? this.DEFAULT_MIN_SCORE)) scored.push({ node, score });
-      }
-    }
 
       // Keep only the best candidates between pages; no complete bodies are
       // retained for discarded hits, regardless of the collection's size.
