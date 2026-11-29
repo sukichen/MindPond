@@ -383,13 +383,6 @@ interface NodeRow {
   superseded_by: string | null;
 }
 
-/**
- * Node columns without the embedding BLOB.
- * Search/read paths (hybrid/ANN/ngram/BFS/connections) never consume the
- * 768-dim vector, so they select only these columns and skip the decode.
- * Paths that need the vector (loadIndex, backfill, createNode) read the
- * embedding column explicitly.
- */
 function storedDomain(row: Pick<NodeRow,'domain_kind'|'domain_id'|'session_id'>): MemoryDomainRef {
   return {
     kind: (row.domain_kind || (row.session_id ? 'session' : 'personal')) as MemoryDomainRef['kind'],
@@ -397,6 +390,13 @@ function storedDomain(row: Pick<NodeRow,'domain_kind'|'domain_id'|'session_id'>)
   };
 }
 
+/**
+ * Node columns without the embedding BLOB.
+ * Search/read paths (hybrid/ANN/ngram/BFS/connections) never consume the
+ * 768-dim vector, so they select only these columns and skip the decode.
+ * Paths that need the vector (loadIndex, backfill, createNode) read the
+ * embedding column explicitly.
+ */
 const NODE_COLUMNS_NO_EMBEDDING =
   'id, dimension, primary_dimension, dimensions, layer, content, importance, tags, verified, source, domain_kind, domain_id, session_id, created_at, updated_at, access_count, superseded_by';
 
@@ -4762,16 +4762,12 @@ export class GraphMemory {
       try {const hits=await work();states.push({channel,status:effective()||hits.length?'available':'unavailable'});return hits;}
       catch(error){states.push({channel,status:'failed',code:'retrieval_channel_failed'});logger.debug(`Retrieval channel ${channel} failed`,getErrorMessage(error));return [];}
     };
+    const vectorEnabled=getEmbeddingService().status().state!=='disabled'||!!query.embedding?.length;
+    if(selection.id==='legacy' && query.vectorAlgorithm && !vectorEnabled)
+      diagnostic.profile.algorithm={requested:query.vectorAlgorithm,actual:'unavailable',fallbackReason:'vector_channel_disabled'};
     const [main,text,zh]=await Promise.all([
-      run('body-vector',getEmbeddingService().status().state!=='disabled'||!!query.embedding?.length,()=>selection.id!=='legacy'||!!query.embedding?.length || getEmbeddingService().status().state==='ready',async()=>{
-        if(selection.id==='legacy'){
-          const hits=await this.annSearch(queryText,query,limit);
-          if(query.vectorAlgorithm==='hnsw'){
-            const index=await this.approximateIndexes.get(this.vectorIndex)?.index;
-            diagnostic.profile!.algorithm=index?.status();if(index?.status().fallbackReason)diagnostic.degraded=true;
-          }
-          return hits;
-        }
+      run('body-vector',vectorEnabled,()=>selection.id!=='legacy'||!!query.embedding?.length || getEmbeddingService().status().state==='ready',async()=>{
+        if(selection.id==='legacy') return this.annSearch(queryText,query,limit,diagnostic);
         if(query.embedding?.length)throw new MindPondError('invalid_input','Precomputed vectors require a matching profile identity; use a text query');
         profileHits=await this.profileSearch(selection.id,queryText,query,limit);
         diagnostic.profile!.algorithm=profileHits.algorithm;diagnostic.profile!.runtime=profileHits.runtime;
@@ -4900,7 +4896,8 @@ export class GraphMemory {
   private async annSearch(
     queryText: string,
     query: MemoryQuery,
-    limit: number
+    limit: number,
+    diagnostic: RetrievalDiagnostics
   ): Promise<{ node: MemoryNode; score: number }[]> {
     if (!this.db) return [];
 
@@ -4909,8 +4906,20 @@ export class GraphMemory {
       embedding = await getEmbeddingService().generateEmbedding(queryText);
     }
 
-    if (!embedding.length) return [];
-    return this.searchVectorIndex(this.vectorIndex, embedding, query, limit);
+    if (!embedding.length) {
+      if (query.vectorAlgorithm)
+        diagnostic.profile!.algorithm={requested:query.vectorAlgorithm,actual:'unavailable',fallbackReason:'query_embedding_unavailable'};
+      return [];
+    }
+    const hits=await this.searchVectorIndex(this.vectorIndex, embedding, query, limit);
+    if (query.vectorAlgorithm==='hnsw') {
+      const index=await this.approximateIndexes.get(this.vectorIndex)?.index;
+      diagnostic.profile!.algorithm=index?.status();
+      if(index?.status().fallbackReason) diagnostic.degraded=true;
+    } else if (query.vectorAlgorithm==='exact') {
+      diagnostic.profile!.algorithm={requested:'exact',actual:'exact'};
+    }
+    return hits;
   }
 
   private async searchVectorIndex(index:VectorIndex, embedding:number[], query:MemoryQuery, limit:number) {

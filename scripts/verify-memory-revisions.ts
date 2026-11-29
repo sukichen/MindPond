@@ -34,6 +34,13 @@ try {
   const semantic=(embedding:number[],filters={})=>g.search({query:'qzxv',embedding,useAnchors:false,maxDepth:0,...filters});
   assert((await semantic(editedVector)).some(hit=>hit.node.id===n.id && hit.node.content.startsWith('Development proxy')));
   assert(!(await semantic(vector)).some(hit=>hit.node.id===n.id),'the old vector must stop matching after editing');
+  for(const vectorAlgorithm of ['exact','hnsw']){
+    const hits=await semantic(editedVector,{vectorAlgorithm});
+    const algorithm=hits.retrieval?.profile?.algorithm as {requested:string;actual:string};
+    assert.equal(algorithm.requested,vectorAlgorithm);
+    assert(['exact',vectorAlgorithm].includes(algorithm.actual));
+    assert(hits.some(hit=>hit.node.id===n.id));
+  }
   const changed=await get(n.id),undo=await g.restoreMemoryEdit(n.id,{revisionId:first.revisionId,expectedUpdatedAt:changed.updatedAt,reason:'port observation was for another checkout',context:personal});
   assert((await semantic(vector)).some(hit=>hit.node.id===n.id && hit.node.content===original));
   assert(!(await semantic(editedVector)).some(hit=>hit.node.id===n.id),'undo must remove the edited vector');
