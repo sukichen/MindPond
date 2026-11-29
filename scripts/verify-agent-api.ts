@@ -10,7 +10,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-api-check-'));
 const env = { ...process.env, MEMORY_DB_PATH: path.join(dir, 'pond.db'), MEMORY_PORT: '0',
-  MEMORY_HOST: '127.0.0.1', MEMORY_API_KEY: 'workbench-test-key', EMBEDDING_ZH_ENABLED: 'false' };
+  EMBEDDING_MODEL_DIR:path.join(dir,'missing-models'), MEMORY_HOST: '127.0.0.1', MEMORY_API_KEY: 'workbench-test-key', EMBEDDING_ZH_ENABLED: 'false' };
 const http = spawn(process.execPath, ['dist/server.js'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 let output = ''; http.stderr.on('data', () => {});
 const client = new Client({ name: 'api-parity-test', version: '1' });
@@ -45,7 +45,12 @@ try {
     assert(!result.isError, JSON.stringify(result)); return JSON.parse(result.content[0].text);
   };
   const hp=await api('/api/memory/retrieval/profiles'),mp=await tool('memory_retrieval_profiles',{});const {ok:_httpEnvelope,...portableProfiles}=hp;assert.deepEqual(mp,portableProfiles);
-  const profiled=await tool('memory_search',{query:'7903',retrievalProfile:'legacy',vectorAlgorithm:'hnsw',spaceId:'P'});assert.equal(profiled.retrieval.profile.selected,'legacy');assert(profiled.retrieval.profile.algorithm.actual==='hnsw'||profiled.retrieval.profile.algorithm.actual==='exact');
+  const profiled=await tool('memory_search',{query:'7903',retrievalProfile:'legacy',vectorAlgorithm:'hnsw',spaceId:'P'});
+  assert.equal(profiled.retrieval.profile.selected,'legacy');
+  assert.equal(profiled.retrieval.profile.algorithm.requested,'hnsw');
+  assert.equal(profiled.retrieval.profile.algorithm.actual,'unavailable');
+  assert(['query_embedding_unavailable','vector_channel_disabled'].includes(profiled.retrieval.profile.algorithm.fallbackReason));
+  assert(profiled.results.some((hit:{id:string})=>hit.id===a.id),'text recall still finds the port without a model');
   const request = { query: '7903', spaceId: 'P', memoryType: 'config', maxDepth: 2, minScore: .3, limit: 10 };
   const httpPolicy = await api('/api/memory/save-policy'), mcpPolicy = await tool('memory_save_policy', {});
   assert.deepEqual(mcpPolicy.policy, httpPolicy.policy);

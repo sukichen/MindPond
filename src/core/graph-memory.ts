@@ -383,6 +383,13 @@ interface NodeRow {
   superseded_by: string | null;
 }
 
+function storedDomain(row: Pick<NodeRow,'domain_kind'|'domain_id'|'session_id'>): MemoryDomainRef {
+  return {
+    kind: (row.domain_kind || (row.session_id ? 'session' : 'personal')) as MemoryDomainRef['kind'],
+    id: row.domain_id || row.session_id || 'default',
+  };
+}
+
 /**
  * Node columns without the embedding BLOB.
  * Search/read paths (hybrid/ANN/ngram/BFS/connections) never consume the
@@ -1309,7 +1316,7 @@ export class GraphMemory {
       const rebuilt = new VectorIndex();
       // Read every embedding in bounded pages. Old knowledge must not silently
       // disappear when a collection grows beyond 10k records.
-      const indexColumns = `${NODE_COLUMNS_NO_EMBEDDING.replace('content,', 'substr(content,1,200) AS content,')}, embedding`;
+      const indexColumns = 'id, layer, domain_kind, domain_id, session_id, superseded_by, embedding';
       const expectedDims = getEmbeddingService()['dimensions'] ?? 384;
       let cursor = 0, loaded = 0, skippedDims = 0;
       for (;;) {
@@ -1323,7 +1330,7 @@ export class GraphMemory {
             const embedding = this.bufferToVector(row.embedding);
             if (!embedding.length) continue;
             if (embedding.length !== expectedDims) { skippedDims++; continue; }
-            indexed.push({id: row.id, vector: embedding, metadata: this.indexMetadata(this.rowToNode(row))});
+            indexed.push({id: row.id, vector: embedding, metadata: this.indexMetadata({layer:row.layer ?? 'L1', domain:storedDomain(row), supersededBy:row.superseded_by ?? undefined})});
           } catch { /* malformed vectors remain available through text retrieval */ }
         }
         rebuilt.addBatch(indexed);
@@ -1368,13 +1375,8 @@ export class GraphMemory {
     if (this.indexGeneration === next - 1) this.indexGeneration = next;
   }
 
-  private indexMetadata(node: MemoryNode): VectorItem['metadata'] {
-    return {
-      dimensions:node.dimensions, kind:node.kind,
-      dimension: node.dimension, layer: node.layer, domain: node.domain, sessionId: node.sessionId,
-      tags: node.tags, supersededBy: node.supersededBy,
-      content: node.content.slice(0, 200), importance: node.importance,
-    };
+  private indexMetadata(node: Pick<MemoryNode,'layer'|'domain'|'supersededBy'>): VectorItem['metadata'] {
+    return { layer: node.layer, domain: node.domain, supersededBy: node.supersededBy };
   }
 
   private refreshIndexedNode(node: MemoryNode): void {
@@ -1842,11 +1844,10 @@ export class GraphMemory {
         await this.logAction({ action: 'node_created', nodeId: id, reason: JSON.stringify({ action: 'memory_save', domain, contextualAssociations: resolved.length }) });
         await this.db!.run("UPDATE memory_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'index_generation'");
         const generation = Number((await this.db!.get<{value:string}>("SELECT value FROM memory_meta WHERE key='index_generation'"))?.value);
-        const indexNode = this.rowToNode((await this.db!.get<NodeRow>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE id=?`, [id]))!);
         await hooks.saved?.(id);
         await this.db!.exec('COMMIT');
-        if (embedding.length) this.vectorIndex.add({id, vector: embedding, metadata: this.indexMetadata(indexNode)});
-        if (zhEmbedding.length) this.zhVectorIndex?.add({id, vector: zhEmbedding, metadata: this.indexMetadata(indexNode)});
+        if (embedding.length) this.vectorIndex.add({id, vector: embedding, metadata: this.indexMetadata({layer:'L1',domain})});
+        if (zhEmbedding.length) this.zhVectorIndex?.add({id, vector: zhEmbedding});
         // Keep the exact generation committed by this transaction. A write
         // from another process after COMMIT must still trigger a reload.
         if (indexWasCurrent) this.indexGeneration = generation;
@@ -3976,12 +3977,12 @@ export class GraphMemory {
       if (nodes.length < 2) continue;
       nodes.sort((a, b) => (b.importance - a.importance) || (b.accessCount - a.accessCount) || (b.createdAt - a.createdAt));
       const keep = nodes[0];
-      const keepVec = items.find(i => i.id === keep.id)?.vector;
+      const keepVec = this.vectorIndex.get(keep.id)?.vector;
       // Similarity is not transitive. A≈B and B≈C does not justify merging A
       // and C, so only return candidates that individually clear the keeper
       // threshold for an explicit caller-approved merge.
       const duplicates = nodes.slice(1).map(node => {
-        const vec = items.find(i => i.id === node.id)?.vector;
+        const vec = this.vectorIndex.get(node.id)?.vector;
         const similarity = keepVec && vec ? cosineSimilarity(keepVec, vec) : 0;
         return { node, similarity };
       }).filter(candidate => candidate.similarity >= threshold);
@@ -4667,33 +4668,59 @@ export class GraphMemory {
     return true;
   }
 
-  /** Scope-aware seed filtering.  The vector index is keyed by canonical
-   * bodies, so membership predicates are resolved in SQLite before candidates
-   * become entry points. */
-  private async eligibleNodeIds(nodeIds: string[], query: MemoryQuery): Promise<Set<string>> {
-    if (!this.db || nodeIds.length === 0) return new Set();
-    if(nodeIds.length>500){const all=new Set<string>();for(let i=0;i<nodeIds.length;i+=500)for(const id of await this.eligibleNodeIds(nodeIds.slice(i,i+500),query))all.add(id);return all;}
-    const clauses = ['active = 1', `memory_id IN (${nodeIds.map(() => '?').join(',')})`];
-    const params: unknown[] = [...nodeIds];
+  /** Eligibility shared by every ranked seed channel. SQL refers to the canonical node as n. */
+  private seedScope(query: MemoryQuery) {
     const domains = this.queryDomains(query);
-    // No readable domains is an empty result, never an invalid SQL predicate
-    // or a reason to fall back to the human domain.
-    if (!query.operatorAll && !domains.length) return new Set();
-    if(!query.operatorAll)clauses.push('EXISTS (SELECT 1 FROM nodes dn LEFT JOIN memory_domains dd ON dd.kind=dn.domain_kind AND dd.id=dn.domain_id WHERE dn.id=memory_memberships.memory_id AND (' +
-      domains.map(() => '(dn.domain_kind=? AND dn.domain_id=? AND (dn.domain_kind != \'session\' OR dd.status IN (\'active\',\'paused\')))').join(' OR ') + '))');
-    if(!query.operatorAll)for (const domain of domains) params.push(domain.kind, domain.id);
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (!query.operatorAll) {
+      clauses.push(`(n.domain_kind,n.domain_id) IN (SELECT json_extract(value,'$.kind'),json_extract(value,'$.id') FROM json_each(?))`,
+        "(n.domain_kind!='session' OR EXISTS (SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused')))");
+      params.push(JSON.stringify(domains));
+    }
+    if (!query.includeSuperseded) clauses.push('n.superseded_by IS NULL');
+    if (!query.includeL0) clauses.push("COALESCE(n.layer,'L1')!='L0'");
+    if (query.eventOnly) clauses.push("(n.dimension='event' OR n.layer='L0')");
+    const dimensions = query.dimension && [query.dimension].flat();
+    if (!query.includeEvents && !query.includeL0 && !dimensions?.includes('event'))
+      clauses.push("n.dimension!='event'");
+    if (dimensions) {
+      clauses.push(`EXISTS (SELECT 1 FROM json_each(
+        CASE WHEN json_valid(n.dimensions) AND json_array_length(n.dimensions)>0 AND n.dimension!='event'
+          THEN n.dimensions ELSE json_array(n.dimension) END)
+        WHERE value IN (SELECT value FROM json_each(?)))`);
+      params.push(JSON.stringify(dimensions));
+    }
+    if (query.layer) {
+      clauses.push("COALESCE(n.layer,'L1') IN (SELECT value FROM json_each(?))");
+      params.push(JSON.stringify([query.layer].flat()));
+    }
+    if (query.tags?.length) {
+      clauses.push(`EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(n.tags) THEN n.tags ELSE '[]' END)
+        WHERE value IN (SELECT value FROM json_each(?)))`);
+      params.push(JSON.stringify(query.tags));
+    }
+    const placement = ['m.memory_id=n.id', 'm.active=1'];
     if (query.spaceId) {
-      const spaces = Array.isArray(query.spaceId) ? query.spaceId : [query.spaceId];
-      clauses.push(`space_id IN (${spaces.map(() => '?').join(',')})`);
-      params.push(...spaces);
+      placement.push('m.space_id IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify([query.spaceId].flat()));
     }
     if (query.memoryType) {
-      const types = Array.isArray(query.memoryType) ? query.memoryType : [query.memoryType];
-      clauses.push(`memory_type IN (${types.map(() => '?').join(',')})`);
-      params.push(...types);
+      placement.push('m.memory_type IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify([query.memoryType].flat()));
     }
-    const rows = await this.db.all<any>(`SELECT DISTINCT memory_id FROM memory_memberships WHERE ${clauses.join(' AND ')}`, params);
-    return new Set(rows.map((row: any) => row.memory_id));
+    clauses.push(`EXISTS (SELECT 1 FROM memory_memberships m WHERE ${placement.join(' AND ')})`);
+    return {where: clauses.join(' AND '), params};
+  }
+
+  private async eligibleNodeIds(nodeIds: string[], query: MemoryQuery): Promise<Set<string>> {
+    if (!this.db || !nodeIds.length) return new Set();
+    const scope = this.seedScope(query);
+    const rows = await this.db.all<Array<{id:string}>>(
+      `SELECT n.id FROM json_each(?) candidate CROSS JOIN nodes n ON n.id=candidate.value WHERE ${scope.where}`,
+      [JSON.stringify(nodeIds), ...scope.params],
+    );
+    return new Set(rows.map(row => row.id));
   }
 
   /**
@@ -4705,10 +4732,14 @@ export class GraphMemory {
     if (results.length < 2) return;
     const DUP_THRESHOLD = 0.92;
     for (let i = 0; i < results.length; i++) {
-      const a = this.vectorIndex.get(results[i].node.id)?.vector;
+      const source = results[i].node;
+      if (source.supersededBy || source.layer === 'L0') continue;
+      const a = this.vectorIndex.get(source.id)?.vector;
       if (!a) continue;
       for (let j = i + 1; j < results.length; j++) {
-        const b = this.vectorIndex.get(results[j].node.id)?.vector;
+        const target = results[j].node;
+        if (target.supersededBy || target.layer === 'L0' || !sameDomain(source.domain,target.domain)) continue;
+        const b = this.vectorIndex.get(target.id)?.vector;
         if (!b) continue;
         const sim = cosineSimilarity(a, b);
         if (sim >= DUP_THRESHOLD) {
@@ -4734,16 +4765,12 @@ export class GraphMemory {
       try {const hits=await work();states.push({channel,status:effective()||hits.length?'available':'unavailable'});return hits;}
       catch(error){states.push({channel,status:'failed',code:'retrieval_channel_failed'});logger.debug(`Retrieval channel ${channel} failed`,getErrorMessage(error));return [];}
     };
+    const vectorEnabled=getEmbeddingService().status().state!=='disabled'||!!query.embedding?.length;
+    if(selection.id==='legacy' && query.vectorAlgorithm && !vectorEnabled)
+      diagnostic.profile.algorithm={requested:query.vectorAlgorithm,actual:'unavailable',fallbackReason:'vector_channel_disabled'};
     const [main,text,zh]=await Promise.all([
-      run('body-vector',getEmbeddingService().status().state!=='disabled'||!!query.embedding?.length,()=>selection.id!=='legacy'||!!query.embedding?.length || getEmbeddingService().status().state==='ready',async()=>{
-        if(selection.id==='legacy'){
-          const hits=await this.annSearch(queryText,query,limit);
-          if(query.vectorAlgorithm==='hnsw'){
-            const index=await this.approximateIndexes.get(this.vectorIndex)?.index;
-            diagnostic.profile!.algorithm=index?.status();if(index?.status().fallbackReason)diagnostic.degraded=true;
-          }
-          return hits;
-        }
+      run('body-vector',vectorEnabled,()=>selection.id!=='legacy'||!!query.embedding?.length || getEmbeddingService().status().state==='ready',async()=>{
+        if(selection.id==='legacy') return this.annSearch(queryText,query,limit,diagnostic);
         if(query.embedding?.length)throw new MindPondError('invalid_input','Precomputed vectors require a matching profile identity; use a text query');
         profileHits=await this.profileSearch(selection.id,queryText,query,limit);
         diagnostic.profile!.algorithm=profileHits.algorithm;diagnostic.profile!.runtime=profileHits.runtime;
@@ -4815,9 +4842,9 @@ export class GraphMemory {
 
   private async profileSearch(profileId:string,text:string,query:MemoryQuery,limit:number){
     const eligible=await this.eligibleNodeIds(await this.profileRetrieval.ownerIds(profileId),query);
-    const rows=await this.anchors.candidates();
+    const rows=query.useAnchors===false ? [] : await this.anchors.candidates();
     const scoped=rows.filter(row=>eligible.has(row.memory_id)&&this.matchesMembershipScope({active:true,spaceId:row.space_id,memoryType:row.memory_type} as MemoryMembership,query));
-    const hits=await this.profileRetrieval.search(profileId,text,eligible,new Set(query.useAnchors===false?[]:scoped.map(row=>row.id)),limit,query.vectorAlgorithm);
+    const hits=await this.profileRetrieval.search(profileId,text,eligible,new Set(scoped.map(row=>row.id)),limit,query.vectorAlgorithm);
     const best=new Map<string,{score:number;version:string|undefined}>();
     for(const hit of hits.body)if(hit.score>(best.get(hit.ownerId)?.score??-1))best.set(hit.ownerId,{score:hit.score,version:hit.version});
     const ids=[...best].sort((a,b)=>b[1].score-a[1].score).slice(0,limit).map(([id])=>id);
@@ -4828,7 +4855,7 @@ export class GraphMemory {
       body.sort((a,b)=>b.score-a.score);
     }
     const anchors:Array<{memoryId:string;spaceId:string;memoryType:string;match:AnchorMatch}>=[];
-    const latest=await this.anchors.candidates();
+    const latest=hits.anchors.length ? await this.anchors.candidates() : [];
     const byId=new Map(latest.filter(row=>eligible.has(row.memory_id)&&this.matchesMembershipScope({active:true,spaceId:row.space_id,memoryType:row.memory_type} as MemoryMembership,query)).map(row=>[row.id,row]));
     for(const hit of hits.anchors){const row=byId.get(hit.ownerId);if(row&&row.content_hash===hit.version)anchors.push({memoryId:row.memory_id,spaceId:row.space_id,memoryType:row.memory_type,match:{id:row.id,text:row.text,channel:'anchor-profile',similarity:hit.score}});}
     return {body,anchors,algorithm:hits.algorithm,runtime:hits.runtime};
@@ -4844,38 +4871,13 @@ export class GraphMemory {
     query: MemoryQuery,
     limit: number
   ): Promise<{ node: MemoryNode; score: number }[]> {
-    if (!this.db || !this.zhVectorIndex || this.zhVectorIndex.getAll().length === 0) return [];
+    if (!this.db || !this.zhVectorIndex || this.zhVectorIndex.size === 0) return [];
     if (!isChineseText(queryText)) return [];
 
     const embedding = await getZhEmbeddingService().generateEmbedding(queryText);
     if (embedding.length === 0) return [];
 
-    const eligible = await this.eligibleNodeIds(this.zhVectorIndex.getAll().map(item => item.id), query);
-
-    const results = query.vectorAlgorithm==='hnsw'?await this.approximateSearch(this.zhVectorIndex,embedding,eligible,limit):this.zhVectorIndex.search(embedding, {
-      topK: limit,
-      minScore: this.DEFAULT_MIN_SCORE,
-      filterKey: this.queryScopeCacheKey(query) + crypto.createHash('sha1').update([...eligible].sort().join(',')).digest('hex'),
-      filter: item => eligible.has(item.id),
-    });
-    if (results.length === 0) return [];
-
-    const placeholders = results.map(() => '?').join(',');
-    const rows = await this.db.all<any>(
-      `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE id IN (${placeholders})`,
-      results.map(r => r.id)
-    );
-    const nodesById = new Map<string, MemoryNode>(rows.map((r: NodeRow) => [r.id, this.rowToNode(r)]));
-
-    const nodes: { node: MemoryNode; score: number }[] = [];
-    for (const r of results) {
-      const node = nodesById.get(r.id);
-      if (!node) continue;
-      if (!eligible.has(node.id)) continue;
-      if (!this.matchesNodeScope(node, query)) continue;
-      nodes.push({ node, score: r.score });
-    }
-    return nodes;
+    return this.searchVectorIndex(this.zhVectorIndex, embedding, query, limit);
   }
 
   private async approximateSearch(index:VectorIndex,query:number[],eligible:Set<string>,limit:number){
@@ -4897,7 +4899,8 @@ export class GraphMemory {
   private async annSearch(
     queryText: string,
     query: MemoryQuery,
-    limit: number
+    limit: number,
+    diagnostic: RetrievalDiagnostics
   ): Promise<{ node: MemoryNode; score: number }[]> {
     if (!this.db) return [];
 
@@ -4906,20 +4909,38 @@ export class GraphMemory {
       embedding = await getEmbeddingService().generateEmbedding(queryText);
     }
 
-    const eligible = await this.eligibleNodeIds(this.vectorIndex.getAll().map(item => item.id), query);
-    const results = query.vectorAlgorithm==='hnsw'?await this.approximateSearch(this.vectorIndex,embedding,new Set([...eligible].filter(id=>this.indexMetadataMatchesQuery(this.vectorIndex.get(id)?.metadata,query))),limit):this.vectorIndex.search(embedding, {
-      topK: limit,
-      minScore: this.DEFAULT_MIN_SCORE,
-      filterKey: this.queryScopeCacheKey(query) + crypto.createHash('sha1').update([...eligible].sort().join(',')).digest('hex'),
-      filter: (item) => eligible.has(item.id) && this.indexMetadataMatchesQuery(item.metadata, query),
-    });
+    if (!embedding.length) {
+      if (query.vectorAlgorithm)
+        diagnostic.profile!.algorithm={requested:query.vectorAlgorithm,actual:'unavailable',fallbackReason:'query_embedding_unavailable'};
+      return [];
+    }
+    const hits=await this.searchVectorIndex(this.vectorIndex, embedding, query, limit);
+    if (query.vectorAlgorithm==='hnsw') {
+      const index=await this.approximateIndexes.get(this.vectorIndex)?.index;
+      diagnostic.profile!.algorithm=index?.status();
+      if(index?.status().fallbackReason) diagnostic.degraded=true;
+    } else if (query.vectorAlgorithm==='exact') {
+      diagnostic.profile!.algorithm={requested:'exact',actual:'exact'};
+    }
+    return hits;
+  }
+
+  private async searchVectorIndex(index:VectorIndex, embedding:number[], query:MemoryQuery, limit:number) {
+    const eligible = await this.eligibleNodeIds(index.getAll().map(item => item.id), query);
+    const results = query.vectorAlgorithm === 'hnsw'
+      ? await this.approximateSearch(index, embedding, eligible, limit)
+      : index.search(embedding, {
+          topK: limit, minScore: this.DEFAULT_MIN_SCORE,
+          filterKey: crypto.createHash('sha256').update(JSON.stringify([...eligible].sort())).digest('hex'),
+          filter: item => eligible.has(item.id),
+        });
     if (results.length === 0) return [];
 
     // Batch-fetch all candidates in one query instead of one getNodeById
     // round-trip per candidate (which also bumped access_count on every
     // search). ANN distance order is preserved by iterating `results`.
     const placeholders = results.map(() => '?').join(',');
-    const rows = await this.db.all<any>(
+    const rows = await this.db!.all<NodeRow[]>(
       `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE id IN (${placeholders})`,
       results.map(r => r.id)
     );
@@ -4971,44 +4992,49 @@ export class GraphMemory {
     const params = discriminative.flatMap(t => [`%${escapeLike(t)}%`, `%${escapeLike(t)}%`]);
     const expression=this.textIndexReady?trigramExpression(discriminative):undefined;
     const scored: { node: MemoryNode; score: number }[] = [];
+    const scope = this.seedScope(query);
+    const textFilter = expression ? 'AND n.rowid IN (SELECT rowid FROM memory_text WHERE memory_text MATCH ?)'
+      : conditions ? `AND (${conditions})` : '';
+    const sql = `SELECT n.rowid AS search_rowid, ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n
+      WHERE n.rowid > ? ${textFilter} AND ${scope.where} ORDER BY n.rowid LIMIT 256`;
+    const filters = [...(expression ? [expression] : params), ...scope.params];
+    const tokenWeight = (token:string) => token.length >= 3 ? 1 : token.length === 2 ? .8 : .2;
+    const maxScore = queryTokens.reduce((sum, token) => sum + tokenWeight(token), 0);
     let cursor = 0;
     for (;;) {
-      const allRows = await this.db.all<any[]>(`SELECT rowid AS search_rowid, ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE rowid > ? ${expression ? 'AND rowid IN (SELECT rowid FROM memory_text WHERE memory_text MATCH ?)' : conditions ? `AND (${conditions})` : ''} ORDER BY rowid LIMIT 256`, [cursor, ...(expression?[expression]:params)]);
+      const allRows = await this.db.all<Array<NodeRow & {search_rowid:number}>>(sql, [cursor, ...filters]);
       if (!allRows.length) break;
       cursor = allRows.at(-1)!.search_rowid;
-      const eligible = await this.eligibleNodeIds(allRows.map(row => row.id), query);
       for (const row of allRows) {
-      if (!eligible.has(row.id)) continue;
-      const content = (row.content || '').toLowerCase();
-      const tags = (row.tags || '[]').toLowerCase();
-      const searchable = content + ' ' + tags;
+        const content = (row.content || '').toLowerCase();
+        const tags = (row.tags || '[]').toLowerCase();
+        const searchable = content + ' ' + tags;
 
-      let hitScore = 0;
-      for (const token of queryTokens) {
-        if (searchable.includes(token)) {
-          // Longer tokens are more discriminative;
-          // unigrams (single CJK chars) are very common and add little signal
-          hitScore += token.length >= 3 ? 1.0 : token.length === 2 ? 0.8 : 0.2;
+        let hitScore = 0;
+        for (const token of queryTokens) {
+          if (searchable.includes(token)) {
+            // Longer tokens are more discriminative;
+            // unigrams (single CJK chars) are very common and add little signal
+            hitScore += tokenWeight(token);
+          }
+        }
+
+        if (hitScore > 0) {
+          const node = this.rowToNode(row);
+          if (!this.matchesNodeScope(node, query)) continue;
+
+          // Normalize score: hits / max possible
+          const normalizedScore = hitScore / maxScore;
+
+          // Boost by importance (1-10 → 0.9-1.1 multiplier)
+          const importanceBoost = 0.9 + (node.importance / 10) * 0.2;
+
+          // Length, punctuation and author role do not establish knowledge value.
+          // Rich procedures and useful open questions deserve the same entrances.
+          const score = normalizedScore * importanceBoost;
+          if (score >= (query.minScore ?? this.DEFAULT_MIN_SCORE)) scored.push({ node, score });
         }
       }
-
-      if (hitScore > 0) {
-        const node = this.rowToNode(row);
-        if (!this.matchesNodeScope(node, query)) continue;
-
-        // Normalize score: hits / max possible
-        const maxScore = queryTokens.reduce((sum, t) => sum + (t.length >= 3 ? 1.0 : t.length === 2 ? 0.8 : 0.2), 0);
-        const normalizedScore = hitScore / maxScore;
-
-        // Boost by importance (1-10 → 0.9-1.1 multiplier)
-        const importanceBoost = 0.9 + (node.importance / 10) * 0.2;
-
-        // Length, punctuation and author role do not establish knowledge value.
-        // Rich procedures and useful open questions deserve the same entrances.
-        const score = normalizedScore * importanceBoost;
-        if (score >= (query.minScore ?? this.DEFAULT_MIN_SCORE)) scored.push({ node, score });
-      }
-    }
 
       // Keep only the best candidates between pages; no complete bodies are
       // retained for discarded hits, regardless of the collection's size.
@@ -5017,29 +5043,6 @@ export class GraphMemory {
     }
     scored.sort((a, b) => b.score - a.score);
     return scored.slice(0, limit);
-  }
-
-  private queryScopeCacheKey(query: MemoryQuery): string {
-    return JSON.stringify({
-      operatorAll:!!query.operatorAll,dimension: query.dimension, layer: query.layer, includeL0: !!query.includeL0,includeEvents:!!query.includeEvents,eventOnly:!!query.eventOnly,
-      includeSuperseded: !!query.includeSuperseded, tags: query.tags?.slice().sort(), sessionId: query.sessionId,
-      domains: this.queryDomains(query),
-      spaceId: query.spaceId, memoryType: query.memoryType,
-    });
-  }
-
-  private indexMetadataMatchesQuery(metadata: VectorItem['metadata'] | undefined, query: MemoryQuery): boolean {
-    if (!metadata) return false;
-    const node = {
-      dimensions:metadata.dimensions as KnowledgeDimension[]|undefined,kind:metadata.kind as MemoryNode['kind'],
-      id: '', dimension: metadata.dimension as Dimension, layer: metadata.layer as MemoryLayer,
-      content: '', embedding: [], importance: 0, tags: Array.isArray(metadata.tags) ? metadata.tags : [],
-      domain: metadata.domain ?? {kind:'personal',id:'default'},
-      sessionId: typeof metadata.sessionId === 'string' ? metadata.sessionId : undefined,
-      createdAt: 0, updatedAt: 0, accessCount: 0,
-      supersededBy: typeof metadata.supersededBy === 'string' ? metadata.supersededBy : undefined,
-    } satisfies MemoryNode;
-    return this.matchesNodeScope(node, query);
   }
 
   /**
@@ -5429,7 +5432,7 @@ export class GraphMemory {
       tags: safeParse(row.tags, []),
       verified: row.verified === 1,
       source: row.source || undefined,
-      domain: { kind: (row.domain_kind || (row.session_id ? 'session' : 'personal')) as MemoryDomainRef['kind'], id: row.domain_id || row.session_id || 'default' },
+      domain: storedDomain(row),
       sessionId: row.session_id || undefined,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
