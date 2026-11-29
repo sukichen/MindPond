@@ -4,7 +4,7 @@ import {releaseInfo} from './core/release-info.js';
 import {memoryMcpEndpoint,roleConnectionDownload} from './integrations/office-connection.js';
 import {createOwnerMemoryServer,ROLE_MEMORY_INSTRUCTIONS} from './role-memory-service.js';
 import {officeWorkbench} from './integrations/office-workbench.js';
-import { assemblePresentedRecall, recallEntry } from './core/context-assembly.js';
+import { recallEntry } from './core/context-assembly.js';
 import { authorizeOrganizationAccess } from './core/organization-access.js';
 import { normalizeDomain } from './core/domain.js';
 import { hostOperations, capabilities } from './core/host-contract.js';
@@ -393,7 +393,7 @@ app.post('/api/memory/search', async (req, res) => {
       readCtx = { sessionId, domains };
     }
     const ownerContext=await humanOwnerFilter(req,req.body);
-    const recall = await graphMemory.recall({
+    const recall = await graphMemory.recallPresented({
       query, retrievalProfile, vectorAlgorithm, reranker,
       ...(!CONTEXT_SECRET||req.trusted?.operator?{operatorAll:!ownerContext}:{}),
       limit: typeof limit === 'number' ? limit : 10,
@@ -406,15 +406,8 @@ app.post('/api/memory/search', async (req, res) => {
       minScore,
       maxDepth,
       candidateLimit, queries, includeL0, includeEvents, useAnchors, sourceContext, runId, hostId, contextBudgetBytes,
-    });
-    // Results carry node.id — caller uses them to fill related[] on subsequent save.
-    // nearDuplicates flags in-set redundancy (cosine ≥ 0.92) — caller may clean
-    // up via POST /api/memory/delete or /api/memory/dedupe/resolve.
-    ok(res, {
-      recallId: recall.recallId,
-      retrieval:recall.retrieval,
-      ...assemblePresentedRecall(await Promise.all(recall.results.map(async r=>({...recallEntry(r),...await graphMemory.memoryOwners.present(r.node)}))),recall.contextBudget),
-    });
+    }, async result=>({...recallEntry(result),...await graphMemory.memoryOwners.present(result.node)}));
+    ok(res, recall);
   } catch (err) {
     failErr(res, err);
   }

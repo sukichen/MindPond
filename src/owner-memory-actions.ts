@@ -25,7 +25,7 @@ interface Options {
   authorizeIncidentAssociations:(id:string,o:Actor,g:Guard)=>Promise<void>;
   assertWritable:(actor:Actor,target:MemoryOwner,nodeId?:string)=>Promise<void>;
   writeTarget:(o:Actor,officeId?:string)=>MemoryOwner;operatorAll:(o:Actor)=>boolean;stageHost:(o:Actor)=>string;
-  write:any;related:z.ZodType;recallOptions:any;search:(a:any,o:Actor)=>Promise<any>;instructions:string;
+  write:any;related:z.ZodType;recallOptions:any;search:(a:any,o:Actor,guard:()=>Promise<void>)=>Promise<any>;instructions:string;
 }
 export function registerOwnerMemoryActions(api:Options){
   const {graph,tool,operations,execute,context,get,associationHooks,authorizeIncidentAssociations}=api;
@@ -83,7 +83,7 @@ export function registerOwnerMemoryActions(api:Options){
   action('memory_trace','Trace authorized source scenes without turning provenance edges into ripple associations.',{nodeId:id,maxDepth:z.number().int().min(0).max(5).optional(),limit:page.limit},async(a,o)=>{
     await get(a.nodeId,o);return graph.traceMemory(a.nodeId,await context(o),a.maxDepth,a.limit);
   });
-  action('memory_event_search','Search preserved authorized source scenes; does not capture transcripts and does not propagate from events.',{...scope,...api.recallOptions,query:z.string().min(1).max(10000)},async(a,o)=>api.search({...a,eventOnly:true,includeEvents:true,includeL0:true,maxDepth:0},o));
+  action('memory_event_search','Search preserved authorized source scenes; does not capture transcripts and does not propagate from events.',{...scope,...api.recallOptions,query:z.string().min(1).max(10000)},async(a,o,guard)=>api.search({...a,eventOnly:true,includeEvents:true,includeL0:true,maxDepth:0},o,guard));
   action('memory_history','Read authorized action history and revision summaries. Full snapshots require includeContent:true.',{nodeId:id,before:z.number().int().min(1).optional(),limit:page.limit,includeContent:z.boolean().optional()},async(a,o)=>graph.memoryHistory(a.nodeId,await nodeContext(a.nodeId,o),a.before,a.limit,a.includeContent));
   action('memory_edit_history','Read immutable before/after snapshots of authorized manual edits.',{nodeId:id,limit:page.limit},async(a,o)=>graph.memoryEditHistory(a.nodeId,await nodeContext(a.nodeId,o),a.limit));
   action('memory_edit_restore','Undo an unchanged authorized edit as a new revision. Current locks, memberships and topology are rechecked.',{nodeId:id,revisionId:id,expectedUpdatedAt:z.number().int(),reason},async(a,o,g)=>{

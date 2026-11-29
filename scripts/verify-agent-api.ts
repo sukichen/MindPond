@@ -65,6 +65,17 @@ try {
   assert(mcp.results.every((h: any, i: number) => Math.abs(h.score - web.results[i].score) < 1e-5));
   assert.deepEqual(mcp.results.map((h: any) => h.associationPath), web.results.map((h: any) => h.associationPath));
   assert(web.results.some((h: any) => h.id === b.id && h.depth === 1));
+  const singleSearch={...request,maxDepth:0,limit:1};
+  const presented=await api('/api/memory/search',singleSearch);
+  assert.deepEqual(presented.results.map((result:{id:string})=>result.id),[a.id]);
+  const bytes=Buffer.byteLength(JSON.stringify({results:presented.results}));
+  const tight=await api('/api/memory/search',{...singleSearch,contextBudgetBytes:bytes-1});
+  assert.deepEqual(tight.results,[]);
+  assert(tight.contextBudget.omitted.some((entry:{memoryId:string})=>entry.memoryId===a.id));
+  const omittedFeedback=await fetch(base+'/api/memory/recall-feedback',{method:'POST',
+    headers:{'Content-Type':'application/json','x-api-key':env.MEMORY_API_KEY},
+    body:JSON.stringify({recallId:tight.recallId,decisions:[{memoryId:a.id,disposition:'used'}]})});
+  assert.equal(omittedFeedback.status,400,'an undelivered HTTP result cannot receive adoption feedback');
   const broken = await client.callTool({ name: 'memory_save', arguments: { content: '不应落库', related: [{ memoryId: a.id, score: .9 }] } });
   assert(broken.isError);
   const saved = await tool('memory_save', { content: '配置完成后验证代理健康检查。', memberships: [{ spaceId: 'P', memoryType: 'config' }],

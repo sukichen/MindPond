@@ -7,7 +7,6 @@ import {hostChatIdentity} from './integrations/host-correlation.js';
 /** Independent memory MCP. No office tools, workspace selector or model-chosen identity. */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import {assemblePresentedRecall} from './core/context-assembly.js';
 import { createHash } from 'node:crypto';
 import type { GraphMemory } from './core/graph-memory.js';
 import type { TrustedCallContext } from './core/trust.js';
@@ -148,7 +147,15 @@ export function createOwnerMemoryServer(graph: GraphMemory, options: {
             await hooks.authorizeAssociation(edge.memoryA!.id,edge.memoryB!.id);
     }
     const recallOptions=layeredRecallShape;
-    async function search(a: any, owner: MemoryActor) { const {officeId,task,...query}=a;const result = await graph.recall({ ...query,query:a.query??task, hostId: owner.kind + ':' + owner.id, limit: a.limit ?? 8, contextBudgetBytes: a.contextBudgetBytes ?? 12000, ...await context(owner,officeId),...(delegation.operatorAll(owner)&&!officeId?{operatorAll:true}:{}) }); return { owner, recallId: result.recallId, retrieval:result.retrieval, ...assemblePresentedRecall(await Promise.all(result.results.map(async (r) => ({ ...r, node: undefined, ...await graph.memoryOwners.present(r.node) }))),result.contextBudget) }; }
+    async function search(a: Record<string,any>, owner: MemoryActor, guard:()=>Promise<void>) {
+        const {officeId,task,...query}=a;
+        const recall=await graph.recallPresented({
+            ...query,query:a.query??task,hostId:owner.kind+':'+owner.id,limit:a.limit??8,
+            contextBudgetBytes:a.contextBudgetBytes??12000,...await context(owner,officeId),
+            ...(delegation.operatorAll(owner)&&!officeId?{operatorAll:true}:{}),
+        },async ({node,...result})=>({...result,...await graph.memoryOwners.present(node)}),guard);
+        return {owner,...recall};
+    }
     tool('memory_identity', 'Verify the configured connection/chat: unbound human or approved role, binding and current offices.', {}, async (_a,o)=>{const offices=await access(o).offices(),clone=o.kind==='agent'?await graph.roleClones.describe(o.id):null;return {pondId:await graph.pondIdentity(),owner:o,...(o.kind==='agent'?{role:await graph.memoryOwners.role(o.id),...(clone?.lineage||clone?.returns.packages?{clone}:{}),delegation:await graph.roleMemoryPermissions.get(o.id)}:{}),offices:offices.slice(0,20).map(({seats,...office})=>office),officeCount:offices.length,notice:o.kind==='user'?'This identified connection/chat is unbound. Human access includes human, role and office knowledge. Default saves are human-owned.':'Default access includes this role and current permitted offices. If delegation.readOthers is enabled, use memory_roles then memory_role_action with an explicit targetRoleId; organizeOthers is required for changes. Identity and default save ownership never change.'};});
     tool('memory_clone','Review immutable returned private knowledge from your clones, without access to their live private memories. reports lists packages; pass cloneId to focus on one clone. get defaults to the oldest memory awaiting decision in that scope; pin reportId/sourceId on continuation; part=metadata pages complete sources/anchors/graph evidence. No pending items returns done. acknowledge confirms summary-only packages; all item decisions acknowledge automatically. Verify sources and read all pages, save selected improvements with normal own-role Memory tools, then review with reportId,sourceId,note,decision=accepted,targetId,expectedTargetVersion (memory updatedAt), or skipped. Decisions are attributed receipts, not proof of correctness. Dispatch/revoke is human-only; scripts use office_clone.',cloneMemoryShape,(a,o,g)=>graph.roleClones.memory(a,o,g));
     tool('memory_roles','List other roles whose private knowledge the human has allowed you to inspect. No messages, scripts, office knowledge or role continuity is granted.',{afterId:id.optional(),limit:z.number().int().min(1).max(50).optional()},async(a,o)=>graph.roleMemoryPermissions.directory(o,a.afterId,a.limit));
