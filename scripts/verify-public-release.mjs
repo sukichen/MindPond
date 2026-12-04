@@ -7,10 +7,13 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const policy = JSON.parse(fs.readFileSync(path.join(root, 'scripts/release-policy.json'), 'utf8'));
 const fixtureSecrets = policy.syntheticCredentialLiterals;
+const fixtureAddresses = policy.syntheticPrivateAddresses ?? {};
 // Explicitly reviewed fictional UI screenshots; no general binary publication exemption.
 const screenshots = new Set(policy.reviewedScreenshotAssets ?? []);
 const topFiles = new Set(['.env.example', '.gitignore', '.npmrc', 'LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md', 'package.json', 'npm-shrinkwrap.json', 'tsconfig.json']);
 const failures = [];
+const envExamples = new Set(['.env.example', 'companions/pondbridge/.env.example']);
+const pondbridgeSource = /^companions\/pondbridge\/(?:\.env\.example|\.gitignore|package\.json|README\.md|(?:src|public|scripts|test|deploy)\/[a-zA-Z0-9_\/-]+(?:\.test)?\.(?:mjs|js|css|html|py|sh|service|conf|LICENSE))$/;
 const forbid = /(?:^|\/)(?:\.env(?:\.[^/]+)?|id_rsa|id_ed25519)(?:$)|\.(?:db(?:-[^/]*)?|sqlite(?:3)?(?:-[^/]*)?|bak|pem|key|p12|pfx|onnx|node|log|tgz|png|jpg|pdf|docx|zip)$/i;
 const secrets = /(?:sk-[A-Za-z0-9_-]{16,}|(?:ghp|github_pat|gho)_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|LTAI[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9_.=-]{25,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:api[_-]?key|secret|password|access[_-]?token)["']?\s*[:=]\s*["']([A-Za-z0-9+/_=-]{16,})["']|(?:api[_-]?key|secret|password|access[_-]?token)\s*=\s*([A-Za-z0-9+/_=-]{16,}))/gi;
 const personalPath = /\/home\/[^\s/"'<>`]+(?:\/[^\s"'<>`]+)?/g;
@@ -33,9 +36,14 @@ function inspect(name, data) {
     if (!value || !fixtureSecrets[fixturePath]?.includes(value))
       failures.push(`${name}: credential signature (value suppressed)`);
   }
-  if (personalPath.test(text)) failures.push(`${name}: hardcoded home-directory path`);
-  personalPath.lastIndex = 0;
-  if (/\b192\.168\.\d{1,3}\.\d{1,3}\b/.test(text)) failures.push(`${name}: private network address`);
+  for (const [location] of text.matchAll(personalPath)) {
+    const sandboxHome = name === 'companions/pondbridge/src/sandbox.mjs'
+      && /^\/home\/agent;?$/.test(location);
+    if (!sandboxHome) failures.push(`${name}: hardcoded home-directory path`);
+  }
+  for (const [address] of text.matchAll(/\b192\.168\.\d{1,3}\.\d{1,3}\b/g)) {
+    if (!fixtureAddresses[name]?.some(octets => octets.join('.') === address)) failures.push(`${name}: private network address`);
+  }
 }
 
 if (pkg.license !== 'MIT' || !fs.existsSync(path.join(root, 'LICENSE'))) failures.push('Project MIT license is missing');
@@ -45,8 +53,8 @@ const sourceFiles = execFileSync('git', ['ls-files', '--cached', '--others', '--
 for (const name of new Set(sourceFiles)) {
   const full = path.join(root, name);
   if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue;
-  if (name !== '.env.example' && !screenshots.has(name) && forbid.test(name)) failures.push(`${name}: private/binary file type`);
-  const permitted = topFiles.has(name) || /^(?:src|web|scripts|examples|licenses|\.github)\//.test(name)
+  if (!envExamples.has(name) && !screenshots.has(name) && forbid.test(name)) failures.push(`${name}: private/binary file type`);
+  const permitted = topFiles.has(name) || pondbridgeSource.test(name) || /^(?:src|web|scripts|examples|licenses|\.github)\//.test(name)
     || /^evals\/(?:anchors|datasets|fixtures)\//.test(name)
     || (name.startsWith('docs/') && (pkg.files.includes(name) || name === 'docs/adr/0001-product-boundaries.md'));
   if (!permitted) failures.push(`${name}: source publication allowlist`);

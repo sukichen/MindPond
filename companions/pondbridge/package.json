@@ -1,0 +1,17 @@
+{
+  "name": "pondbridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Optional MindPond companion for web and QQ conversations with OpenCode and Codex",
+  "license": "MIT",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/main.mjs",
+    "demo": "PONDBRIDGE_ENGINE=mock node src/main.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:native": "PONDBRIDGE_TEST_NATIVE=1 node --test test/native-memory.test.mjs",
+    "setup": "node --env-file-if-exists=.env scripts/setup.mjs",
+    "bench": "node --env-file-if-exists=.env scripts/bench.mjs"
+  }
+}

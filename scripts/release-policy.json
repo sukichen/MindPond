@@ -30,7 +30,15 @@
     ],
     "scripts/verify-agent-api.ts": [
       "workbench-test-key"
-    ]
+    ],
+    "companions/pondbridge/test/app-settings.test.mjs": ["unrelated-secret"],
+    "companions/pondbridge/test/attachments-native.test.mjs": ["attachment-acceptance"],
+    "companions/pondbridge/test/entrance.test.mjs": ["must-not-leak-to-pondbridge"],
+    "companions/pondbridge/test/office-native.test.mjs": ["isolated-acceptance"],
+    "companions/pondbridge/test/role-providers-native.test.mjs": ["dummy-rotated-role-a"]
+  },
+  "syntheticPrivateAddresses": {
+    "companions/pondbridge/test/attachments.test.mjs": [[192, 168, 1, 2]]
   },
   "reviewedScreenshotAssets": [
     "web/guide/01-login.jpg",

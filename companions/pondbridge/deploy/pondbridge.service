@@ -1,0 +1,16 @@
+[Unit]
+Description=Pondbridge private assistant host
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/pondbridge
+Environment=PATH=%h/.npm-global/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/node --env-file=%h/pondbridge/.env %h/pondbridge/src/main.mjs
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

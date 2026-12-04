@@ -36,3 +36,14 @@ jobs:
       - run: npm install --global @openai/codex@0.153.4 @anthropic-ai/claude-code@2.1.85
       - run: npm run build
       - run: npm run verify:client-bundles
+  pondbridge:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: companions/pondbridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm test

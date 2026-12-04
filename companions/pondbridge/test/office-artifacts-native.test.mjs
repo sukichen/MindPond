@@ -1,0 +1,63 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,writeFileSync,readFileSync,rmSync,existsSync} from 'node:fs';
+import {spawn} from 'node:child_process';
+import {createServer as netServer} from 'node:net';
+import {randomUUID,createHash} from 'node:crypto';
+import {Store} from '../src/store.mjs';
+import {Bridge} from '../src/bridge.mjs';
+import {Roles,RoleMemory} from '../src/roles.mjs';
+import {RoleTools} from '../src/role-tools.mjs';
+import {Attachments} from '../src/attachments.mjs';
+import {Office} from '../src/office.mjs';
+import {OwnerMemoryConnection} from '../src/owner-memory.mjs';
+import {PersonalMemory} from '../src/personal-memory.mjs';
+import {OfficeArtifacts} from '../src/office-artifacts.mjs';
+import {Artifacts} from '../src/artifacts.mjs';
+import {createServer} from '../src/server.mjs';
+import {root} from '../src/config.mjs';
+const enabled=process.env.PONDBRIDGE_TEST_ARTIFACT_NATIVE==='1',release=process.env.PONDBRIDGE_TEST_ARTIFACT_RELEASE;
+const hash=b=>createHash('sha256').update(b).digest('hex');
+async function port(){const s=netServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const p=s.address().port;await new Promise(r=>s.close(r));return p;}
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+test('actual MindPond bytes, signed/native identities, incoming/outgoing message references, role import and live revocation',{skip:!enabled,timeout:90000},async t=>{
+ assert.ok(release&&existsSync(release+'/dist/core/office-artifacts.js'),'Provide the built new MindPond release');
+ const dir=mkdtempSync('/tmp/pond-real-artifact-'),webPort=await port(),mcpPort=await port(),accounts=dir+'/accounts.json';writeFileSync(accounts,JSON.stringify({version:2,grants:[]}),{mode:0o600});
+ const env={PATH:process.env.PATH,HOME:dir,LANG:'C.UTF-8',MEMORY_DB_PATH:dir+'/graph.db',MEMORY_PORT:String(webPort),MEMORY_HOST:'127.0.0.1',MINDPOND_MCP_ACCOUNTS:accounts,MINDPOND_LOG_STDERR:'1',MINDPOND_EMBEDDING_MODE:'text'};
+ const children=[spawn(process.execPath,[release+'/dist/server.js'],{cwd:dir,env})];let diagnostics='';for(const child of children){child.stdout.on('data',b=>diagnostics+=b);child.stderr.on('data',b=>diagnostics+=b);}
+ t.after(async()=>{await Promise.all(children.map(async child=>{if(child.exitCode!==null)return;const exit=new Promise(r=>child.once('exit',r));child.kill('SIGTERM');const timeout=setTimeout(()=>child.kill('SIGKILL'),3000);await exit;clearTimeout(timeout);}));rmSync(dir,{recursive:true,force:true});});
+ const adminURL='http://127.0.0.1:'+webPort,mcpURL='http://127.0.0.1:'+mcpPort;
+ for(const url of [adminURL+'/health',mcpURL]){if(url===mcpURL){const child=spawn(process.execPath,[release+'/dist/mcp-http.js','serve','--config',accounts,'--db',dir+'/graph.db','--port',String(mcpPort)],{cwd:dir,env});children.push(child);child.stdout.on('data',b=>diagnostics+=b);child.stderr.on('data',b=>diagnostics+=b);}let ready=false;for(let n=0;n<100;n++){try{const r=await fetch(url,{signal:AbortSignal.timeout(300)});if(r.status<500){ready=true;break;}}catch{}await wait(100);}assert.ok(ready,diagnostics.slice(-2000));}
+ const office=new Office({runtime:dir,adminURL,mcpURL}),transport=new OfficeArtifacts(office),store=new Store(dir+'/bridge');
+ const ownerConnection=new OwnerMemoryConnection({office,runtime:dir});const ownerIdentity=await ownerConnection.call('memory_identity');assert.equal(ownerIdentity.owner.kind,'user');assert.equal(ownerIdentity.identity.mode,'unbound_connection');
+ const ownerSeed=await ownerConnection.call('memory_save',{content:'Synthetic owner memory retained through HTTP migration',idempotencyKey:'owner-http-seed'});assert.ok(ownerSeed.id);
+ const ownerMemory=new PersonalMemory({PONDBRIDGE_OWNER_MEMORY_HTTP:'1',PONDBRIDGE_OWNER_QQ:'owner',PONDBRIDGE_WEB_MEMORY:'1'},ownerConnection);await ownerMemory.warmup();assert.ok(ownerMemory.count>=1);assert.equal((await ownerMemory.call('memory_get',{nodeId:ownerSeed.id},'qq:c2c:owner')).id,ownerSeed.id);await assert.rejects(()=>ownerMemory.call('memory_get',{nodeId:ownerSeed.id},'qq:c2c:stranger'),/未授权/);assert.equal((await ownerConnection.call('memory_identity')).identity.hostId,'pondbridge-human-owner');
+ const inputs=[],outputs=[];
+ const engine={model:'test/flash',models:async()=>['test/flash'],create:async()=> 'ses_'+randomUUID().replaceAll('-',''),run:async input=>{
+   inputs.push(input);const attachment=JSON.parse(input.attachmentContext).records[0];assert.ok(attachment.artifactId,'model receives actual native artifact ID');
+   await input.tools.call({action:'import_artifact',artifactId:attachment.artifactId,path:'导入/原件.txt'});
+   await input.tools.call({action:'write',path:'输出/报告.md',content:'# 已检查\n\n'+attachment.text});
+   outputs.push(await input.tools.call({action:'deliver',path:'输出/报告.md'}));input.onDelta('已准备好文件');return '已准备好文件';
+ }};
+ const personal={authorized:c=>c.startsWith('web:')||c==='qq:c2c:owner',status:()=> 'test',prepare:async()=>({status:'ok',context:'',ids:[],ms:0}),close(){}};
+ const bridge=new Bridge({store,engines:{opencode:engine,codex:{...engine,create:async()=>randomUUID()}},memory:personal}),roles=bridge.roles=new Roles({store,bridge,office,personal});bridge.memory=new RoleMemory(personal,roles);bridge.roleTools=new RoleTools({runtime:dir,roles,bridge});bridge.artifacts=new Artifacts({runtime:dir,store,bridge,transport});
+ t.after(async()=>{await bridge.close();store.close();});
+ const workerPublic=await roles.create('web:owner',{name:'worker',engine:'opencode',introduction:'Synthetic binary exchange test',permissions:{read:true,write:true}},'worker');assert.equal(workerPublic.status,'active',workerPublic.error);const worker=roles.get(workerPublic.id);
+ await assert.rejects(()=>office.call(worker,'memory_get',{nodeId:ownerSeed.id},'memory'),/not_found|scope_denied/);
+ const otherPublic=await roles.create('web:owner',{name:'other',engine:'codex',introduction:'Separate synthetic role',permissions:{read:true,write:true}},'other');assert.equal(otherPublic.status,'active',otherPublic.error);const other=roles.get(otherPublic.id);
+ const original=Buffer.from('原件只包含 synthetic attachment evidence。\n');
+ bridge.attachments=new Attachments({runtime:dir,store,bridge,download:async(url,{onChunk})=>{await onChunk(original);return{contentType:'text/plain'};},extract:async f=>{const textPath=f.path+'.txt';writeFileSync(textPath,readFileSync(f.path));return{kind:'text',textPath,characters:original.toString().length,note:'synthetic text'};}});
+ roles.select('qq:c2c:owner',worker.id);const received=await bridge.attachments.collect({conversation:'qq:c2c:owner',id:'input-file',attachments:[{url:'https://example.test/synthetic',filename:'原件.txt',content_type:'text/plain'}]});assert.equal(received.files[0].status,'ready');
+ const events=[];await bridge.handle({conversation:'qq:c2c:owner',text:'检查原件并生成报告。',inputId:'exchange',attachments:received.files,emit:e=>events.push(e)});
+ const done=events.at(-1);assert.equal(done.type,'done',JSON.stringify(events));assert.equal(inputs.length,1);assert.equal(done.files[0].storage,'mindpond');assert.ok(done.files[0].artifactId);assert.equal(readFileSync(bridge.roleTools.root(worker)+'/导入/原件.txt','utf8'),original.toString());
+ const job=roles.job(hash('qq:c2c:owner:exchange')),dispatcher=await roles.dispatcher(),question=await office.call(worker,'office_message',{action:'get',messageId:job.messageId});assert.equal(question.message.artifactIds[0],received.files[0].artifactId);assert.equal(question.message.attachments[0].sha256,hash(original));
+ const mail=await office.call(dispatcher,'office_receive',{action:'list',state:'all',replyTo:job.messageId});const reply=mail.messages.find(m=>m.artifactIds?.includes(done.files[0].artifactId));assert.ok(reply,JSON.stringify(mail));
+ const delivered=await transport.read(dispatcher,done.files[0].artifactId);assert.match(delivered.data.toString(),/# 已检查/);assert.deepEqual(await bridge.artifacts.bytes(done.files[0].id),delivered.data);
+ await assert.rejects(()=>transport.read(other,done.files[0].artifactId),/not_found|scope_denied/);
+ const secret=Buffer.from('codex private synthetic bytes'),privateArtifact=await transport.upload(other,{name:'private.txt',mime:'text/plain',size:secret.length,sha256:hash(secret),data:secret,key:'private-codex'});assert.deepEqual((await transport.read(other,privateArtifact.artifactId)).data,secret);await assert.rejects(()=>transport.read(worker,privateArtifact.artifactId),/not_found|scope_denied/);
+ const denied=bridge.roleTools.enter(worker,'denied-import',new AbortController().signal);await assert.rejects(()=>denied.call({action:'import_artifact',artifactId:privateArtifact.artifactId,path:'must-not-exist.txt'}),/not_found|scope_denied/);denied.release();assert.equal(existsSync(bridge.roleTools.root(worker)+'/must-not-exist.txt'),false);
+ const server=createServer({bridge,store,root});await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>new Promise(r=>server.close(r)));const base='http://127.0.0.1:'+server.address().port,initial=await fetch(base+'/api/state'),cookie=initial.headers.get('set-cookie').split(';')[0];roles.select('web:'+cookie.split('=')[1],worker.id);
+ const fileURL=base+'/api/artifacts/'+done.files[0].id+'/download';assert.deepEqual(Buffer.from(await(await fetch(fileURL,{headers:{Cookie:cookie}})).arrayBuffer()),delivered.data);
+ await office.call(worker,'office_artifact',{action:'delete',artifactId:done.files[0].artifactId});await assert.rejects(()=>bridge.artifacts.bytes(done.files[0].id),/artifact_unavailable/);assert.equal((await fetch(fileURL,{headers:{Cookie:cookie}})).status,400);assert.ok(existsSync(bridge.artifacts.root+'/'+done.files[0].id),'retained snapshot must not bypass server revocation');
+ console.log(JSON.stringify({check:'native-mindpond-artifacts',incomingArtifact:received.files[0].artifactId,outgoingArtifact:done.files[0].artifactId,opencodeSignedIdentity:true,codexNativeIdentity:true,crossRoleDenied:true,webRevocationEnforced:true,modelCalls:0,qqMessages:0}));
+});

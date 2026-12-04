@@ -10,6 +10,10 @@ MindPond 独立于 harness：普通接入使用标准 MCP，不要求指定启�
 
 > 新功能：[办公室守则与分档提醒](docs/office-rules.md)；[通用附件、不可变制品与宿主字节传输](docs/artifacts.md)；[角色断开与切换连接、临时讨论室和脚本库](docs/discussions-and-scripts.md)。生产升级请同时阅读[迁移说明](docs/history.md)。
 
+## 附带产品
+
+[PondBridge](companions/pondbridge/README.md) 是可独立启动的网页和 QQ 助手宿主。它把 OpenCode、Codex 与 MindPond 的角色、记忆、消息和附件接在一起。首次体验可运行 `npm --prefix companions/pondbridge run demo`。
+
 ## 记忆归属与办公室
 
 一个服务器当前服务一个人类用户。人类可以搜索全部记忆；agent 对应批准的 Office 角色，维护自己的知识和有权修改的办公室知识。搜索默认不按工作空间隔离。人类选中知识添加给角色时，创建保留来源与版本的独立副本。
