@@ -38,6 +38,10 @@ try{
  assert.equal(saved.owner.id,roles[0].roleId);assert.equal((await graph.getNodeById(saved.id))!.domain.id,'agent:'+roles[0].roleId);
  const companion=await call('memory_action',{tool:'memory_save',arguments:{content:'Native A complementary skill',idempotencyKey:'companion',related:[{memoryId:saved.id,score:0.8,reason:'Verified complementary procedure',context:'Use together in the tested native runtime'}]}});
  assert.equal(companion.edgesCreated,1);
+ const expanded=await call('memory_expand',{items:[{id:saved.id,mode:'related'},{id:companion.id,query:'complementary'}]});
+ assert.equal(expanded.results[0].related[0].id,companion.id);
+ assert.equal(expanded.results[1].evidence[0],'Native A complementary skill');
+ await assert.rejects(call('memory_expand',{items:[{id:saved.id,mode:'full'}]},'b'),/not_found|scope_denied/);
  const recalled=await call('memory_search',{query:'Native A role',queries:['complementary skill'],maxDepth:0,useAnchors:false,limit:20});assert(recalled.results.some((r:any)=>r.id===saved.id));
  const report=await call('memory_action',{tool:'memory_use_report',arguments:{reportId:'native-report',recallId:recalled.recallId,task:'Native capability check',outcome:'completed',observations:[{memoryId:saved.id,disposition:'used',reason:'Actually checked native content'}]}});assert(report);
  const history=await call('memory_action',{tool:'memory_edit_history',arguments:{nodeId:saved.id}});assert(Array.isArray(history));

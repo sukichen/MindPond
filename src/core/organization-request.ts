@@ -18,6 +18,7 @@
  * no claimable executor → waiting (non-terminal), nothing actionable →
  * completed with zero mutations, per-member failure → failed/partial. */
 import type { Database } from 'sqlite';
+import { reviewBatch } from './link-review.js';
 import { randomUUID } from 'node:crypto';
 import { MindPondError } from './errors.js';
 import { stableJSON, textField, digest } from './growth.js';
@@ -285,18 +286,21 @@ export class OrganizationRequestStore {
     // Vanished watermark members (deleted/superseded/inactive since creation)
     // become explicit uncovered entries — never silently skipped.
     const vanished = await this.db.all<any>(
-      "SELECT rm.membership_id FROM organization_request_members rm LEFT JOIN memory_memberships m ON m.id = rm.membership_id AND m.active = 1 LEFT JOIN nodes n ON n.id = m.memory_id AND n.superseded_by IS NULL WHERE rm.request_id = ? AND rm.status = 'pending' AND (m.id IS NULL OR n.id IS NULL)", [requestId]);
+      "SELECT rm.membership_id FROM organization_request_members rm LEFT JOIN memory_memberships m ON m.id = rm.membership_id AND m.active = 1 LEFT JOIN nodes n ON n.id = m.memory_id AND n.superseded_by IS NULL WHERE rm.request_id = ? AND rm.status = 'pending' AND (m.id IS NULL OR n.id IS NULL OR m.space_id!=? OR m.memory_type!=? OR n.domain_kind!=? OR n.domain_id!=?)",
+      [requestId,row.space_id,row.memory_type,row.domain_kind,row.domain_id]);
     for (const v of vanished) await this.db.run(
       "UPDATE organization_request_members SET status = 'uncovered', reason = 'vanished', updated_at = ? WHERE request_id = ? AND membership_id = ? AND status = 'pending'", [now, requestId, v.membership_id]);
     // Pending members currently held by an active organization job elsewhere
     // are claimable again only after that lease ends — the request waits.
-    const available = await this.db.all<any>(
-      "SELECT rm.membership_id FROM organization_request_members rm JOIN memory_memberships m ON m.id = rm.membership_id AND m.active = 1 JOIN nodes n ON n.id = m.memory_id AND n.superseded_by IS NULL WHERE rm.request_id = ? AND rm.status = 'pending' " +
+    const queue = await this.db.all<Array<{membership_id:string;candidate_content:string}>>(
+      "SELECT rm.membership_id,n.content AS candidate_content FROM organization_request_members rm JOIN memory_memberships m ON m.id = rm.membership_id AND m.active = 1 JOIN nodes n ON n.id = m.memory_id AND n.superseded_by IS NULL WHERE rm.request_id = ? AND rm.status = 'pending' " +
+      'AND m.space_id=? AND m.memory_type=? AND n.domain_kind=? AND n.domain_id=? ' +
       'AND NOT EXISTS (SELECT 1 FROM organization_job_members jm JOIN organization_jobs j ON j.id = jm.job_id WHERE jm.membership_id = m.id AND j.status = ? AND j.lease_expires_at >= ?) ' +
       // O03/T16: claim-filter parity — no_change-cooled members are not claimable.
       'AND NOT EXISTS (SELECT 1 FROM organization_cooldowns c WHERE c.membership_id = m.id AND c.cooled_until > ? AND c.policy_version = ? AND c.member_version = m.version ' +
       "AND c.assoc_stamp = (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) FROM memory_associations WHERE member_a_id = m.id OR member_b_id = m.id)) " +
-      'ORDER BY rm.position LIMIT ?', [requestId, 'leased', now, now, ORGANIZATION_POLICY_VERSION, row.batch_size]);
+      'ORDER BY rm.position LIMIT ?', [requestId,row.space_id,row.memory_type,row.domain_kind,row.domain_id,'leased',now,now,ORGANIZATION_POLICY_VERSION,row.batch_size===1 ? 1 : Math.min(64,row.batch_size*4)]);
+    const available=reviewBatch(queue,row.batch_size);
     const pendingLeft = await this.db.get<any>(
       "SELECT COUNT(*) AS n FROM organization_request_members WHERE request_id = ? AND status = 'pending'", [requestId]);
     if (!available.length) {

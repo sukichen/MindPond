@@ -1,24 +1,40 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type { Database } from 'sqlite';
 import { z } from 'zod';
 import { MindPondError } from './errors.js';
 import type { GraphMemory } from './graph-memory.js';
 import { digest } from './growth.js';
 import { messageStateSql } from './office-message-state.js';
+import { toolchainSchema } from './office-toolchain.js';
+import { ROLE_BINDING_CHAT_POLICY } from './roles.js';
 import type { TrustedCallContext } from './trust.js';
-import { auditSchema, checkSchema, MAX_REVIEW_CHECKS, OfficeRiskReview, riskPolicySchema, taskRiskSchema, type RiskTask } from './office-risk-review.js';
+import { auditSchema, checkSchema, DELIVERY_CHECK_TEXT_LIMITS, MAX_REVIEW_CHECKS, OfficeRiskReview, riskPolicySchema, taskRiskSchema, type RiskTask } from './office-risk-review.js';
 
 const id = z.string().regex(/^[A-Za-z0-9_.:-]{1,160}$/);
 const text = (max: number) => z.string().trim().min(1).max(max);
 const blockReportSchema = z.object({
   attempted: text(800), obstacle: text(800), decision: text(600).optional(), recommendation: text(600).optional()
 }).strict();
+const ORDINARY_DELIVERY_CHECKS=5;
+const SUBMISSION_TEXT_LIMITS={
+  note:2000, summary:1200, unknowns:800, observations:800
+} as const;
 const deliverySchema = z.object({
-  summary: text(1200),
+  summary: text(SUBMISSION_TEXT_LIMITS.summary),
+  inputSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   checks: z.array(checkSchema).min(1).max(MAX_REVIEW_CHECKS),
-  unknowns: text(800).optional(), observations: text(800).optional()
+  unknowns: text(SUBMISSION_TEXT_LIMITS.unknowns).optional(), observations: text(SUBMISSION_TEXT_LIMITS.observations).optional()
 }).strict();
 type Delivery = z.infer<typeof deliverySchema>;
+type PublishedInput = {materialId:string; sha256:string; title:string; version:string};
+type StoredDelivery = Delivery & {hostInput?:PublishedInput};
+const submissionFields={note:text(SUBMISSION_TEXT_LIMITS.note).optional(),delivery:deliverySchema.optional()};
+
+export const guidedTaskReadSchema=z.object({
+  action:z.enum(['list','get','validate_submission']), officeId:id, taskId:id.optional(),
+  filter:z.enum(['attention','active','closed']).optional(), afterId:id.optional(),
+  limit:z.number().int().min(1).max(30).optional(), submission:z.unknown().optional()
+}).strict();
 
 function checkPreviews(checks: Delivery['checks']) {
   return checks.length ? {
@@ -42,11 +58,15 @@ const releaseRule = z.enum(['block_on_failure','require_evidence']);
 const MAX_RELEASE_TASKS=100;
 const assignmentFields = {
   ownerId: id, title: text(160), goal: text(1600), acceptance: text(1200),
-  instruction: text(800).nullable().optional(), memoryQuery: text(300).nullable().optional(), risk:taskRiskSchema.optional(), key: text(160)
+  instruction: text(800).nullable().optional(), memoryQuery: text(300).nullable().optional(), risk:taskRiskSchema.optional(),
+  toolchain:toolchainSchema.optional(),input:z.object({
+    sha256:z.string().regex(/^[a-f0-9]{64}$/),version:text(160).optional(),workspace:text(500).optional(),
+    artifactId:z.string().uuid().optional()
+  }).strict().optional(),key: text(160)
 };
 const assignmentSchema=z.object(assignmentFields);
 const batchSchema = z.object({
-  goal: text(1600), briefMaterialId: id.optional(),
+  goal: text(1600), briefMaterialId: id.optional(),toolchain:toolchainSchema.optional(),input:assignmentFields.input,
   assignments: z.array(assignmentSchema.omit({goal:true}).strict()).min(1).max(8)
 }).strict();
 const usageNumber = z.number().int().nonnegative().max(1_000_000_000);
@@ -72,15 +92,15 @@ export const guidedTaskSchema = z.object({
   officeId: id,
   taskId: id.optional(),
   ...assignmentSchema.partial().shape,
+  toolchain:toolchainSchema.nullable().optional(),
   briefMaterialId: id.optional(),
   batch: batchSchema.optional(),
   resolveDecision: z.literal(true).optional(),
   releaseRule: releaseRule.nullable().optional(),
   snapshotId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-  note: text(2000).optional(),
+  ...submissionFields,
   progressMaterialId: id.nullable().optional(),
   blockReport: blockReportSchema.optional(),
-  delivery: deliverySchema.optional(),
   blocker: z.enum(['dependency','decision']).optional(),
   audit:auditSchema.optional(),
   auditOverride:z.literal(true).optional(),
@@ -107,6 +127,12 @@ const settingsSchema = z.object({
   riskReview:riskPolicySchema.nullable().optional(),
   expectedRevision: z.number().int().nonnegative()
 }).strict();
+const readinessSchema=z.object({officeId:id,roleId:id}).strict();
+export const handoffOutcome=z.enum(['host_started','writer_busy','host_busy','start_failed','skipped']);
+const launcherGrantSchema=z.object({officeId:id,taskId:id,expectedRevision:z.number().int().positive()}).strict();
+const LAUNCHER_BEARER=/^Bearer (mp_handoff_[A-Za-z0-9_-]{43})$/;
+type LauncherGrant={task_id:string;revision:number;binding_id:string;binding_epoch:number;expires_at:number;reported_at:number|null};
+type HostHandoff={outcome:z.infer<typeof handoffOutcome>;at:number;revision:number;bindingId:string;bindingEpoch:number;source?:'owner_chat'|'launcher'};
 type Row = Record<string, any>;
 type TaskRow = Row & RiskTask;
 type Scope = {human: boolean; roleId: string | null; principal: string; supervisor: boolean; canManage: boolean; office: Row};
@@ -136,8 +162,14 @@ export class OfficeGuidanceTasks {
         status TEXT NOT NULL, blocker TEXT, note TEXT, result TEXT, revisions_requested INTEGER NOT NULL DEFAULT 0,
         revision INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,
         brief_material_id TEXT, created_at INTEGER, first_claimed_at INTEGER, submitted_at INTEGER, reviewed_at INTEGER, risk_spec TEXT, review_submission_id TEXT,
-        batch_id TEXT, progress_note TEXT, progress_at INTEGER, progress_material_id TEXT, release_rule TEXT,
+        batch_id TEXT, progress_note TEXT, progress_at INTEGER, progress_material_id TEXT, release_rule TEXT,toolchain TEXT,
+        pinned_input TEXT,host_handoff TEXT,
         create_key TEXT NOT NULL, create_hash TEXT NOT NULL, UNIQUE(office_id,author,create_key)
+      );
+      CREATE TABLE IF NOT EXISTS office_launcher_handoff_grants(
+        task_id TEXT PRIMARY KEY REFERENCES office_guided_tasks(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL, binding_id TEXT NOT NULL, binding_epoch INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL, reported_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS office_guided_task_owner ON office_guided_tasks(owner_id,office_id,status,id);
       CREATE INDEX IF NOT EXISTS office_guided_task_office ON office_guided_tasks(office_id,id);
@@ -164,7 +196,8 @@ export class OfficeGuidanceTasks {
         await this.db.exec('ALTER TABLE office_guided_tasks ADD COLUMN delivery TEXT');
       for(const [column,type] of [['brief_material_id','TEXT'],['created_at','INTEGER'],['first_claimed_at','INTEGER'],
         ['submitted_at','INTEGER'],['reviewed_at','INTEGER'],['risk_spec','TEXT'],['review_submission_id','TEXT'],
-        ['batch_id','TEXT'],['progress_note','TEXT'],['progress_at','INTEGER'],['progress_material_id','TEXT'],['release_rule','TEXT']]) {
+        ['batch_id','TEXT'],['progress_note','TEXT'],['progress_at','INTEGER'],['progress_material_id','TEXT'],['release_rule','TEXT'],
+        ['toolchain','TEXT'],['pinned_input','TEXT'],['host_handoff','TEXT']]) {
         if (!taskColumns.some(c => c.name === column))
           await this.db.exec(`ALTER TABLE office_guided_tasks ADD COLUMN ${column} ${type}`);
       }
@@ -291,7 +324,11 @@ export class OfficeGuidanceTasks {
       WHERE t.owner_id=? AND t.status='working' AND t.office_id IN (SELECT value FROM json_each(?))
         AND o.state='active' AND (o.deadline IS NULL OR o.deadline>?)
       ORDER BY t.updated_at DESC,t.id LIMIT 1`,[context.roleId,officeIds,this.clock()]);
-    return current ? {inProgress:{title:current.title,revision:current.revision,nextCall:this.getCall(current)}} : {};
+    if(!current)return {};
+    const execution=await this.graph.officeExecutions.receipt(current.office_id,current.id);
+    return {inProgress:{title:current.title,revision:current.revision,nextCall:this.getCall(current),
+      ...(['claimed','started','stop_requested'].includes(execution?.state??'')?{executionState:execution!.state,
+        notice:'An authorized host is handling this task. Read its receipt before attempting manual work.'}:{})}};
   }
 
   private getCall(row: Row) {
@@ -329,6 +366,141 @@ export class OfficeGuidanceTasks {
     }
   }
 
+  private async taskBrief(row: Row) {
+    if(!row.brief_material_id)return undefined;
+    return this.db.get<PublishedInput>(
+      "SELECT id materialId,label title,version,sha256 FROM office_materials WHERE id=? AND office_id=? AND state='published'",
+      [row.brief_material_id,row.office_id]);
+  }
+
+  private async inputReference(officeId:string,input:z.infer<typeof assignmentFields.input>,briefId:string|null){
+    if(!input)return undefined;
+    if(input.artifactId){
+      const artifact=await this.db.get<{sha256:string;filename:string;expiresAt:number}>(
+        "SELECT sha256,filename,expires_at expiresAt FROM office_artifacts WHERE id=? AND office_id=? AND scope='office' AND state='ready' AND expires_at>?",
+        [input.artifactId,officeId,this.clock()]);
+      return {kind:'artifact' as const,...input,available:artifact?.sha256===input.sha256,
+        ...(artifact?.sha256===input.sha256?{filename:artifact.filename,expiresAt:artifact.expiresAt,
+          nextCall:{tool:'office_artifact',arguments:{action:'get',artifactId:input.artifactId}}}:{})};
+    }
+    if(briefId){
+      const brief=await this.taskBrief({office_id:officeId,brief_material_id:briefId});
+      return {kind:'material' as const,...input,available:brief?.sha256===input.sha256,
+        ...(brief?.sha256===input.sha256?{materialId:briefId,title:brief.title,version:input.version??brief.version,
+          nextCall:{tool:'office_material',arguments:{action:'get',officeId,materialId:briefId,number:0}}}:{})};
+    }
+    return {kind:'external' as const,...input,available:null};
+  }
+
+  private pinnedInput(row:Row){
+    return this.inputReference(row.office_id,row.pinned_input?JSON.parse(row.pinned_input):undefined,row.brief_material_id);
+  }
+
+  private async inputIssue(row: Row, delivery: Delivery | undefined) {
+    if(!delivery?.inputSha256)return row.pinned_input?{field:'delivery.inputSha256',code:'input_digest_required',
+      message:'This task requires the digest of the pinned input.',nextAction:'Verify the actual input and supply delivery.inputSha256. Report a blocker if the input cannot be verified.'}:undefined;
+    const expected=await this.pinnedInput(row)??await this.taskBrief(row);
+    if(!expected||'available' in expected&&expected.available===false)return {field:'delivery.inputSha256',code:'input_unavailable',
+      message:'This task has no available matching input reference.',nextAction:'Ask the supervisor to provide an available pinned input. Omit inputSha256 if none was assigned.'};
+    if(expected.sha256!==delivery.inputSha256)return {field:'delivery.inputSha256',code:'input_digest_mismatch',
+      message:'The reported digest does not match the assigned input.',expectedSha256:expected.sha256,
+      nextAction:'Open task.input or task.brief and verify the input you actually used. Recheck it before reporting its digest.'};
+  }
+
+  private async ownerBinding(roleId:string){
+    return this.db.get<{id:string;epoch:number;lastContactAt:number}>(`SELECT b.id,b.epoch,b.last_seen lastContactAt
+      FROM role_bindings b JOIN character_roles r ON r.id=b.role_id JOIN office_agents a ON a.id=b.connector_id
+      WHERE b.role_id=? AND b.state='active' AND r.state='active' AND a.state='active' AND ${ROLE_BINDING_CHAT_POLICY}`,[roleId]);
+  }
+
+  private handoffReport(row:Row,binding:Awaited<ReturnType<OfficeGuidanceTasks['ownerBinding']>>){
+    const report:HostHandoff|null=row.host_handoff?JSON.parse(row.host_handoff):null;
+    if(report&&binding&&row.revision===report.revision&&binding.id===report.bindingId&&binding.epoch===report.bindingEpoch)
+      return {outcome:report.outcome,at:report.at,source:report.source??'owner_chat'};
+    return null;
+  }
+
+  private assertQueuedHandoff(row:Row,expectedRevision:number,includeTask=false){
+    if(row.revision!==expectedRevision||row.status!=='queued')
+      throw new MindPondError('stale_version','The task changed or no longer needs a startup receipt.',{
+        field:'expectedRevision',nextAction:'Read the current task before reporting handoff status.',
+        ...(includeTask?{details:{currentRevision:row.revision,status:row.status,nextCall:this.getCall(row)}}:{})
+      });
+  }
+
+  private async saveHandoff(row:Row,binding:{id:string;epoch:number},outcome:HostHandoff['outcome'],source:NonNullable<HostHandoff['source']>){
+    const at=this.clock();
+    const report:HostHandoff={outcome,at,revision:row.revision,bindingId:binding.id,bindingEpoch:binding.epoch,source};
+    await this.db.run('UPDATE office_guided_tasks SET host_handoff=? WHERE id=?',[JSON.stringify(report),row.id]);
+    return {outcome,at,source};
+  }
+
+  async reportHandoff(i:{officeId:string;taskId:string;expectedRevision:number;outcome:z.infer<typeof handoffOutcome>},actor:TrustedCallContext){
+    const scope=await this.scope(i.officeId,actor),row=await this.task(i.officeId,i.taskId,scope);
+    if(row.owner_id!==scope.roleId)return denied('Only the task owner chat can report startup or handoff status.');
+    this.assertQueuedHandoff(row,i.expectedRevision,true);
+    const binding=await this.ownerBinding(row.owner_id);
+    if(!binding||binding.id!==actor.roleBindingId||binding.epoch!==actor.roleBindingEpoch)
+      return denied('The task owner binding changed. Verify the current chat before reporting.');
+    const prior=this.handoffReport(row,binding);
+    if(prior?.source==='owner_chat'&&prior.outcome===i.outcome&&this.clock()-prior.at<60000)return {handoff:prior,replayed:true};
+    return {handoff:await this.saveHandoff(row,binding,i.outcome,'owner_chat')};
+  }
+
+  async issueLauncherHandoff(value:unknown,context:TrustedCallContext){
+    if(!context.operator||context.expiresAt<=this.clock())return denied('Only the human manager can authorize a launcher receipt.');
+    const i=launcherGrantSchema.parse(value);
+    return this.write(async()=>{
+      const scope=await this.scope(i.officeId,context),row=await this.task(i.officeId,i.taskId,scope);
+      this.assertOpen(scope);
+      this.assertQueuedHandoff(row,i.expectedRevision,true);
+      const binding=await this.ownerBinding(row.owner_id);
+      if(!binding||!await this.member(i.officeId,row.owner_id))return bad('The task owner needs an active chat and an enabled office seat.');
+      const token='mp_handoff_'+randomBytes(32).toString('base64url'),expiresAt=this.clock()+10*60*1000;
+      await this.db.run(`INSERT OR REPLACE INTO office_launcher_handoff_grants
+        (task_id,token_hash,revision,binding_id,binding_epoch,expires_at) VALUES (?,?,?,?,?,?)`,
+        [row.id,digest(token),row.revision,binding.id,binding.epoch,expiresAt]);
+      return {token,expiresAt};
+    });
+  }
+
+  async reportLauncherWriterBusy(authorization:string|undefined){
+    const token=LAUNCHER_BEARER.exec(authorization??'')?.[1];
+    if(!token)return denied('Supply the launcher handoff credential as a Bearer token.');
+    return this.write(async()=>{
+      const grant=await this.db.get<LauncherGrant>('SELECT * FROM office_launcher_handoff_grants WHERE token_hash=?',[digest(token)]);
+      if(!grant||grant.expires_at<=this.clock())return denied('The launcher handoff credential is invalid or expired.');
+      const row=await this.db.get<TaskRow>(`SELECT t.*,o.state office_state,o.deadline office_deadline
+        FROM office_guided_tasks t JOIN offices o ON o.id=t.office_id WHERE t.id=?`,[grant.task_id]);
+      if(!row||row.office_state!=='active'||row.office_deadline&&row.office_deadline<=this.clock())
+        return denied('The task is no longer in an open office.');
+      const binding=await this.ownerBinding(row.owner_id);
+      if(!binding||binding.id!==grant.binding_id||binding.epoch!==grant.binding_epoch||!await this.member(row.office_id,row.owner_id))
+        return denied('The authorized chat or office membership changed.');
+      this.assertQueuedHandoff(row,grant.revision);
+      if(grant.reported_at!==null)return {handoff:{outcome:'writer_busy',at:grant.reported_at,source:'launcher'},replayed:true};
+      const handoff=await this.saveHandoff(row,binding,'writer_busy','launcher');
+      await this.db.run('UPDATE office_launcher_handoff_grants SET reported_at=? WHERE task_id=?',[handoff.at,row.id]);
+      return {handoff};
+    });
+  }
+
+  async dispatchReadiness(value:unknown,context:TrustedCallContext){
+    const i=readinessSchema.parse(value);
+    const scope=await this.scope(i.officeId,context);
+    if(!scope.human)return denied('Only the human manager can check dispatch readiness here.');
+    if(!await this.member(i.officeId,i.roleId))return bad('Select an active member of this office.');
+    const binding=await this.ownerBinding(i.roleId);
+    const diagnostic=binding?await this.graph.officeModelChecks.observations(i.roleId,binding.id,binding.epoch):null;
+    const memory=diagnostic?.checks.memory;
+    return {binding:binding?{lastContactAt:binding.lastContactAt}:null,
+      taskTools:diagnostic?.officeId===i.officeId&&!diagnostic.expired?{
+        preflight:diagnostic.checks.tasks?.outcome??null,updates:diagnostic.checks.task_updates?.outcome??null
+      }:null,
+      memory:{officeServer:await this.graph.retrievalReadiness(),
+        chat:memory?{...memory,fresh:this.clock()-memory.at<15*60*1000}:null}};
+  }
+
   private async task(officeId: string, taskId: string | undefined, scope: Scope) {
     if (!taskId) return bad('This action requires taskId.');
     const row = await this.db.get<TaskRow>('SELECT * FROM office_guided_tasks WHERE id=? AND office_id=?',[taskId,officeId]);
@@ -364,32 +536,62 @@ export class OfficeGuidanceTasks {
       )) ORDER BY d.id`,[row.id,this.clock(),scope.human,scope.roleId]);
     const seatArchive=scope.human?await this.db.get<Row>(
       'SELECT id FROM office_seat_item_archive WHERE office_id=? AND continuation_id=?',[row.office_id,row.id]):null;
+    const execution=await this.graph.officeExecutions.receipt(row.office_id,row.id);
+    const brief=await this.taskBrief(row);
+    const input=await this.pinnedInput(row);
+    const bound=row.status==='queued'?await this.ownerBinding(row.owner_id):undefined;
+    const hostHandoff=row.status==='queued'?this.handoffReport(row,bound):null;
+    const {hostInput,...storedDelivery}=row.delivery?JSON.parse(row.delivery) as StoredDelivery:{};
+    const delivery=row.delivery?storedDelivery as Delivery:null;
     return {...this.project(row),goal:row.goal,acceptance:row.acceptance,note:row.note,result:row.result,
+      ...(execution?{execution}:{}),
+      ...(input?{input}:{}),
+      ...(row.status==='queued'?{hostStatus:{lastContactAt:bound?.lastContactAt??null,connected:Boolean(bound),handoff:hostHandoff,
+        ...(owner&&bound?{reportCall:{tool:'office_task_execution',arguments:{action:'report_handoff',officeId:row.office_id,
+          taskId:row.id,expectedRevision:row.revision}}}:{})}}:{}),
+      receipts:{queuedAt:row.created_at??null,claimedAt:row.first_claimed_at??null,submittedAt:row.submitted_at??null,acceptedAt:row.reviewed_at??null},
       ...(seatArchive?{seatArchiveId:seatArchive.id}:{}),
       ...(row.release_rule?{releaseRule:row.release_rule}:{}),
       blockReport:row.block_report ? JSON.parse(row.block_report) : null,
-      delivery:row.delivery ? JSON.parse(row.delivery) : null,
+      delivery,
+      ...(delivery&&hostInput?{deliveryInput:{...hostInput,basis:'host_snapshot' as const}}:
+        delivery&&(input||brief)?{deliveryInput:{...(input??brief),basis:delivery.inputSha256?'reported_digest_matched' as const:'digest_not_reported' as const}}:{}),
       ...(row.progress_note?{progress:{note:row.progress_note,reportedAt:row.progress_at,materialId:row.progress_material_id}}:{}),
       ...(row.batch_id?{evidenceIndex:{tool:'office_guided_task',arguments:{action:'evidence_index',officeId:row.office_id,taskId:row.id}}}:{}),
       ...(row.risk_spec?{risk:JSON.parse(row.risk_spec)}:{}),
+      ...(row.toolchain?{toolchain:JSON.parse(row.toolchain)}:{}),
       ...(scope.supervisor&&row.status==='review'&&policy?.requireAudit&&!row.review_submission_id?{auditSubmissionMissing:true}:{}),
       ...(scope.supervisor&&row.review_submission_id&&policy?
         {reviewPacket:{tool:'office_guided_task',arguments:{action:'review_packet',officeId:row.office_id,taskId:row.id}}}:{}),
-      ...(row.brief_material_id?{brief:{materialId:row.brief_material_id,
-        nextCall:{tool:'office_material',arguments:{action:'get',officeId:row.office_id,materialId:row.brief_material_id,number:0}}}}:{}),
+      ...(brief?{brief:{...brief,
+        nextCall:{tool:'office_material',arguments:{action:'get',officeId:row.office_id,materialId:brief.materialId,number:0}}}}:{}),
       guidance:{by:row.guided_by,instruction:row.instruction,
         ...(row.memory_query?{memory:{tool:'memory_brief',arguments:{task:row.memory_query,limit:3},
-          instruction:'Use the separate Memory MCP before work. Check the source and applicability. If retrieval is unavailable, report it and use other permitted evidence.'}}:{})},
+          instruction:'Before investigating, use memory_brief on the separate Memory MCP unless taskEvidence already covers this revision. Follow nextCursor if needed and verify conditions. Keep private evidence out of shared reports.'}}:{})},
       ...(handoff?{handoff}:{}),
       rooms,outcomes:outcomes.map(({details,...outcome})=>({...outcome,...(details?{details:JSON.parse(details)}:{})})),
-      ...(owner&&open&&['queued','blocked'].includes(row.status)?{claim:this.changeCall(row,'claim')}:{}),
+      ...(owner&&open&&['queued','blocked'].includes(row.status)?{claim:this.changeCall(row,'claim'),
+        toolReadiness:{required:['office_guided_task_read','office_guided_task'],
+          hint:'If either tool is missing or blocked, ask the user to check this chat’s allowed tools. office_guided_task_read also handles validate_submission.'}}:{}),
       ...(owner&&open&&['working','blocked'].includes(row.status)?{reportProgress:{nextCall:this.changeCall(row,'progress'),
         instruction:'Add a short note with confirmed findings or remaining work. To share a material in the current progress report, include its published progressMaterialId.'}}:{}),
       ...(owner&&open&&row.status==='working'?{submission:{nextCall:this.changeCall(row,'submit'),
         instruction:row.release_rule?'Submit structured checks with explicit conclusions. For require_evidence, attach a published material or ready office artifact to each passing check.':
           policy?'Use delivery with summary and checks for risk review. A note can record a report while required checks remain outstanding.':
           'Add note with your conclusion, evidence and unknowns. Structured delivery is optional.',
-        maxChecks:policy?MAX_REVIEW_CHECKS:5}}:{})};
+        maxChecks:policy?MAX_REVIEW_CHECKS:ORDINARY_DELIVERY_CHECKS,
+        maxTextLengths:{note:SUBMISSION_TEXT_LIMITS.note,delivery:{
+          summary:SUBMISSION_TEXT_LIMITS.summary,observations:SUBMISSION_TEXT_LIMITS.observations,
+          unknowns:SUBMISSION_TEXT_LIMITS.unknowns,checks:DELIVERY_CHECK_TEXT_LIMITS}},
+        lengthUnit:'UTF-16 code units after trimming',
+        example:{note:'Build failed before tests. See the linked compiler log. Runtime behavior is unverified.'},
+        ...(input||brief?{inputDigest:{field:'delivery.inputSha256',
+          instruction:'If you checked the assigned input, report its actual SHA-256. Compare against task.input.sha256 or task.brief.sha256.'}}:{}),
+        preflight:{tool:'office_guided_task_read',arguments:{action:'validate_submission',officeId:row.office_id,taskId:row.id},
+          instruction:'Add submission with the same note/delivery fields you intend to submit.'},
+        longEvidence:{tool:'office_material',arguments:{action:'publish',officeId:row.office_id},
+          instruction:'Supply title, full content and a stable key. Reference returned materialId in delivery.checks[].materialId, or a ready artifactId. Use the short source version in evidenceVersion.'}
+      }}:{})};
   }
 
   private async evidenceIndex(row: Row) {
@@ -427,13 +629,17 @@ export class OfficeGuidanceTasks {
     if (i.briefMaterialId && !await this.db.get(
       "SELECT 1 FROM office_materials WHERE id=? AND office_id=? AND state='published'",[i.briefMaterialId,i.officeId]))
       throw new MindPondError('not_found','Publish the shared brief in this office before assigning it.');
+    if((await this.inputReference(i.officeId,i.input,i.briefMaterialId??null))?.available===false)
+      throw new MindPondError('invalid_input','The pinned digest must match an available input in this office.',{field:'input.sha256',
+        nextAction:'Use the SHA-256 of the published brief or a ready artifact explicitly shared with this office.'});
     const count = await this.db.get<Row>(`SELECT COUNT(*) n FROM office_guided_tasks WHERE office_id=? AND status NOT IN ('done','cancelled')`,[i.officeId]);
     if (count!.n>=500) return bad('This office already has 500 open tasks. Close an existing task before creating another.');
     const taskId = randomUUID(), now=this.clock();
     await this.db.run(`INSERT INTO office_guided_tasks
-      (id,office_id,owner_id,author,guided_by,title,goal,acceptance,instruction,memory_query,status,updated_at,create_key,create_hash,brief_material_id,created_at,risk_spec,batch_id)
-      VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)`,[taskId,i.officeId,i.ownerId,author,author,i.title,i.goal,i.acceptance,
-      i.instruction??null,i.memoryQuery===undefined?i.title:i.memoryQuery,now,i.key,hash,i.briefMaterialId??null,now,i.risk?JSON.stringify(i.risk):null,batchId??null]);
+      (id,office_id,owner_id,author,guided_by,title,goal,acceptance,instruction,memory_query,status,updated_at,create_key,create_hash,brief_material_id,created_at,risk_spec,batch_id,toolchain,pinned_input)
+      VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)`,[taskId,i.officeId,i.ownerId,author,author,i.title,i.goal,i.acceptance,
+      i.instruction??null,i.memoryQuery===undefined?i.title:i.memoryQuery,now,i.key,hash,i.briefMaterialId??null,now,
+      i.risk?JSON.stringify(i.risk):null,batchId??null,i.toolchain?JSON.stringify(i.toolchain):null,i.input?JSON.stringify(i.input):null]);
     await this.publishChange(taskId,'owner','assignment');
     const row=await this.task(i.officeId,taskId,scope);
     await this.taskEvent(row,scope.roleId,'created');
@@ -586,8 +792,16 @@ export class OfficeGuidanceTasks {
       const office=i.officeId,role=i.roleId??null;
       const taskLimit=12,activityLimit=18;
       const tasks=await this.db.all<Row[]>(`SELECT t.id,t.title,t.owner_id ownerId,r.name ownerName,t.status,t.blocker,
-        t.revision,t.updated_at updatedAt
+        t.revision,t.updated_at updatedAt,CASE WHEN t.status='queued' AND b.id=json_extract(t.host_handoff,'$.bindingId')
+          AND b.epoch=json_extract(t.host_handoff,'$.bindingEpoch') AND t.revision=json_extract(t.host_handoff,'$.revision')
+          THEN json_extract(t.host_handoff,'$.outcome') END handoffOutcome,
+        CASE WHEN t.status='queued' THEN b.last_seen END lastContactAt,
+        CASE WHEN t.status='queued' AND b.id=json_extract(t.host_handoff,'$.bindingId')
+          AND b.epoch=json_extract(t.host_handoff,'$.bindingEpoch') AND t.revision=json_extract(t.host_handoff,'$.revision')
+          THEN json_extract(t.host_handoff,'$.at') END handoffAt
         FROM office_guided_tasks t JOIN character_roles r ON r.id=t.owner_id
+        LEFT JOIN role_bindings b ON b.role_id=r.id AND b.state='active' AND r.state='active' AND t.status='queued'
+          AND EXISTS(SELECT 1 FROM office_agents a WHERE a.id=b.connector_id AND a.state='active') AND ${ROLE_BINDING_CHAT_POLICY}
         WHERE t.office_id=? AND (? IS NULL OR t.owner_id=?) AND (? IS NULL OR t.status=?)
           AND (? IS NULL OR (t.updated_at,t.id)<(?,?))
         ORDER BY t.updated_at DESC,t.id DESC LIMIT ?`,
@@ -766,11 +980,11 @@ export class OfficeGuidanceTasks {
           ...(delivery?.unknowns?{unknowns:delivery.unknowns.slice(0,160)}:{}),reviewSuggested:needsAttention,
           nextCall:{tool:'office_guided_task',arguments:{action:'review_packet',officeId:i.officeId,taskId:row.id}}};
       }
-      const checks=(delivery?.checks??[]).map(({criterion,status,evidence,materialId,artifactId,conclusion,observed,evidenceVersion,receipt},index)=>({
+      const checks=(delivery?.checks??[]).map(({criterion,status,evidence,materialId,artifactId,conclusion,observed,evidenceVersion,receipt,activity},index)=>({
         criterion:criterion.slice(0,120),status,hasEvidence:Boolean(evidence||materialId&&materials.has(materialId)||artifactId&&artifacts.has(artifactId)),
         referenceUnavailable:Boolean(materialId&&!materials.has(materialId)||artifactId&&!artifacts.has(artifactId)),
         ...(materialId&&materials.has(materialId)?{materialId}:{}),...(artifactId&&artifacts.has(artifactId)?{artifactId}:{}),
-        ...(conclusion?{conclusion}:{}),index,observed,evidence,evidenceVersion:evidenceVersion??(materialId?materials.get(materialId):undefined),receipt
+        ...(conclusion?{conclusion}:{}),...(activity?{activity}:{}),index,observed,evidence,evidenceVersion:evidenceVersion??(materialId?materials.get(materialId):undefined),receipt
       }));
       const auditSubmissionMissing=row.status==='review'&&Boolean(policy?.requireAudit);
       const needsAttention=auditSubmissionMissing||row.status==='blocked'||!delivery||Boolean(delivery.unknowns)||
@@ -855,11 +1069,45 @@ export class OfficeGuidanceTasks {
     });
   }
 
-  async run(value: unknown, context?: TrustedCallContext): Promise<Row> {
+  async readTask(value:unknown,context?:TrustedCallContext) {
+    const {submission,...i}=guidedTaskReadSchema.parse(value);
+    if(i.action!=='validate_submission'){
+      if(submission!==undefined) return bad('Supply submission only for validate_submission.');
+      return this.run(i,context);
+    }
+    return this.read(async()=>{
+      const scope=await this.scope(i.officeId,context);
+      const row=await this.task(i.officeId,i.taskId,scope);
+      if(scope.roleId!==row.owner_id) return denied('Only the current task owner can validate its submission.');
+      if(row.status!=='working') return bad('Claim the task before validating a submission.');
+      const maxChecks=this.riskPolicy(scope)?MAX_REVIEW_CHECKS:ORDINARY_DELIVERY_CHECKS;
+      const schema=z.object({
+        note:submissionFields.note,
+        delivery:deliverySchema.extend({checks:z.array(checkSchema).min(1).max(maxChecks)}).optional()
+      }).strict().refine(i=>Boolean(i.note||i.delivery),'Supply note or delivery.');
+      const validated=schema.safeParse(submission,{reportInput:true});
+      const issues=validated.success?[]:validated.error.issues.map(issue=>{
+        const size=typeof issue.input==='string'?issue.input.trim().length:Array.isArray(issue.input)?issue.input.length:undefined;
+        return {field:issue.path.join('.')||'submission',code:issue.code,message:issue.message,
+          ...(issue.code==='too_big'&&size!==undefined?{actual:size,maximum:issue.maximum}:{}),
+          ...(issue.code==='too_small'&&size!==undefined?{actual:size,minimum:issue.minimum}:{})};
+      });
+      const inputIssue=validated.success?await this.inputIssue(row,validated.data.delivery):undefined;
+      return {valid:validated.success&&!inputIssue,taskId:row.id,expectedRevision:row.revision,
+        issues:inputIssue?[...issues,inputIssue]:issues,
+        scope:'Checks shape, length and any reported input digest. Submit still verifies the current revision, permissions and evidence references.'};
+    });
+  }
+
+  // Only the authorized execution path can supply hostInput separately from the tool payload.
+  async run(value: unknown, context?: TrustedCallContext, hostInput?:PublishedInput): Promise<Row> {
     const i = guidedTaskSchema.parse(value);
     return this.write(async()=>{
       if ((i.action==='dispatch')!==Boolean(i.batch)) bad('Supply batch only for dispatch.');
       if (i.briefMaterialId && i.action!=='create') bad('Use briefMaterialId with create or inside batch.');
+      if(i.toolchain!==undefined&&!['create','guide'].includes(i.action))
+        return bad('Use toolchain with create or guide, or inside batch on dispatch.');
+      if(i.input&&i.action!=='create')return bad('Set the pinned input when creating a task or inside batch on dispatch.');
       if(i.risk&&i.action!=='create')return bad('Task risk is assigned when creating a task.');
       if(i.audit&&i.action!=='audit')return bad('Use audit receipts with action=audit.');
       if(i.auditOverride&&(i.action!=='review'||i.verdict!=='accept'))return bad('Audit override requires an explicit acceptance.');
@@ -885,12 +1133,12 @@ export class OfficeGuidanceTasks {
       if (i.action==='review_queue') return this.reviewQueue(i,scope);
       if (i.action==='dashboard') return this.dashboard(i,scope);
       if (i.action==='dispatch' && i.batch) {
-        const {goal,briefMaterialId,assignments}=i.batch;
+        const {goal,briefMaterialId,assignments,toolchain,input}=i.batch;
         if(new Set(assignments.map(a=>a.key)).size!==assignments.length) return bad('Use a distinct stable key for each assignment.');
         const batchId=randomUUID();
         const tasks=[],batchIds=new Set<string|null>();
         for(const assignment of assignments){
-          const created=await this.create({...assignment,action:'create',officeId:i.officeId,goal,
+          const created=await this.create({...(toolchain?{toolchain}:{}),...(input?{input}:{}),...assignment,action:'create',officeId:i.officeId,goal,
             ...(briefMaterialId?{briefMaterialId}:{})},scope,context,batchId);
           batchIds.add(created.row.batch_id??null);
           if(batchIds.size>1||batchIds.has(null))
@@ -962,12 +1210,15 @@ export class OfficeGuidanceTasks {
         await this.db.run('UPDATE office_guided_tasks SET progress_note=?,progress_at=?,progress_material_id=? WHERE id=?',
           [i.note,this.clock(),i.progressMaterialId??null,row.id]);
       } else if (i.action==='guide') {
-        if (i.instruction===undefined && i.memoryQuery===undefined) return bad('Provide instruction or memoryQuery, or null to clear it.');
+        if (i.instruction===undefined && i.memoryQuery===undefined && i.toolchain===undefined)
+          return bad('Provide instruction, memoryQuery or toolchain. Use null to clear a field.');
         if (i.resolveDecision && (row.status!=='blocked' || row.blocker!=='decision' || !i.instruction))
           return bad('To resolve a pending decision, include the decision and next step in instruction.');
-        await this.db.run(`UPDATE office_guided_tasks SET guided_by=?,instruction=?,memory_query=?,guide_revision=guide_revision+1,
+        await this.db.run(`UPDATE office_guided_tasks SET guided_by=?,instruction=?,memory_query=?,toolchain=?,guide_revision=guide_revision+1,
           status=?,blocker=? WHERE id=?`, [author,i.instruction===undefined?row.instruction:i.instruction,
-          i.memoryQuery===undefined?row.memory_query:i.memoryQuery,i.resolveDecision?'queued':row.status,i.resolveDecision?null:row.blocker,row.id]);
+          i.memoryQuery===undefined?row.memory_query:i.memoryQuery,
+          i.toolchain===undefined?row.toolchain:i.toolchain?JSON.stringify(i.toolchain):null,
+          i.resolveDecision?'queued':row.status,i.resolveDecision?null:row.blocker,row.id]);
         if (i.resolveDecision) await this.clearChange(row.id,'supervisor');
         await this.publishChange(row.id,'owner',i.resolveDecision?'decision_answered':'guidance_updated');
       } else {
@@ -975,7 +1226,12 @@ export class OfficeGuidanceTasks {
         let result = row.result, revisions = row.revisions_requested;
         let blockReport: string | null = null, delivery = row.delivery, submissionId=row.review_submission_id;
         if (i.action==='claim' && ['queued','blocked','working'].includes(row.status)) {
+          if((await this.pinnedInput(row))?.available===false)
+            return bad('The pinned input is unavailable. Ask the supervisor to dispatch a replacement task with the correct input.');
           if (row.status==='working') {
+            const execution=await this.graph.officeExecutions.receipt(row.office_id,row.id);
+            if(['claimed','started','stop_requested'].includes(execution?.state??''))
+              return bad('An authorized host already claimed this task. Read its receipt; ask the manager to stop the execution before taking over.');
             await this.db.run('INSERT INTO office_guided_receipts VALUES(?,?,?,?)',[row.id,author,i.key,hash]);
             return {task:await this.detail(row,scope)};
           }
@@ -991,17 +1247,27 @@ export class OfficeGuidanceTasks {
           else await this.clearChange(row.id,'supervisor');
         } else if (i.action==='submit') {
           if(row.status!=='working') return bad('Submit from a working task. Read the current task before submitting.');
+          if(!hostInput){
+            const execution=await this.graph.officeExecutions.receipt(row.office_id,row.id);
+            if(['claimed','started','stop_requested'].includes(execution?.state??''))
+              return bad('An authorized host already claimed this task. Ask the manager to stop the execution before submitting manually.');
+          }
           if(!i.note&&!i.delivery) throw new MindPondError('invalid_input','Submit needs a note or a structured delivery.',{
             field:'note',nextAction:'Add note with the conclusion, supporting evidence and unknowns, or supply delivery with summary and checks.'
           });
           const policy=this.riskPolicy(scope);
-          if(!policy&&(i.delivery?.checks.length??0)>5)throw new MindPondError('invalid_input','Ordinary delivery supports at most five checks.',{
+          if(!policy&&(i.delivery?.checks.length??0)>ORDINARY_DELIVERY_CHECKS)throw new MindPondError('invalid_input','Ordinary delivery supports at most five checks.',{
             field:'delivery.checks',nextAction:'Keep the five most relevant checks. Add supporting detail in observations or link published evidence.'
+          });
+          const inputIssue=await this.inputIssue(row,i.delivery);
+          if(inputIssue)throw new MindPondError('invalid_input',inputIssue.message,{
+            field:inputIssue.field,nextAction:inputIssue.nextAction,
+            details:{reason:inputIssue.code,expectedSha256:inputIssue.expectedSha256}
           });
           if (i.delivery) await this.validateDelivery(i.officeId,i.delivery);
           submissionId=policy?await this.riskReview.submit(row,i.delivery,policy,scope.office.review_mode??'all'):null;
           status = 'review'; result = i.note ?? i.delivery?.summary;
-          delivery = i.delivery ? JSON.stringify(i.delivery) : null;
+          delivery=i.delivery?JSON.stringify({...i.delivery,...(hostInput?{hostInput}:{})} satisfies StoredDelivery):null;
           await this.publishChange(row.id,'supervisor','review_needed');
         } else if (i.action==='review' && row.status==='review' && i.verdict && i.note) {
           if (i.verdict==='revise' && revisions>=1) return bad('One revision was already requested. Accept, cancel, or assign a separate follow-up.');

@@ -19,7 +19,7 @@ async function officeFetch(interfaceName,url,options){
   }
 }
 export class Office {
-  constructor({runtime,adminURL='http://127.0.0.1:7903',mcpURL='http://127.0.0.1:7904',operatorKey='',apiKey=''}){Object.assign(this,{runtime,adminURL,mcpURL,operatorKey,apiKey});this.sessions=new Map();this.connectors=new Map();this.budgetTools=new Map();}
+  constructor({runtime,adminURL='http://127.0.0.1:7903',mcpURL='http://127.0.0.1:7904',operatorKey='',apiKey=''}){Object.assign(this,{runtime,adminURL,mcpURL,operatorKey,apiKey});this.sessions=new Map();this.connectors=new Map();this.budgetTools=new Map();this.requestId=0;}
   async ensureAvailable(){
     const state=await probeMindPond(this.adminURL,this.mcpURL);
     if(!state.online)throw Object.assign(new Error(state.checks.filter(x=>!x.online).map(x=>x.name).join('、')+'暂时不可用。未开始创建会话；请待服务恢复后重试。'),{code:'MINDPOND_UNAVAILABLE'});
@@ -58,12 +58,12 @@ export class Office {
     const token=await this.connector(role.engine),url=this.mcpURL+(kind==='memory'?'/memory/mcp':'/mcp'),key=role.engine+':'+role.session+':'+kind;
     signal?.throwIfAborted();
     if(!this.sessions.has(key))this.sessions.set(key,(async()=>{
-      const r=await this.rpc(url,token,{jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'pondbridge-role-host',version:'0.3.0'}}});
+      const r=await this.rpc(url,token,{jsonrpc:'2.0',id:++this.requestId,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'pondbridge-role-host',version:'0.3.0'}}});
       await this.rpc(url,token,{jsonrpc:'2.0',method:'notifications/initialized'},r.session);
       if(kind==='office'){
         const supported=new Set(),seen=new Set();let cursor;
         for(let page=0;page<10;page++){
-          const list=await this.rpc(url,token,{jsonrpc:'2.0',id:3,method:'tools/list',params:cursor?{cursor}:{}},r.session);
+          const list=await this.rpc(url,token,{jsonrpc:'2.0',id:++this.requestId,method:'tools/list',params:cursor?{cursor}:{}},r.session);
           if(!Array.isArray(list.data?.tools))throw Error('MindPond 未返回工具目录');
           for(const tool of list.data.tools)if(tool.inputSchema?.properties?.responseBudgetBytes)supported.add(tool.name);
           cursor=list.data.nextCursor;
@@ -75,7 +75,7 @@ export class Office {
       }
       return r.session;
     })().catch(e=>{this.sessions.delete(key);this.budgetTools.delete(key);throw e;}));
-    const sid=await this.sessions.get(key),input={...args,...(this.budgetTools.get(key)?.has(name)?{responseBudgetBytes:65536}:{})};let meta;
+    const opening=this.sessions.get(key),sid=await opening,input={...args,...(this.budgetTools.get(key)?.has(name)?{responseBudgetBytes:65536}:{})};let meta;
     signal?.throwIfAborted();
     if(role.engine==='opencode'){const payload=Buffer.from(JSON.stringify({v:1,sessionId:role.session,tool:name,digest:createHash('sha256').update(canonical(input)).digest('hex'),at:Date.now()})).toString('base64url');input.hostContext=payload+'.'+createHmac('sha256',token).update(payload).digest('base64url');}else meta={threadId:role.session};
     // Reply waiting may be raised by the human policy, up to five minutes.
@@ -85,7 +85,7 @@ export class Office {
     if(name==='office_host'&&args.action==='probe')waitMs=args.waitMs??0;
     if(name==='office_message'&&args.action==='send'&&args.waitForReply===true)waitMs=300000;
     const timeoutMs=Number.isFinite(waitMs)?Math.max(20000,Math.min(300000,Math.max(0,waitMs))+10000):20000;
-    let response;try{response=await this.rpc(url,token,{jsonrpc:'2.0',id:2,method:'tools/call',params:{name,arguments:input,...(meta?{_meta:meta}:{})}},sid,{},signal,timeoutMs);}catch(e){if(e.status===404&&retry&&!signal?.aborted){this.sessions.delete(key);this.budgetTools.delete(key);return this.call(role,name,args,kind,false,{signal});}throw e;}
+    let response;try{response=await this.rpc(url,token,{jsonrpc:'2.0',id:++this.requestId,method:'tools/call',params:{name,arguments:input,...(meta?{_meta:meta}:{})}},sid,{},signal,timeoutMs);}catch(e){if(e.status===404&&retry&&!signal?.aborted){if(this.sessions.get(key)===opening){this.sessions.delete(key);this.budgetTools.delete(key);}return this.call(role,name,args,kind,false,{signal});}throw e;}
     const {data}=response;return this.unpack(role,data,kind);
   }
   async unpack(role,data,kind){
@@ -100,7 +100,18 @@ export class Office {
     role.provisionStage='mindpond_application';save();
     if(!role.applicationId){const a=await this.call(role,'role_application',{action:'submit',name:role.name,introduction:role.introduction,reason:'主人通过 Pondbridge 明确创建角色',key:'pondbridge-create:'+role.id});role.applicationId=a.applicationId;save();}
     role.provisionStage='mindpond_identity';save();
-    if(!role.mindpondId){const sync=await this.call(role,'role_sync');if(sync.identity?.roleId)role.mindpondId=sync.identity.roleId;else {const a=await this.admin('/api/office-admin/role/review',{applicationId:role.applicationId,expectedRevision:1,action:'approve'});role.mindpondId=a.roleId;}save();}
+    if(!role.mindpondId){
+      const sync=await this.call(role,'role_sync');
+      if(sync.identity?.roleId)role.mindpondId=sync.identity.roleId;
+      else {
+        const application=sync.application;
+        if(!application||application.id!==role.applicationId||application.state!=='pending'||!Number.isSafeInteger(application.revision))
+          throw Error('未找到这次申请的待审核版本，请在 MindPond 核对申请状态。');
+        const approved=await this.admin('/api/office-admin/role/review',{applicationId:role.applicationId,expectedRevision:application.revision,action:'approve'});
+        role.mindpondId=approved.roleId;
+      }
+      save();
+    }
     const identity=await this.call(role,'role_sync');if(identity.identity?.roleId!==role.mindpondId)throw new Error('角色会话身份不匹配');
     role.provisionStage='memory_identity';save();
     const memory=await this.call(role,'memory_identity',{},'memory');if(memory.owner?.kind!=='agent'||memory.owner?.id!==role.mindpondId)throw new Error('角色记忆身份不匹配');

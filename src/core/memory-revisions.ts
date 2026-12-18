@@ -19,8 +19,8 @@ export class MemoryRevisions {
     if(!node)throw new MindPondError('invalid_input','Memory not found');
     const memberships=await this.db.all<any[]>('SELECT id,space_id,memory_type,active,version FROM memory_memberships WHERE memory_id=? ORDER BY id',[id]);
     const sources=JSON.parse((await this.db.get<any>('SELECT payload FROM memory_sources WHERE memory_id=?',[id]))?.payload??'[]');
-    const anchors=(await this.db.all<any[]>('SELECT id,text,basis,space_id,memory_type,content_hash,status,embedding,embedding_model,zh_embedding,zh_model FROM memory_anchors WHERE memory_id=? ORDER BY id',[id])).map(a=>({
-      id:a.id,text:a.text,basis:a.basis,space_id:a.space_id,memory_type:a.memory_type,content_hash:a.content_hash,status:a.status,
+    const anchors=(await this.db.all<any[]>('SELECT id,text,basis,space_id,memory_type,content_hash,status,embedding,embedding_model,zh_embedding,zh_model,(SELECT summary FROM memory_anchor_summaries WHERE anchor_id=memory_anchors.id) summary,(SELECT entries FROM memory_anchor_details WHERE anchor_id=memory_anchors.id) entries,(SELECT hint FROM memory_anchor_hints WHERE anchor_id=memory_anchors.id) hint FROM memory_anchors WHERE memory_id=? ORDER BY id',[id])).map(a=>({
+      id:a.id,text:a.text,basis:a.basis,...(a.summary?{summary:a.summary}:{}),...(a.entries?{details:JSON.parse(a.entries)}:{}),...(a.hint?{hint:a.hint}:{}),space_id:a.space_id,memory_type:a.memory_type,content_hash:a.content_hash,status:a.status,
       embedding:a.embedding?Buffer.from(a.embedding).toString('base64'):null,embeddingModel:a.embedding_model,
       zhEmbedding:a.zh_embedding?Buffer.from(a.zh_embedding).toString('base64'):null,zhModel:a.zh_model}));
     return {node,memberships,sources,anchors};
@@ -85,5 +85,9 @@ export class MemoryRevisions {
       [a.id,id,a.text,a.basis,a.space_id,a.memory_type,a.content_hash,a.status,
        a.embedding?Buffer.from(a.embedding,'base64'):null,a.embeddingModel??null,
        a.zhEmbedding?Buffer.from(a.zhEmbedding,'base64'):null,a.zhModel??null]);
+    // Restoring text never restores permission to inject it.
+    for(const a of before.anchors)if(a.summary)await this.db.run('INSERT INTO memory_anchor_summaries(anchor_id,summary) VALUES(?,?)',[a.id,a.summary]);
+    for(const a of before.anchors)if(a.details?.length)await this.db.run('INSERT INTO memory_anchor_details(anchor_id,entries) VALUES(?,?)',[a.id,JSON.stringify(a.details)]);
+    for(const a of before.anchors)if(a.hint)await this.db.run('INSERT INTO memory_anchor_hints(anchor_id,hint) VALUES(?,?)',[a.id,a.hint]);
   }
 }

@@ -50,3 +50,42 @@ assert.ok(longRipple.maxDepth > 5, 'Strong associations should continue beyond f
 assert.ok(longRipple.maxDepth < 30, 'Score threshold should stop distant nodes');
 assert.ok(longRipple.nodes.every(node => node.score >= .055));
 console.log('Weighted graph ripple: multi-hop, decay, strongest path, cycles and bounds PASS');
+
+const layout = window.MindPondGraphRenderer.layout;
+const nodes = Array.from({length:2000},(_,i)=>({id:String(i),dimensions:i%2?['work','lesson']:['work']}));
+const positions = layout(nodes,[],new Map(),new Map());
+assert.equal(positions.size,2000,'one cell per memory, including multi-dimension entries');
+assert.ok([...positions.values()].every(p=>Number.isFinite(p.x)&&Number.isFinite(p.y)));
+assert.deepEqual([...positions], [...layout([...nodes].reverse(),[],new Map(),new Map())], 'stable without input-order jitter');
+const more = layout([...nodes,{id:'new'}],[],new Map(),positions);
+assert.deepEqual([...more].filter(([id])=>id!=='new'), [...positions], 'live inserts preserve the prior layout');
+const e={fromId:'0',toId:'1',weight:.9};
+const linked=layout(nodes,[e],new Map([['0',[['1',e]]],['1',[['0',e]]]]),new Map());
+const distance=points=>Math.hypot(points.get('0').x-points.get('1').x,points.get('0').y-points.get('1').y);
+assert.ok(distance(linked)<distance(positions),'stored associations pull memories together');
+console.log('PASS 2k-cell topology, multi-dimension identity, deterministic layout and live stability');
+
+// Isolated memories have ID-based seeds. Adding an unrelated item before
+// them in the sort order must not flip their positions on a fresh load.
+const isolated=[{id:'0'},{id:'1'}];
+const seeds=layout(isolated,[],new Map(),new Map());
+const expanded=layout([{id:'-1'},...isolated],[],new Map(),new Map());
+for(const {id} of isolated)assert.deepEqual(expanded.get(id),seeds.get(id));
+function addNeighbor(weight){
+  const edge={fromId:'0',toId:'1',weight};
+  const adj=new Map([['0',[['1',edge]]],['1',[['0',edge]]]]);
+  return layout(isolated,[edge],adj,new Map([['0',{x:3000,y:-3000}]]));
+}
+const strong=addNeighbor(1),weak=addNeighbor(.1);
+assert.equal(strong.get('0').x,3000);
+assert.ok(distance(strong)<distance(weak) && distance(weak)<700,'new linked cells grow from the existing neighbor, weighted by the real edge');
+console.log('PASS free layout: independent seeds and weighted live additions');
+
+const similar=new Map([['0',[['1',.93]]],['1',[['0',.93]]]]);
+const semantic=layout(isolated,[],new Map(),new Map(),similar);
+assert.ok(distance(semantic)<distance(seeds),'semantic neighbors move closer without a real edge');
+const directPair=new Map([['0',[['1',e]]],['1',[['0',e]]]]);
+assert.deepEqual([...layout(isolated,[e],directPair,new Map(),similar)], [...layout(isolated,[e],directPair,new Map())],
+  'explicit associations have placement priority');
+assert.deepEqual([...layout(isolated,[],new Map(),new Map(),new Map())],[...seeds],'missing similarities retain free layout');
+console.log('PASS semantic proximity without changing real adjacency');

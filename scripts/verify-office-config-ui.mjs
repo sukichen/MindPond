@@ -88,4 +88,42 @@ const late=credentialButton.click();state.authEpoch++;state.logged=false;
 const abandoned={token:'abandoned',download:{text:'stale synthetic secret',filename:'stale.toml'}};
 requests.at(-1).resolve(abandoned);await late;
 assert(!dialog.open);assert.equal(body.children.length,0);assert.equal(abandoned.download.text,'');
+state.logged=true;
+const profile=detail.all().find(n=>n.tagName==='select'&&n.children.some(child=>child.value==='reviewer'));
+const preview=detail.all().find(n=>n.textContent==='预览逐工具审批配置');
+profile.value='reviewer';const pendingProfile=preview.click();
+assert.equal(requests.at(-1).route,'connection-template');
+assert.equal(requests.at(-1).args.approvalProfile,'reviewer');
+profile.value='inspection';requests.at(-1).resolve({...template('connection'),text:'Wrong preset'});
+await pendingProfile;assert(!textField(),'a stale template cannot replace the visible choice');
+const chosen=preview.click();requests.at(-1).resolve({...template('connection'),text:'Public inspection template'});
+await chosen;assert.equal(textField().value,'Public inspection template');
+context.clearConnectionConfig();
+
+const diagnostics=make('section');ids.officeDiagnostics=diagnostics;
+context.states={active:'启用'};
+state.data.agents=[{id:'host',name:'Host',state:'active'}];
+state.data.offices=[{id:'office',title:'办公室',state:'active'}];
+state.data.characters={roles:[{id:'role',binding_id:'binding',name:'审查角色',state:'active',connection:{connectorId:'host',bindingId:'binding'}}]};
+state.data.modelChecks=[{roleId:'role',bindingId:'binding',officeId:'office',checks:{
+  office:{outcome:'observed'},tasks:{outcome:'approval_blocked'}
+}}];
+vm.runInContext(source.slice(source.indexOf('  function renderDiagnostics('),source.indexOf('  function renderRoomChoices(')),context);
+context.renderDiagnostics();
+const diagnosticHas=text=>diagnostics.all().some(n=>n.textContent===text);
+assert(diagnosticHas('Office 身份 · 已收到回执'));
+assert(diagnosticHas('任务读取 / 交付预检 · 宿主报告 · 审批阻拦'));
+assert(diagnosticHas('Memory 身份 · 等待回执'));
+assert(diagnosticHas('任务更新工具（领取、提交） · 等待回执'));
+const prepare=diagnostics.all().find(n=>n.textContent==='重新生成聊天诊断').click();
+assert.equal(requests.at(-1).route,'model-check');
+assert.equal(requests.at(-1).args.roleId,'role');
+requests.at(-1).resolve({diagnosticId:'check-token',officeId:'office'});
+await prepare;
+assert.equal(title.textContent,'聊天诊断指令');
+assert.equal(textField().value.match(/"diagnosticId":"check-token"/g).length,4);
+assert.match(textField().value,/Office office_guided_task_read.*"officeId":"office"/);
+context.clearConnectionConfig();
+console.log('PASS model check UI: separate observed, missing and host-reported stages and copyable scoped checkout instructions');
+
 console.log('PASS config UI: default connection identity, pending-download exclusion, failed/mismatched-mode rollback, edits retained during loading, stale-policy switch refusal and confirmation/login fencing, template and one-time config copy, manual fallback and secret cleanup');

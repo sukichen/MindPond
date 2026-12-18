@@ -137,7 +137,12 @@ export class MemoryWorkflow {
             if(!await this.graph.getNodeById(observation.memoryId,{trackAccess:false,context}))throw new MindPondError('scope_denied','Reported memory outside current readable domains');
           receipt=cached?JSON.parse(cached.payload):await this.graph.reportMemoryUse({...operation.input,hostId:input.hostId,runId:input.runId,reportId:operationKey},context);
         }
-        if(!cached)await this.withWriteLock(()=>this.db.run('INSERT INTO memory_receipts(key,request_hash,payload) VALUES (?,?,?) ON CONFLICT(key) DO NOTHING',[resultKey,hash,stableJSON(receipt)]));
+        // Live suggestions may cease to be readable. Persist only the write receipt.
+        if(!cached){
+          const durable=operation.kind==='save' && receipt && typeof receipt==='object' && 'linkReview' in receipt
+            ? Object.fromEntries(Object.entries(receipt).filter(([key])=>key!=='linkReview')) : receipt;
+          await this.withWriteLock(()=>this.db.run('INSERT INTO memory_receipts(key,request_hash,payload) VALUES (?,?,?) ON CONFLICT(key) DO NOTHING',[resultKey,hash,stableJSON(durable)]));
+        }
         receipts.push({id:operation.id,kind:operation.kind,status:'completed' as const,receipt});
       } catch(error) {const structured=toStructuredError(error);receipts.push({id:operation.id,kind:operation.kind,status:'failed' as const,error:structured});await this.graph.logAction({action:'memory_stage_item_failed',domain:auditDomain,reason:stableJSON({stageId:input.stageId,itemId:operation.id,code:structured.code})});}
     }

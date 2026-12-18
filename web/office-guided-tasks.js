@@ -19,11 +19,15 @@
     self_report_only:'仅有自报',reference_unavailable:'证据已失效',audit_reference_unavailable:'核验证据已失效',
     version_mismatch:'证据版本待确认',sample:'本轮抽查',expanded_after_discrepancy:'发现差异后扩大复核'};
   const evidenceNames={self_reported:'角色自报',referenced:'附可查证据',independently_verified:'已有独立核验'};
+  const evidenceActivities={inspection:'只读取证',execution:'实际运行'};
   const conclusions={pass:'通过',fail:'异常',unknown:'待确认'};
   const findings={confirmed:'核验一致',discrepancy:'发现差异',inconclusive:'仍无法判断'};
   const priority=task=>task.status==='blocked'&&task.blocker==='decision'?0:task.status==='review'?1:task.status==='blocked'?2:3;
+  const handoffNames={host_started:'宿主报告已启动',writer_busy:'宿主报告会话已有写入者',host_busy:'宿主正在处理其他工作',start_failed:'宿主报告启动失败',skipped:'宿主报告跳过'};
+  const retrievalNames={active_profile_not_configured:'已启用的检索配置未加载',text_mode:'服务处于文本模式',
+    local_runtime_not_installed:'缺少本地向量运行时',profile_build_pending:'向量索引尚未就绪'};
 
-  function mount({getState,api,run,setRoomTab,notice,memberForSeat,confirmAction,showMaterial,showSeatArchive,showRecord}) {
+  function mount({getState,api,run,setRoomTab,notice,memberForSeat,confirmAction,showMaterial,showSeatArchive,showRecord,download,openRole}) {
     const panel=node('section'),tab=node('button','任务'),toolbar=node('div'),status=node('p'),list=node('div'),detail=node('section');
     const dashboard=node('section'),dashboardTab=node('button','控制台');
     dashboard.id='officeTaskDashboard';dashboard.dataset.roomPanel='';dashboard.hidden=true;
@@ -255,6 +259,7 @@
         first.append(title);
         const status=task.status==='review'?'待验收':task.status==='blocked'&&task.blocker==='decision'?'待决定':names[task.status];
         const chip=badge(status,task.status);chip.title=describe(task);state.append(chip);
+        if(task.handoffOutcome)state.append(node('small',' · '+handoffNames[task.handoffOutcome]));
         const ownerName=active.has(task.ownerId)?task.ownerName:task.ownerName+' · 已离开或停用';
         row.append(first,preview('td','office-console-ellipsis',ownerName),state,node('td',stamp(task.updatedAt)));return row;
       }));
@@ -303,7 +308,7 @@
       const row=kind==='task'?tasks.find(t=>t.id===id)??activity.find(e=>e.kind===kind&&e.id===id):
         activity.find(e=>e.kind===kind&&e.id===id);
       const signature=JSON.stringify([kind,id,kind==='release'?[releaseAssessment,consoleData.priorities]:
-        kind==='settings'?policyRevision:[row?.revision,row?.at,row?.status]]);
+        kind==='settings'?policyRevision:[row?.revision,row?.at,row?.status,row?.handoffAt,row?.lastContactAt]]);
       if(signature===detailFingerprint)return;
       detailFingerprint=signature;
       const here=locationKey(),ticket=++selectionVersion;
@@ -380,15 +385,23 @@
         node('p','正式验收 · '+(task.status==='done'?'已验收':'尚无验收记录')));
       const content=(name,value)=>{if(value)body.append(node('strong',name),markdown(value));};
       content('目标',task.goal);content('验收证据要求',task.acceptance);
+      if(task.toolchain)drawToolchain(body,task.toolchain);
+      if(task.input)drawPinnedInput(body,task.input);
+      if(task.hostStatus)drawHostStatus(body,task);
       drawHandoff(view,task);
+      if(task.execution)drawExecution(view,task,async()=>{
+        const {task:updated}=await call({action:'get',taskId:task.id},task.officeId);
+        if(view.valid())drawConsoleTask(view,updated,saved);
+      });
       content('卡点',task.blockReport?.obstacle);content('需要决定',task.blockReport?.decision);
       content('阶段报告',task.progress?.note);
       if(task.progress?.materialId)body.append(button('查看阶段证据',()=>showMaterial(task.progress.materialId,0)));
       content('负责人交付',task.delivery?.summary??task.result);
+      if(task.deliveryInput)drawDeliveryInput(body,task.deliveryInput);
       for(const check of task.delivery?.checks??[]){
         const entry=styled('div','office-console-note');
         entry.append(node('strong',check.criterion),badge(check.conclusion?conclusions[check.conclusion]:'待确认',check.conclusion??'unknown'));
-        for(const value of [check.observed,check.evidenceVersion&&'证据版本 '+check.evidenceVersion])
+        for(const value of [evidenceActivities[check.activity],check.observed,check.evidenceVersion&&'证据版本 '+check.evidenceVersion])
           if(value)entry.append(node('p',value));
         if(check.evidence)entry.append(markdown(check.evidence));
         if(check.materialId)entry.append(button('查看共享材料',()=>showMaterial(check.materialId,0)));
@@ -404,7 +417,8 @@
           report.hidden=false;
           report.replaceChildren(node('h4','独立核验'),node('p','必查与抽查 '+packet.requiredCount+' 项 · 尚待核验 '+packet.pendingCount+' 项'));
           for(const check of packet.checks)
-            report.append(node('p',check.criterion+' · '+(findings[check.latestAudit?.outcome]??evidenceNames[check.evidenceStatus])));
+            report.append(node('p',[check.criterion,findings[check.latestAudit?.outcome]??evidenceNames[check.evidenceStatus],
+              evidenceActivities[check.latestAudit?.activity]].filter(Boolean).join(' · ')));
         }),report);
       }
       if(['active','paused'].includes(getState().office.office.state)){
@@ -469,6 +483,7 @@
             const preview=node('ul');
             for(const check of task.risk.checks)
               preview.append(node('li',check.criterion+' · '+evidenceNames[check.evidenceStatus]+
+                (check.activity?' · '+evidenceActivities[check.activity]:'')+
                 (check.observed?' · 观测 '+check.observed:'')+(check.reasons.length?' · '+check.reasons.map(r=>reasonNames[r]).join('、'):'')));
             row.append(node('p','抽查与必查 '+task.risk.requiredCount+' 项 · 尚待核验 '+task.risk.pendingCount+' 项'),preview);
             if(task.risk.missingCheckIds.length)row.append(node('p','缺少指定检查 · '+task.risk.missingCheckIds.join('、')));
@@ -479,6 +494,7 @@
             for(const check of task.checks){
               const item=node('li',(check.status==='verified'&&check.hasEvidence&&!check.referenceUnavailable?'负责人已验证 · ':'待确认 · ')+check.criterion);
               if(check.conclusion)item.append(node('span',' · '+conclusions[check.conclusion]));
+              if(check.activity)item.append(node('span',' · '+evidenceActivities[check.activity]));
               if(check.observed)item.append(node('p','观测 · '+check.observed));
               if(check.evidencePreview)item.append(node('p','证据 · '+check.evidencePreview));
               if(check.evidenceVersion)item.append(node('small','证据版本 · '+check.evidenceVersion));
@@ -560,27 +576,231 @@
         instruction=field(800,false,true),memory=field(300,false,true),members=memberChoices();
       const owner=select([['','选择专业角色'],...members.map(r=>[r.id,r.name])]);owner.required=true;
       const materials=(getState().office?.materials??[]).filter(m=>!m.state||m.state==='published');
-      const brief=select([['','无共同材料'],...materials.map(m=>[m.id,m.title])]);
+      const brief=select([['','无共同材料'],...materials.map(m=>[m.id,m.label??m.title??m.id])]);
+      const toolchain=toolchainEditor();
       const intro=node('p');owner.onchange=()=>{intro.textContent=members.find(r=>r.id===owner.value)?.introduction??'';};
       view.body.append(intro);
+      const readiness=node('p');
+      readiness.setAttribute('role','status');
+      let selected=0;
+      const display=owner.onchange;
+      owner.onchange=()=>{selected++;display();readiness.textContent='';};
+      const check=button('检查负责人接入和记忆',async()=>{
+        if(!owner.value){readiness.textContent='请选择负责人。';return;}
+        const ticket=++selected;
+        readiness.textContent='正在核对…';
+        try{
+          const {binding,memory,taskTools}=await api('guided-tasks/readiness',{officeId:scope(),roleId:owner.value});
+          if(!view.valid()||ticket!==selected)return;
+          const actual=memory.chat,profile=actual?.fresh&&actual.retrieval?actual.retrieval:memory.officeServer;
+          const status=profile.vector==='ready'?'向量已就绪':profile.vector==='configured'?'向量配置和索引就绪':'向量'+(profile.vector==='unverified'?'尚未验证':'不可用');
+          const reason=profile.fallbackReason&&(retrievalNames[profile.fallbackReason]??profile.fallbackReason);
+          const prefix=actual?.fresh&&actual.retrieval?'聊天诊断':'办公室服务配置 · 该聊天检索尚未核对';
+          const observed=actual?.fresh&&actual.retrieval&&actual.at?new Date(actual.at).toLocaleString():null;
+          const failure=actual?.fresh&&!actual.retrieval?
+            {approval_blocked:'聊天工具审批阻拦',tool_missing:'聊天缺少 Memory 工具',call_failed:'聊天调用失败'}[actual.outcome]:null;
+          const toolState={observed:'已验证可调用',approval_blocked:'审批阻拦',tool_missing:'工具缺失',call_failed:'调用失败'};
+          readiness.textContent=[binding?'角色已绑定':'角色未绑定',
+            '交付预检：'+(toolState[taskTools?.preflight]??'未验证'),
+            '任务更新工具：'+(toolState[taskTools?.updates]??'未验证'),prefix,profile.requestedProfile,
+            status,reason,profile.textAvailable?'文本检索可用':null,observed,failure].filter(Boolean).join(' · ');
+        }catch(error){if(view.valid()&&ticket===selected)readiness.textContent=error.message;}
+      });
+      const frozen=node('details'),sha=field(64,false),workspace=field(500,false),sourceVersion=field(160,false),artifact=field(36,false);
+      sha.pattern='[a-fA-F0-9]{64}';
+      frozen.append(node('summary','固定输入版本（可选）'),label('输入 SHA-256',sha),label('工作区或快照位置说明',workspace),
+        label('证据版本',sourceVersion),label('办公室共享附件 ID（可选）',artifact),
+        node('small','摘要对应共享附件、共同材料或角色可访问的外部快照。任务领取时返回相同的输入版本。'));
       const riskFields=[];
       const workType=field(80,false),target=field(160,false),requiredChecks=field(800,false,true);
       const riskLevel=select([['normal','常规'],['high','高风险']],'normal');
       if(page?.riskReview)riskFields.push(['工作类型（用于归集核验履历）',workType],['风险',riskLevel],
         ['目标版本（可选）',target],['指定检查编号（可选，逐行填写）',requiredChecks]);
       formFor(view,[['负责人',owner],['任务标题',title],['目标与范围',goal],['验收证据',acceptance],['共同材料（可选）',brief],
-        ['任务指导（可选）',instruction],['开工先查的 Memory 问题（默认用任务标题）',memory],...riskFields],'派给角色',async key=>{
+        ['任务指导（可选）',instruction],['开工先查的 Memory 问题（默认用任务标题）',memory],check,readiness,
+        frozen,toolchain.details,...riskFields],'派给角色',async key=>{
           const risk=page?.riskReview?{level:riskLevel.value,...(workType.value.trim()?{workType:workType.value.trim()}:{}),
             ...(target.value.trim()?{targetVersion:target.value.trim()}:{}),
             ...(requiredChecks.value.trim()?{requiredChecks:requiredChecks.value.split(/\s+/).filter(Boolean)}:{})}:undefined;
+          const manifest=toolchain.read();
+          const pin=[sha,workspace,sourceVersion,artifact].some(input=>input.value.trim())?{
+            sha256:sha.value.trim().toLowerCase(),...(workspace.value.trim()?{workspace:workspace.value.trim()}:{}),
+            ...(sourceVersion.value.trim()?{version:sourceVersion.value.trim()}:{}),...(artifact.value.trim()?{artifactId:artifact.value.trim()}:{}),
+          }:undefined;
+          if(pin&&!/^[a-f0-9]{64}$/.test(pin.sha256))throw Error('请填写固定输入的 64 位 SHA-256。');
           const data=await call(key({action:'create',ownerId:owner.value,title:title.value,goal:goal.value,acceptance:acceptance.value,
-            instruction:instruction.value.trim()||null,...(risk?{risk}:{}),...(brief.value?{briefMaterialId:brief.value}:{}),...(memory.value.trim()?{memoryQuery:memory.value.trim()}:{})}));
+            instruction:instruction.value.trim()||null,...(risk?{risk}:{}),...(brief.value?{briefMaterialId:brief.value}:{}),
+            ...(memory.value.trim()?{memoryQuery:memory.value.trim()}:{}),...(manifest?{toolchain:manifest}:{}),...(pin?{input:pin}:{})}));
           if(view.valid()){dirty=false;notice('已派单，等待角色领取。');await refresh({force:true});if(view.valid())await openTask(data.task.id);}
         });
+    }
+    function toolchainEditor(manifest){
+      const details=node('details'),toolList=node('div'),fileList=node('div'),tools=[],files=[];
+      function addRow(list,entries,fields,values){
+        const row=node('fieldset');
+        const inputs=fields.map(([key,title,element])=>{
+          element.value=values[key]??element.value;
+          row.append(label(title,element));
+          return [key,element];
+        });
+        const entry=()=>Object.fromEntries(inputs.map(([key,element])=>[key,element.value.trim()]).filter(([,value])=>value));
+        entries.push(entry);
+        row.append(button('移除',()=>{
+          entries.splice(entries.indexOf(entry),1);row.remove();dirty=true;
+        }));
+        list.append(row);
+      }
+      function addTool(value={}){
+        addRow(toolList,tools,[['name','工具名称',field(80)],['path','绝对路径（留空查 PATH）',field(500,false)],
+          ['version','版本（可选）',field(160,false)]],value);
+      }
+      function addFile(value={}){
+        addRow(fileList,files,[['path','文件或目录（绝对路径）',field(500)],
+          ['access','所需权限',select([['read','读取'],['read_write','读写']],'read')],
+          ['sha256','文件 SHA-256（可选）',field(64,false)]],value);
+      }
+      const read=()=>tools.length||files.length?{...(tools.length?{tools:tools.map(entry=>entry())}:{}),
+        ...(files.length?{files:files.map(entry=>entry())}:{})}:null;
+      for(const tool of manifest?.tools??[])addTool(tool);
+      for(const file of manifest?.files??[])addFile(file);
+      const initial=JSON.stringify(read());
+      const add=(entries,append)=>{
+        if(entries.length>=12){notice('每份清单最多 12 个工具和 12 个文件或目录。');return;}
+        append();dirty=true;
+      };
+      details.append(node('summary','工具链清单（可选）'),node('small','填写目标宿主上的路径和所需权限。工具版本为声明值。'),
+        button('添加工具',()=>add(tools,addTool)),toolList,button('添加文件或目录',()=>add(files,addFile)),fileList);
+      return {details,read(){
+        const value=read();
+        return JSON.stringify(value)===initial?undefined:value;
+      }};
+    }
+    function drawToolchain(parent,manifest){
+      const details=node('details'),list=node('ul');
+      details.append(node('summary','工具链清单'));
+      for(const tool of manifest.tools??[])
+        list.append(node('li',[tool.name,tool.path??'从宿主 PATH 查找',tool.version&&'声明版本 '+tool.version].filter(Boolean).join(' · ')));
+      for(const file of manifest.files??[])
+        list.append(node('li',[file.path,file.access==='read'?'需能读取':'需能读写',file.sha256&&'SHA-256 '+file.sha256].filter(Boolean).join(' · ')));
+      details.append(list,button('下载工具链清单',()=>download(JSON.stringify(manifest,null,2)+'\n','office-toolchain.json')),
+        node('p','在目标宿主运行 mindpond-office-doctor --toolchain office-toolchain.json 检查路径与权限。可加 --verify-digests 核对文件摘要。'));
+      parent.append(details);
     }
     async function openTask(id) {
       if(!current())return;
       return switchDetail(()=>readTask(id));
+    }
+    function drawDeliveryInput(parent,input){
+      const labels={host_snapshot:'宿主交付关联的快照',reported_digest_matched:'负责人报告的摘要与任务输入一致',
+        digest_not_reported:'已关联任务输入，负责人未报告实际使用的摘要'};
+      const line=node('p',labels[input.basis]+' · ');
+      if(input.materialId)line.append(button(input.title||'打开输入材料',()=>showMaterial(input.materialId,0)));
+      else if(input.filename)line.append(node('span',input.filename));
+      if(input.version&&input.version!=='unversioned')line.append(node('span',' · '+input.version));
+      const digest=node('code',input.sha256);
+      digest.title='输入 SHA-256';
+      line.append(node('small',' SHA-256 '),digest);
+      parent.append(line);
+    }
+    function drawPinnedInput(parent,input){
+      const details=node('details'),kind={artifact:'办公室共享附件',material:'已发布材料',external:'外部快照，摘要由派单者指定'};
+      details.append(node('summary','固定输入 · '+(input.version??kind[input.kind])),
+        node('p',kind[input.kind]+(input.available===false?' · 当前不可用':'')),
+        node('p','SHA-256 '+input.sha256));
+      if(input.workspace)details.append(node('p','位置 · '+input.workspace));
+      if(input.materialId)details.append(button(input.title??'查看共同材料',()=>showMaterial(input.materialId,0)));
+      if(input.artifactId)details.append(node('p',(input.filename??'附件 ID')+' · '+input.artifactId));
+      parent.append(details);
+    }
+    function drawHostStatus(parent,task){
+      const {connected,lastContactAt,handoff}=task.hostStatus,box=node('section');
+      box.className='office-item';
+      box.append(node('h5','宿主交接'),node('p',handoff?handoffNames[handoff.outcome]+(handoff.source==='launcher'?' · 外部启动器':'')+' · '+new Date(handoff.at).toLocaleString():
+        connected?'角色已绑定 · 当前宿主没有启动回执':'负责人尚未绑定聊天'));
+      if(lastContactAt)box.append(node('p','最近 MCP 通信 · '+new Date(lastContactAt).toLocaleString()));
+      if(openRole)box.append(button('查看负责人连接',()=>openRole(task.ownerId)));
+      if(connected&&download&&getState().office?.office.state==='active'){
+        box.append(button('签发启动器回执凭据',async()=>{
+          const context=locationKey();
+          if(!await confirmAction('为这个任务授权外部启动器上报“会话已有写入者”，有效期 10 分钟？重新签发会撤销上一份凭据。'))return;
+          if(locationKey()!==context||!current())return;
+          const grant=await api('guided-tasks/launcher-grant',{officeId:task.officeId??scope(),taskId:task.id,expectedRevision:task.revision});
+          if(locationKey()!==context||!current())return;
+          const url=new URL('./api/office-admin/guided-tasks/launcher-receipt',location.href).href;
+          download(JSON.stringify({url,token:grant.token,expiresAt:grant.expiresAt,taskId:task.id},null,2)+'\n','mindpond-launcher-receipt.json');
+          notice('回执凭据已下载。请作为宿主秘密保存，仅在确认写锁占用时使用。');
+        }));
+      }
+
+      if(handoff?.outcome==='writer_busy'){
+        box.append(node('p','恢复会话未成功。任务仍待领取，当前回执不能确认原聊天在线、收到任务或开始执行。'));
+        const instructions=field(2000,false,true);
+        instructions.readOnly=true;instructions.rows=4;
+        instructions.value='请先确认当前聊天绑定的是此任务的负责人，然后通过 MindPond Office 读取并处理任务。'+
+          '办公室 ID：'+(task.officeId??scope())+'，任务 ID：'+task.id+'。'+
+          '请先调用 office_guided_task_read，参数为 '+JSON.stringify({action:'get',officeId:task.officeId??scope(),taskId:task.id})+
+          '。核对身份、输入与验收要求后再领取；无法处理时说明原因。';
+        instructions.onclick=()=>instructions.select();
+        box.append(node('p','可将下面的指引粘贴到负责人已打开的聊天，也可查看负责人连接后切换聊天。'),
+          label('原聊天领取指引',instructions),button('复制领取指引',async()=>{
+            try{await navigator.clipboard.writeText(instructions.value);notice('已复制领取指引，请在负责人聊天中粘贴。');}
+            catch{instructions.focus();instructions.select();notice('请复制已选中的领取指引。');}
+          }),node('small','客户端提示额度不足时，任务仍未交付。请检查该客户端的额度或改用可用会话，并以实际交付和独立核验为准。'));
+      }
+      parent.append(box);
+    }
+    function drawExecution(view,task,reload){
+      const e=task.execution, room=getState().office?.office;
+      const running=['queued','claimed','started','stop_requested'].includes(e?.state);
+      const canSchedule=room?.state==='active'&&!running&&(task.status==='queued'||(e?.roleId===task.ownerId&&task.status==='working'));
+      if(!e&&!canSchedule)return;
+      const states={queued:'已授权 · 等待宿主领取',claimed:'宿主已领取 · 准备中',started:'宿主已报告开始',stop_requested:'已请求停止 · 等待宿主确认',
+        stopped:'已停止',failed:'执行失败',interrupted:'执行已超时 · 等待核对',superseded:'任务、材料或聊天绑定已变化',expired:'授权已到期',submitted:'报告已提交'};
+      const failures={engine_failed:'模型执行失败',scope_changed:'角色或任务权限变化',source_unavailable:'快照无法读取或校验未通过',
+        timed_out:'超过执行时限',stop_unconfirmed:'宿主未确认模型回合已停止',interrupted:'执行中断',writer_busy:handoffNames.writer_busy};
+      const box=node('section');
+      box.className='office-item';
+      box.append(node('h5','PondBridge 审查'));
+      const update=async (action,options={})=>{
+        await api('guided-tasks/execution',{action,officeId:task.officeId,taskId:task.id,expectedRevision:task.revision,...options});
+        if(view.valid())await reload();
+      };
+      if(e){
+        box.append(node('p',states[e.state]??e.state));
+        if(e.failure)box.append(node('p',failures[e.failure]??e.failure));
+        if(e.resultSha256){
+          const hash=node('code',e.resultSha256);
+          const line=node('p','报告 SHA-256 ');
+          line.append(hash);box.append(line);
+        }
+        const buttons=node('div');buttons.className='office-toolbar';
+        buttons.append(button('查看冻结材料',()=>showMaterial(e.source.materialId,0)));
+        if(e.resultMaterialId)buttons.append(button('打开审查报告',()=>showMaterial(e.resultMaterialId,0)));
+        if(running&&e.state!=='stop_requested')buttons.append(button('停止审查',async()=>{
+          if(await confirmAction('停止这次宿主审查？Office 任务将保留。')&&view.valid())await update('stop');
+        }));
+        box.append(buttons);
+      }
+      if(canSchedule){
+        const materials=(room.id===task.officeId?getState().office.materials:[])??[];
+        const snapshots=materials.filter(m=>m.state==='published'&&m.bytes<=48000);
+        const options=snapshots.map(m=>[m.id,m.label+' · '+m.version]);
+        if(task.brief?.materialId&&!options.some(([id])=>id===task.brief.materialId))
+          options.push([task.brief.materialId,'任务共同材料']);
+        const input=select([['','选择已发布的文本材料'],...options],task.brief?.materialId??'');
+        const details=node('details'),officeKey=field(160);
+        officeKey.value=task.officeId;officeKey.readOnly=true;officeKey.onclick=()=>officeKey.select();
+        details.append(node('summary',e?'授权重新审查':'授权宿主审查'),
+          node('p','启用接单的 PondBridge 会让负责人配置的模型审查所选文本（最多 48 KB）和任务说明。审核结果回到此任务。'),
+          label('PondBridge 接单使用的办公室编号',officeKey),label('冻结快照',input));
+        const send=button('确认授权',async()=>{
+          if(!input.value||!await confirmAction('授权将此快照和任务说明发送给负责人配置的模型进行审查？')||!view.valid())return;
+          send.disabled=true;
+          try{await update('schedule',{materialId:input.value});}finally{send.disabled=false;}
+        });
+        details.append(send);box.append(details);
+      }
+      view.body.append(box);
     }
     async function readTask(id){
       setRoomTab(panel.id);
@@ -590,6 +810,15 @@
       const body=view.body;
       body.replaceChildren(node('h4',task.title),node('p',describe(task)+' · '+memberName(task.ownerId)+' · 任务版本 '+task.revision),
         button('刷新详情',()=>openTask(id)),button('模型用量',()=>switchDetail(()=>showUsage(task))));
+      if(task.receipts){
+        const steps=[['首次入队',task.receipts.queuedAt],['本轮领取',task.receipts.claimedAt],
+          ['交付',task.receipts.submittedAt],['验收',task.receipts.acceptedAt]];
+        const receipts=steps.filter(([,at])=>at!=null).map(([label,at])=>label+' '+new Date(at).toLocaleString());
+        if(receipts.length)body.append(node('p',receipts.join(' · ')));
+      }
+      drawExecution(view,task,()=>openTask(task.id));
+      if(task.hostStatus)drawHostStatus(body,task);
+      if(task.status==='queued'&&task.execution?.state!=='queued')body.append(node('p','已保存派单。负责人可在绑定的聊天中查看任务。'));
       if(task.releaseRule)body.append(node('p','放行检查 · '+releaseRules.find(([key])=>key===task.releaseRule)?.[1]));
       drawHandoff(view,task);
       drawReassign(view,task,async()=>{
@@ -601,6 +830,8 @@
       if(task.risk?.targetVersion)body.append(node('p','目标版本 · '+task.risk.targetVersion));
       if(task.risk?.requiredChecks?.length)body.append(node('p','指定检查 · '+task.risk.requiredChecks.join('、')));
       if(task.brief)body.append(button('查看共同材料',()=>showMaterial(task.brief.materialId,0)));
+      if(task.input)drawPinnedInput(body,task.input);
+      if(task.toolchain)drawToolchain(body,task.toolchain);
       if(task.evidenceIndex){
         const shared=node('div');
         body.append(button('查看同批共享证据',async()=>{
@@ -668,10 +899,12 @@
       if(task.delivery){
         const delivery=node('section');delivery.className='office-item';
         delivery.append(node('h5',task.status==='working'?'上一次交付':'交付与验收证据'),markdown(task.delivery.summary));
+        if(task.deliveryInput)drawDeliveryInput(delivery,task.deliveryInput);
         for(const check of task.delivery.checks){
           const row=node('div');row.className='office-task-check';
           row.append(node('strong',(check.status==='verified'?'负责人已验证 · ':'尚未验证 · ')+check.criterion));
           if(check.conclusion)row.append(node('p','报告结论 · '+conclusions[check.conclusion]));
+          if(check.activity)row.append(node('p','取证方式 · '+evidenceActivities[check.activity]));
           if(check.expected)row.append(node('p','预期 · '+check.expected));
           if(check.observed)row.append(node('p','观测 · '+check.observed));
           if(check.evidenceVersion)row.append(node('p','证据版本 · '+check.evidenceVersion));
@@ -758,8 +991,11 @@
     function showGuidance(task,resolveDecision=false) {
       const view=openDetail(task.title+(resolveDecision?' · 回答阻塞':' · 更新指导')),instruction=field(800,resolveDecision,true),memory=field(300,false,true);
       instruction.value=resolveDecision?'':task.guidance.instruction??'';memory.value=task.guidance.memory?.arguments.task??'';
-      formFor(view,[[resolveDecision?'决定与下一步':'任务指导',instruction],['Memory 检索问题（清空可关闭此提醒）',memory]],resolveDecision?'发布决定并交回负责人':'发布指导',async key=>{
-        await call(key({action:'guide',taskId:task.id,expectedRevision:task.revision,instruction:instruction.value.trim()||null,memoryQuery:memory.value.trim()||null,...(resolveDecision?{resolveDecision:true}:{})}));
+      const toolchain=toolchainEditor(task.toolchain);
+      formFor(view,[[resolveDecision?'决定与下一步':'任务指导',instruction],['Memory 检索问题（清空可关闭此提醒）',memory],toolchain.details],resolveDecision?'发布决定并交回负责人':'发布指导',async key=>{
+        const manifest=toolchain.read();
+        await call(key({action:'guide',taskId:task.id,expectedRevision:task.revision,instruction:instruction.value.trim()||null,
+          memoryQuery:memory.value.trim()||null,...(manifest===undefined?{}:{toolchain:manifest}),...(resolveDecision?{resolveDecision:true}:{})}));
         if(view.valid()){dirty=false;await refresh({force:true});if(view.valid())await openTask(task.id);}
       });
     }
@@ -801,13 +1037,14 @@
       for(const check of packet.checks){
         const item=node('li');
         item.append(node('strong',check.criterion+' · '+evidenceNames[check.evidenceStatus]));
-        for(const [name,value] of [['报告结论',conclusions[check.conclusion]],['预期',check.expected],['报告观测',check.observed],['证据版本',check.evidenceVersion],
+        for(const [name,value] of [['报告结论',conclusions[check.conclusion]],['取证方式',evidenceActivities[check.activity]],['预期',check.expected],['报告观测',check.observed],['证据版本',check.evidenceVersion],
           ['回执',check.receipt],['需复核原因',check.reasons.map(r=>reasonNames[r]).join('、')]])
           if(value)item.append(node('p',name+' · '+value));
         if(check.materialId)item.append(button('查看共享证据',()=>showMaterial(check.materialId,0)));
         if(check.artifactId)item.append(node('p','附件 · '+check.artifactId));
         if(check.latestAudit)item.append(node('p','核验 · '+findings[check.latestAudit.outcome]+' · '+check.latestAudit.observed+
-          ' · '+check.latestAudit.source+' · '+(check.latestAudit.by.startsWith('human:')?'用户':memberName(check.latestAudit.by))));
+          ' · '+check.latestAudit.source+' · '+(check.latestAudit.by.startsWith('human:')?'用户':memberName(check.latestAudit.by))+
+          (check.latestAudit.activity?' · '+evidenceActivities[check.latestAudit.activity]:'')));
         list.append(item);
       }
       view.body.append(list);
@@ -816,11 +1053,13 @@
       if(task.status!=='review'||getState().office?.office.state!=='active'||!packet.checks.length)return;
       const index=select(packet.checks.map(check=>[String(check.index),check.criterion]),String(packet.checks[0].index));
       const outcome=select(Object.entries(findings),'confirmed'),method=select([['manual','人工查看'],['script','宿主脚本']],'manual');
+      const activity=select([['','未标注'],...Object.entries(evidenceActivities)]);
       const observed=field(400,true,true),source=field(240),evidenceVersion=field(160,false);
-      formFor(view,[['已实际核验的检查',index],['结果',outcome],['核验方法',method],['实际观测',observed],
+      formFor(view,[['已实际核验的检查',index],['结果',outcome],['核验方法',method],['取证方式（可选）',activity],['实际观测',observed],
         ['来源或脚本运行编号',source],['实际核验的版本',evidenceVersion]],'记录独立核验',async key=>{
         await call(key({action:'audit',taskId:task.id,audit:{submissionId:packet.submissionId,entries:[{
           index:Number(index.value),outcome:outcome.value,method:method.value,observed:observed.value,source:source.value,
+          ...(activity.value?{activity:activity.value}:{}),
           ...(evidenceVersion.value.trim()?{evidenceVersion:evidenceVersion.value.trim()}:{})
         }]}}));
         if(view.valid()){dirty=false;await refresh({force:true});if(view.valid())await showPacket(task,{includeRoutine});}

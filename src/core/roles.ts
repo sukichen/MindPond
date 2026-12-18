@@ -27,6 +27,21 @@ export const ROLE_BINDING_CHAT_POLICY = `(NOT EXISTS (
     AND chat.principal=b.principal AND chat.source IN ('codex','opencode')
 ))`;
 
+const roleSelect = `SELECT r.*,b.id binding_id,b.epoch,b.last_seen,r.id directory_key,b.connector_id,b.runtime_id,a.name connector_name,a.host,a.state host_state,c.source chat_source,c.native_chat_id,
+      EXISTS(SELECT 1 FROM memory_role_credentials c WHERE c.role_id=r.id AND c.state='active') hasMemoryCredential,
+      cl.parent_id cloneParentId,cl.parent_name cloneParentName,cl.revision cloneRevision,
+      CASE WHEN f.role_id IS NOT NULL THEN 'returned' ELSE cl.state END cloneState
+      FROM character_roles r LEFT JOIN role_bindings b ON b.role_id=r.id AND b.state='active'
+        AND ${ROLE_BINDING_CHAT_POLICY}
+      LEFT JOIN role_clones cl ON cl.role_id=r.id LEFT JOIN role_clone_returns f ON f.role_id=r.id
+      LEFT JOIN office_agents a ON a.id=b.connector_id LEFT JOIN role_chat_sessions c ON c.runtime_id=b.runtime_id AND c.connector_id=b.connector_id AND c.principal=b.principal`;
+function projectDirectoryRole({connector_id,connector_name,runtime_id,host,host_state,chat_source,native_chat_id,...role}:Row){
+  return {...role,connection:role.binding_id?{
+    connectorId:connector_id,name:connector_name??connector_id,host,hostState:host_state,chat:native_chat_id?{source:chat_source,id:native_chat_id}:null,
+    chatRef:runtime_id,bindingId:role.binding_id,lastSeen:role.last_seen
+  }:null};
+}
+
 export function roleRuntimeId(principal: string, connector: string, source: string, label: string) {
   return createHash('sha256').update(JSON.stringify([principal, connector, source, label])).digest('hex');
 }
@@ -269,7 +284,7 @@ export class RoleStore {
           if(row.state!=='pending')fail('Only pending applications may be cancelled','invalid_input');
           await this.db.run("UPDATE role_applications SET state='cancelled',revision=revision+1 WHERE id=?", [row.id]);
           await this.event(null, 'application_cancelled', { applicationId: row.id });
-          return { applicationId: row.id, state: 'cancelled' };
+          return { applicationId: row.id, state: 'cancelled', revision: row.revision+1 };
         }
         if (await this.binding(actor, false)) fail('This session already has a character; user edits its profile in the workbench','invalid_input');
         if (await this.db.get('SELECT 1 FROM role_applications WHERE principal=? AND connector_id=? AND runtime_id=? AND state=?', [actor.principal, actor.agentId, actor.runtimeId, 'pending'])) fail('An application is already pending; call role_sync','invalid_input');
@@ -280,7 +295,7 @@ export class RoleStore {
         await this.db.run('INSERT INTO role_applications VALUES(?,?,?,?,?,?,?,?,?,1,NULL,?)', [id, actor.principal, actor.agentId, actor.runtimeId, actor.runtimeMode ?? 'connection', i.name, i.introduction, i.reason, 'pending', this.clock()]);
         await this.db.run('DELETE FROM role_connection_requests WHERE principal=? AND connector_id=? AND runtime_id=?',[actor.principal,actor.agentId,actor.runtimeId]);
         await this.event(null, 'application_submitted', { applicationId: id, principal: actor.principal, connectorId: actor.agentId });
-        return { applicationId: id, state: 'pending', nextAction: 'The user can approve in MindPond → 协作办公室 → 待审核. role_sync reads the approval state; continue in the same chat.' };
+        return { applicationId: id, state: 'pending', revision: 1, statusCall:{tool:'role_application',arguments:{action:'status'}}, nextAction: 'The user can approve in MindPond → 协作办公室 → 待审核. role_sync reads the approval state; continue in the same chat.' };
       });
     });
   }
@@ -477,26 +492,22 @@ export class RoleStore {
     await this.db.run(`UPDATE office_sessions SET state='closed' WHERE id IN (${sessions})`, [roleId]);
     await this.db.run(`UPDATE office_items SET status='open',revision=revision+1,epoch=epoch+1,lease_hash=NULL,lease_until=NULL,session_id=NULL WHERE status='claimed' AND session_id IN (${sessions})`, [roleId]);
   }
+  async profile(id:string,a?:TrustedCallContext){
+    this.admin(a);
+    const row=await this.db.get<Row>(`${roleSelect} WHERE r.id=? AND r.state<>'merged'
+      AND (cl.role_id IS NULL OR cl.state<>'purged' AND f.archived_at IS NULL)`,[id]);
+    if(!row)return fail('Role profile unavailable','not_found');
+    return projectDirectoryRole(row);
+  }
   async registry(a?: TrustedCallContext, windows:DirectoryWindows={}) {
     this.admin(a);
     // Capture BEFORE reading rows: another process may commit while we read.
     // A stale snapshot then leaves a newer revision to fetch on the next poll.
     const revision=(await this.db.get<Row>('SELECT COALESCE(MAX(seq),0) n FROM role_events'))!.n;
     const directoryRevision=await this.directoryRevision(windows);
-    const roleSelect = `SELECT r.*,b.id binding_id,b.epoch,b.last_seen,r.id directory_key,b.connector_id,b.runtime_id,a.name connector_name,a.host,a.state host_state,c.source chat_source,c.native_chat_id,
-      EXISTS(SELECT 1 FROM memory_role_credentials c WHERE c.role_id=r.id AND c.state='active') hasMemoryCredential,
-      cl.parent_id cloneParentId,cl.parent_name cloneParentName,cl.revision cloneRevision,
-      CASE WHEN f.role_id IS NOT NULL THEN 'returned' ELSE cl.state END cloneState
-      FROM character_roles r LEFT JOIN role_bindings b ON b.role_id=r.id AND b.state='active'
-        AND ${ROLE_BINDING_CHAT_POLICY}
-      LEFT JOIN role_clones cl ON cl.role_id=r.id LEFT JOIN role_clone_returns f ON f.role_id=r.id
-      LEFT JOIN office_agents a ON a.id=b.connector_id LEFT JOIN role_chat_sessions c ON c.runtime_id=b.runtime_id AND c.connector_id=b.connector_id AND c.principal=b.principal`;
     const rolePage=await adminDirectory(this.db,roleSelect,"r.state<>'merged' AND cl.role_id IS NULL",[],windows.roles);
     const clonePage=await adminDirectory(this.db,roleSelect,"r.state<>'merged' AND cl.state<>'purged' AND f.archived_at IS NULL",[],windows.clones);
-    const rows=[...rolePage.rows,...clonePage.rows];
-    const roles=rows.map(({connector_id,connector_name,runtime_id,host,host_state,chat_source,native_chat_id,...role})=>({...role,connection:role.binding_id?{
-      connectorId:connector_id,name:connector_name??connector_id,host,hostState:host_state,chat: native_chat_id?{source:chat_source,id:native_chat_id}:null,chatRef:runtime_id,bindingId:role.binding_id,lastSeen:role.last_seen
-    }:null}));
+    const roles=[...rolePage.rows,...clonePage.rows].map(projectDirectoryRole);
     const pending=await adminDirectory(this.db,"SELECT p.*,p.id directory_key,c.source chat_source,c.native_chat_id,a.name connector_name,a.host,a.state host_state FROM role_applications p JOIN office_agents a ON a.id=p.connector_id LEFT JOIN role_chat_sessions c ON c.runtime_id=p.runtime_id AND c.connector_id=p.connector_id AND c.principal=p.principal","p.state='pending'",[],windows.pending);
     const mappings = await this.db.all('SELECT * FROM role_seats');
     const links = await this.db.all('SELECT sender,recipient FROM role_links ORDER BY sender,recipient');

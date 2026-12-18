@@ -1,6 +1,7 @@
 /** Authenticated per-call correlation for hosts that multiplex MCP across chats.
  * No secret enters prompts. Bind the proof to the exact tool and arguments. */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import {reminderHooks} from './opencode-reminders.js';
 import { MindPondError } from '../core/errors.js';
 /** Host-supplied per-call metadata. Codex emits threadId (not sessionId):
  * forked chats can share a session tree but must have separate role bindings.
@@ -79,6 +80,58 @@ export default async function(host){
   if(!token)throw Error('MindPond host credential is missing; configure it outside chat');
   output.args.hostContext=signHostSession(input.sessionID,input.tool.slice(prefix.length),output.args,token);
  }};
+}
+`;
+}
+
+/** Standalone optional companion for the existing per-chat OpenCode connection.
+ * Probe before transmitting any text. Close every short-lived transport. */
+export function renderReminderPlugin(){
+  return `import {createHash,createHmac} from 'node:crypto';
+${canonical.toString()}
+${signHostSession.toString()}
+${reminderHooks.toString().includes('__name(')?'const __name=fn=>fn;':''}
+${reminderHooks.toString()}
+export default async function(host){
+ return reminderHooks(async(session,query,signal,refresh)=>{
+  const {data}=await host.client.config.get();
+  const matches=Object.entries(data?.mcp?.servers||data?.mcp||{}).filter(([name,c])=>
+    /^mindpond_memory(?:_|$)/.test(name)&&c.enabled!==false&&c.type==='remote'&&c.url&&
+    !Object.keys(c.headers||{}).some(k=>k.toLowerCase()==='x-mindpond-identity'));
+  if(matches.length!==1)return;
+  const server=matches[0][1],url=new URL(server.url);
+  if(!url.pathname.replace(/\\/$/,'').endsWith('/memory/mcp')||url.username||url.password||url.search||url.hash)return;
+  const authorization=(server.headers?.Authorization||server.headers?.authorization||'').replace(/\\{env:([^}]+)\\}/g,(_,name)=>process.env[name]||'');
+  if(!authorization.startsWith('Bearer ')||!authorization.slice(7))return;
+  const headers={'Content-Type':'application/json',Accept:'application/json, text/event-stream',Authorization:authorization};
+  let id=0;
+  async function send(method,params){
+   const response=await fetch(url,{method:'POST',headers,redirect:'error',signal,body:JSON.stringify({jsonrpc:'2.0',...(method.startsWith('notifications/')?{}:{id:++id}),method,params})});
+   if(!response.ok)throw Error('MindPond unavailable');
+   if(method==='initialize')headers['Mcp-Session-Id']=response.headers.get('mcp-session-id');
+   if(response.status===202)return;
+   const data=await response.json();
+   if(data.error)throw Error('MindPond unavailable');
+   return data.result;
+  }
+  async function select(input){
+   const args={tool:'memory_prompt_hints',arguments:input};
+   args.hostContext=signHostSession(session,'memory_action',args,authorization.slice(7));
+   const result=await send('tools/call',{name:'memory_action',arguments:args});
+   return result.isError?null:JSON.parse(result.content[0].text);
+  }
+  try{
+    const hello=await send('initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'mindpond-reminders',version:'1'}});
+    if(!headers['Mcp-Session-Id'])return;
+    headers['MCP-Protocol-Version']=hello.protocolVersion;
+    await send('notifications/initialized',{});
+    if(refresh)return await select(refresh);
+    const probe=await select({});
+    if(probe?.enabled)return await select({query,stamp:probe.stamp});
+  }finally{
+    if(headers['Mcp-Session-Id'])await fetch(url,{method:'DELETE',headers,redirect:'error',signal:AbortSignal.timeout(2000)}).catch(()=>{});
+  }
+ });
 }
 `;
 }

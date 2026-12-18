@@ -215,7 +215,7 @@ export class OfficeCollaboration {
     async host(i: Row, a?: TrustedCallContext) {
         const b = await this.identity(a);
         if (i.action === 'status')
-            return { identity: { roleId: b.role_id, bindingId: b.id }, report: await this.db.get('SELECT payload,observed_at FROM office_host_reports WHERE role_id=?', [b.role_id]), controls: await this.controls(b.role_id, a) };
+            return { identity: { roleId: b.role_id, bindingId: b.id }, report: await this.db.get('SELECT payload,observed_at FROM office_host_reports WHERE role_id=? AND binding_id=?', [b.role_id,b.id]), controls: await this.controls(b.role_id, a) };
         if (i.action === 'confirm')
             return this.write(async () => {
                 const row = await this.db.get<Row>('SELECT * FROM office_host_reports WHERE role_id=? AND binding_id=?', [b.role_id, b.id]);
@@ -317,7 +317,9 @@ export class OfficeCollaboration {
                 throw new MindPondError('temporarily_unavailable', 'Response storage is full; retry later');
             await this.db.run('INSERT INTO office_response_pages VALUES(?,?,?,?)', [id, actor, JSON.stringify(result), this.clock() + 3600000]);
             const characters=Math.min(1024,Math.max(64,Math.floor((budget-1200)/12)));
-            const response:Row={ ...(result.isError ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify({ paged: true, id, tool: 'office_context', action: 'page', offset: 0, characters, nextCall:{tool:'office_context',arguments:{action:'page',id,offset:0,characters}}, totalBytes: Buffer.byteLength(JSON.stringify(result)), notice: 'Complete invocation snapshot retained for one hour, not live state. Read pages before repeating a mutation; recheck role_sync before new work. Correlation and identity are in the retained response.' }) }] };
+            const response:Row={ ...(result.isError ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify({ paged: true, id, tool: 'office_context', action: 'page', offset: 0, characters, nextCall:{tool:'office_context',arguments:{action:'page',id,offset:0,characters}}, totalBytes: Buffer.byteLength(JSON.stringify(result)), notice: 'Complete invocation snapshot retained for one hour, not live state. Read pages before repeating a mutation; recheck role_sync before new work. Read the retained response for full details.' }) }] };
+            if(result.structuredContent&&Buffer.byteLength(JSON.stringify({...response,structuredContent:result.structuredContent}))<=budget)
+                response.structuredContent=result.structuredContent;
             // Keep whole human guidance visible when it fits, even if the large payload needs paging.
             for(const entry of result.content??[]){
                 if(entry.type!=='text')continue;

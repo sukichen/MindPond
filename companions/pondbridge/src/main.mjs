@@ -24,6 +24,7 @@ import {OpenCodeWorker} from './opencode-workers.mjs';
 import {AppSettings} from './app-settings.mjs';
 import {RoleProviders} from './role-providers.mjs';
 import {RoleTools} from './role-tools.mjs';
+import {OfficeTaskRunner} from './office-task-runner.mjs';
 import {ImageGeneration} from './image-generation.mjs';
 import {DoubaoSearch} from './doubao-search.mjs';
 import {VpsStatus} from './vps-status.mjs';
@@ -98,6 +99,10 @@ bridge.attachments=new Attachments({runtime:cfg.runtime,store,bridge});
 if(bridge.roles&&cfg.managed)bridge.settings=new AppSettings({bridge,runtime:cfg.runtime,envFile:path.join(cfg.root,'.env'),configFile:path.join(cfg.runtime,'config','opencode.json'),restart:process.env.INVOCATION_ID?()=>new Promise((resolve,reject)=>{
   const restarter=spawn('systemctl',['--user','restart','pondbridge.service'],{stdio:'ignore',detached:true});restarter.once('error',reject);restarter.once('exit',code=>code===0?resolve():reject(Error('restart_failed')));
 }):null});
+if(bridge.roles){
+  bridge.officeTaskRunner=new OfficeTaskRunner({bridge,store,managedOpenCode:cfg.managed});
+  bridge.officeTaskRunner.start();
+}
 const qq=cfg.qq?new QQ({bridge,store}):null;
 const server=createServer({bridge,store,root:cfg.root,qq});
 server.listen(cfg.port,'127.0.0.1',()=>console.log(JSON.stringify({event:'ready',url:`http://127.0.0.1:${server.address().port}`,engine:cfg.engine,qq:cfg.qq?'starting':'off'})));

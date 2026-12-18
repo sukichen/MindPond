@@ -6,30 +6,131 @@
   const COLORS = Object.assign(Object.create(null), { fact: '#55b8ff', decision: '#d48aff', lesson: '#5af0bc', skill: '#ffc96b', event: '#708ca5' });
   const hash = value => { let h = 2166136261; for (const c of String(value)) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); } return h >>> 0; };
   const dimensionColor=id=>COLORS[id]||(COLORS[id]='#'+[0,8,16].map(shift=>(100+((hash(id)>>>shift)&127)).toString(16).padStart(2,'0')).join(''));
-  const unit = (id, salt) => hash(id + ':' + salt) / 4294967295;
+  // Stable noise per ID, independent of input order, owner and dimension.
+  function unit(id, salt) {
+    let h=hash(salt+':'+id);
+    h=Math.imul(h^(h>>>16),0x7feb352d);
+    h=Math.imul(h^(h>>>15),0x846ca68b);
+    return ((h^(h>>>16))>>>0)/4294967296;
+  }
   const rgba = (hex, alpha = 1) => {
     const h = (COLORS[hex] || (String(hex).startsWith('#')?hex:dimensionColor(hex))).replace('#', '');
     return [parseInt(h.slice(0, 2), 16) / 255, parseInt(h.slice(2, 4), 16) / 255, parseInt(h.slice(4, 6), 16) / 255, alpha];
   };
   const isEvent = n => n.dimension === 'event' || n.layer === 'L0';
   const identities = n => [...new Set((Array.isArray(n.dimensions) && n.dimensions.length ? n.dimensions : [n.dimension || 'fact']).filter(d => typeof d==='string' && d !== 'event').map(d=>{dimensionColor(d);return d;}))];
-  // Allocate angular space by sqrt(count), so a large dimension gets room
-  // without pushing smaller dimensions into invisible corners. The golden-ratio
-  // angle sequence avoids the regular dot-grid pattern of an ordinary spiral.
-  function place(n, index, total, start=0, span=TAU) {
-    if(isEvent(n)){
-      const angle=unit(n.id,1)*TAU,radius=970+unit(n.id,3)*210;
-      return {x:Math.cos(angle)*radius,y:Math.sin(angle)*radius*.76};
+  // Start new components in free space. Grow each branch from its actual
+  // parent, then settle the edges and resolve collisions in a spatial grid.
+  function layout(nodes, edges, adjacency, old, similar=new Map()) {
+    const points=new Map();
+    const ordered=[...nodes].sort((a,b)=>(adjacency.get(b.id)?.length||0)-(adjacency.get(a.id)?.length||0)||a.id.localeCompare(b.id));
+    const spacing=Math.min(180, Math.sqrt(1280000/Math.max(1,nodes.length)));
+    const restLength=edge=>spacing*(3.8-1.7*(edge.weight??.5));
+    const seed=id=>({
+      x:(unit(id,2)+.42*unit(id,3)+.28*unit(id,4)-.85)*1590,
+      y:(unit(id,5)+.42*unit(id,6)+.28*unit(id,7)-.85)*1040,
+    });
+    const semanticDistance=score=>spacing*(6-3.5*score);
+    const queue=[];
+    function place(id,x,y,heading){
+      points.set(id,{x,y});
+      queue.push({id,heading});
     }
-    const fraction=(index*.61803398875+unit(n.id,1)*.035)%1;
-    const angle=start+span*fraction;
-    const radius=55+790*Math.sqrt((index+.5)/Math.max(1,total))+(unit(n.id,2)-.5)*15;
-    return {x:Math.cos(angle)*radius,y:Math.sin(angle)*radius*.76};
+    // On live updates seed all retained cells first, so a newcomer attached
+    // to an existing component starts next to its neighbor, even after panning.
+    for(const {id} of ordered){
+      const p=old.get(id);
+      if(p)place(id,p.x,p.y,TAU*unit(id,0));
+    }
+    if(points.size===nodes.length)return points;
+    let cursor=0;
+    function grow(){
+      while(cursor<queue.length){
+        const {id,heading}=queue[cursor++],p=points.get(id);
+        const children=(adjacency.get(id)||[]).filter(([next])=>!points.has(next))
+          .sort(([a],[b])=>a.localeCompare(b));
+        children.forEach(([next,edge],i)=>{
+          if(points.has(next))return;
+          const angle=heading+TAU*i/children.length+(unit(next,1)-.5)*1.45;
+          const distance=restLength(edge);
+          place(next,p.x+distance*Math.cos(angle),p.y+distance*Math.sin(angle),angle);
+        });
+      }
+    }
+    // Always finish the real component before placing any semantic neighbors.
+    // This map is local to positioning. It cannot affect degree or ripple.
+    let nextSeed=0;
+    function cluster(){
+      grow();
+      while(nextSeed<queue.length){
+        const {id}=queue[nextSeed++],p=points.get(id);
+        for(const [next,score] of similar.get(id)||[]){
+          if(points.has(next))continue;
+          // Do not push an already close match out to a fixed orbit.
+          const home=seed(next),angle=TAU*unit(next,8);
+          const distance=Math.min(semanticDistance(score),
+            Math.max(spacing*1.15,Math.hypot(home.x-p.x,home.y-p.y)*.75));
+          place(next,p.x+Math.cos(angle)*distance,p.y+Math.sin(angle)*distance,angle);
+          grow();
+        }
+      }
+    }
+    cluster();
+    for(const {id} of ordered){
+      if(points.has(id))continue;
+      const {x,y}=seed(id);
+      place(id,x,y,TAU*unit(id,0));
+      cluster();
+    }
+    const locked=id=>old.has(id);
+    const rounds=old.size?6:24;
+    for(let step=0;step<rounds;step++){
+      const grid=new Map();
+      for(const edge of edges){
+        const a=points.get(edge.fromId),b=points.get(edge.toId);
+        const dx=b.x-a.x,dy=b.y-a.y,length=Math.hypot(dx,dy)||1;
+        const weight=edge.weight??.5;
+        const pull=Math.max(0,1-restLength(edge)/length)*(.024+.09*weight);
+        if(!locked(edge.fromId)){a.x+=dx*pull;a.y+=dy*pull;}
+        if(!locked(edge.toId)){b.x-=dx*pull;b.y-=dy*pull;}
+      }
+      // Only move otherwise unconnected cells toward secondary matches.
+      // Limit the displacement so a distant match cannot stretch a real edge.
+      for(const [id,matches] of similar){
+        if(locked(id)||adjacency.has(id))continue;
+        const a=points.get(id);
+        for(const [next,score] of matches){
+          const b=points.get(next),dx=b.x-a.x,dy=b.y-a.y;
+          const length=Math.hypot(dx,dy)||1;
+          const pull=Math.min(spacing*.15/length,Math.max(0,1-semanticDistance(score)/length)*score*.045);
+          a.x+=dx*pull;a.y+=dy*pull;
+        }
+      }
+      const gap=spacing*.92;
+      for(const [id,p] of points){
+        const col=Math.floor(p.x/gap),row=Math.floor(p.y/gap);
+        for(let i=col-1;i<=col+1;i++)for(let j=row-1;j<=row+1;j++){
+          for(const other of grid.get(i*65536+j)||[]){
+            if(locked(id)&&locked(other))continue;
+            const q=points.get(other),dx=p.x-q.x,dy=p.y-q.y;
+            const dist=Math.sqrt(dx*dx+dy*dy)||.001;
+            if(dist>=gap)continue;
+            const push=(gap-dist)/dist*((locked(id)||locked(other)) ? .95 : .47);
+            if(!locked(id)){p.x+=dx*push;p.y+=dy*push;}
+            if(!locked(other)){q.x-=dx*push;q.y-=dy*push;}
+          }
+        }
+        const key=col*65536+row;
+        if(!grid.has(key))grid.set(key,[]);
+        grid.get(key).push(id);
+      }
+    }
+    return points;
   }
   function curve(a, b, key) {
     const dx=b.x-a.x, dy=b.y-a.y, length=Math.hypot(dx,dy) || 1;
     const sign=hash(key)&1 ? 1 : -1;
-    const bend=sign*Math.min(130,Math.max(25,length*.28));
+    const bend=sign*Math.min(120,length*.31);
     return { x:(a.x+b.x)/2-dy/length*bend, y:(a.y+b.y)/2+dx/length*bend };
   }
   function bezier(a,c,b,t) {
@@ -166,7 +267,8 @@
       if (gl) { try { gpuProgram = program(gl); } catch (error) { if (mode === 'gpu') throw error; gl = null; } }
       if (!gl && mode === 'gpu') throw new Error('此浏览器无法建立硬件 WebGL2 上下文，请改用自动选择或 Canvas 2D。');
       if (!gl) this.canvas = document.createElement('canvas');
-      this.canvas.className = 'graph-stage-canvas'; this.host.replaceChildren(this.canvas);
+      this.canvas.className = 'graph-stage-canvas'; this.cells=document.createElement('canvas');this.cells.className='graph-cells';
+      this.host.replaceChildren(this.cells,this.canvas);
       this.gl = gl; this.ctx = gl ? null : this.canvas.getContext('2d', { alpha: true });
       this.backend = gl ? 'WebGL2' : 'Canvas 2D'; this.renderer = gl ? renderer : 'Canvas 2D';
       if (gl) {
@@ -197,6 +299,10 @@
           if (id !== this.hovered) { this.hovered = id; this.hoverFocus = id ? computeWeightedRipple(this.adjacency, id, { maxDepth: 1, maxNodes: 20 }) : null; this.canvas.style.cursor = id ? 'pointer' : 'grab'; this.emit('hover', { nodeId: id }); this.requestDraw(); }
         }
       });
+      this.canvas.addEventListener('pointercancel',()=>{this.drag=null;});
+      this.canvas.addEventListener('pointerleave',()=>{
+        this.hovered=null;this.hoverFocus=null;this.emit('hover',{nodeId:null});this.requestDraw();
+      });
       this.canvas.addEventListener('pointerup', e => {
         const moved = this.drag?.moved; this.drag = null;
         if (moved) return;
@@ -218,12 +324,18 @@
     resize() {
       const dpr = Math.min(window.devicePixelRatio || 1, 2), w = Math.max(1, this.host.clientWidth), h = Math.max(1, this.host.clientHeight);
       this.width = w; this.height = h; this.dpr = dpr;
-      for (const c of [this.canvas, this.effect]) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); c.style.width = w + 'px'; c.style.height = h + 'px'; }
+      for (const c of [this.cells, this.canvas, this.effect]) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); c.style.width = w + 'px'; c.style.height = h + 'px'; }
       if (this.gl) this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
       this.dirtyBase=true;
     }
-    setGraph(nodes, edges, preserve = true) {
-      const old = preserve ? this.positions : new Map();
+    setGraph(nodes, edges, preserve = true, similar=new Map()) {
+      const old = preserve ? new Map(this.positions) : new Map();
+      // Indexing can complete after a memory was first painted. Reposition
+      // just newly matched isolated cells instead of jumping the entire view.
+      for(const id of similar.keys()){
+        if(!this.similar?.has(id)&&!this.adjacency.has(id)&&id!==this.selected)old.delete(id);
+      }
+      this.similar=similar;
       this.nodes = nodes; this.edges = edges; this.positions = new Map(); this.adjacency = new Map();
       this.nodeById = new Map(nodes.map(n=>[n.id,n]));
       const degree = new Map(nodes.map(n=>[n.id,0]));
@@ -241,70 +353,82 @@
       else { this.selected = null; this.focus = null; }
       this.hoverFocus = this.hovered && this.nodeById.has(this.hovered)
         ? computeWeightedRipple(this.adjacency, this.hovered, { maxDepth: 1, maxNodes: 20 }) : null;
-      const ownerGroups=new Map();
-      for(const node of nodes.filter(n=>!isEvent(n))){
-        const owner=JSON.stringify([node.owner?.kind,node.owner?.id]);
-        if(!ownerGroups.has(owner))ownerGroups.set(owner,new Map());
-        const dimensions=ownerGroups.get(owner);
-        for(const dimension of identities(node)){
-          if(!dimensions.has(dimension))dimensions.set(dimension,[]);
-          dimensions.get(dimension).push(node);
-        }
-      }
-      const ordered=[...ownerGroups.values()].flatMap(dimensions=>[...dimensions.values()].sort((a,b)=>b.length-a.length));
-      const gap=Math.min(.10,TAU/Math.max(1,ordered.length)*.12),totalWeight=ordered.reduce((sum,group)=>sum+Math.sqrt(group.length),0);
-      const spans=ordered.map(group=>(TAU-gap*ordered.length)*Math.sqrt(group.length)/totalWeight);
-      let start=ordered.length?Math.PI-spans[0]/2:0;
-      const candidates=new Map();
-      this.home=new Map();
-      ordered.forEach((group,groupIndex)=>{
-        group.sort((a,b)=>degree.get(b.id)-degree.get(a.id)||a.id.localeCompare(b.id));
-        group.forEach((n,i)=>{
-          if(!candidates.has(n.id))candidates.set(n.id,[]);
-          candidates.get(n.id).push(place(n,i,group.length,start,spans[groupIndex]));
-        });
-        start+=spans[groupIndex]+gap;
-      });
-      for(const n of nodes.filter(n=>!isEvent(n))){
-        const positions=candidates.get(n.id)||[place(n,0,1)];
-        this.home.set(n.id,{x:positions.reduce((sum,p)=>sum+p.x,0)/positions.length,
-          y:positions.reduce((sum,p)=>sum+p.y,0)/positions.length});
-      }
-      for (const n of nodes.filter(isEvent)) this.home.set(n.id,place(n,0,1));
-      for (const n of nodes) this.positions.set(n.id,old.get(n.id)||{...this.home.get(n.id)});
-      this.overviewEdges=edges.filter(e=>e.kind==='semantic'&&this.positions.has(e.fromId)&&this.positions.has(e.toId))
-        .sort((a,b)=>(b.weight||0)-(a.weight||0)).slice(0,Math.min(850,Math.max(240,Math.round(nodes.length*.82))));
-      if (!preserve || old.size === 0) this.relax();
+      this.overviewEdges=edges.filter(e=>e.kind==='semantic'&&degree.has(e.fromId)&&degree.has(e.toId));
+      this.positions=layout(nodes,this.overviewEdges,this.adjacency,old,similar);
       if (!preserve || old.size === 0) this.fit();
       this.rebuildBuffers(); this.requestDraw();
     }
-    relax() {
-      // Bounded topology pull, with a strong home force to prevent dense
-      // communities from collapsing into an unreadable ball.
-      for (let step = 0; step < 12; step++) {
-        const delta = new Map();
-        for (const e of this.overviewEdges) {
-          const a=this.positions.get(e.fromId),b=this.positions.get(e.toId);
-          if(!a||!b||e.fromId===e.toId)continue;
-          const dx=b.x-a.x,dy=b.y-a.y,k=.005*Math.max(.2,e.weight||.5);
-          const da=delta.get(e.fromId)||{x:0,y:0},db=delta.get(e.toId)||{x:0,y:0};
-          da.x+=dx*k;da.y+=dy*k;db.x-=dx*k;db.y-=dy*k;
-          delta.set(e.fromId,da);delta.set(e.toId,db);
+    // Short, fading dendrites are local cell shapes only. No synthetic
+    // node-to-node edges, propagation or continuously ticking animation.
+    drawCells(){
+      const ctx=this.cells.getContext('2d'),d=this.dpr,scale=this.nodeScale();
+      ctx.setTransform(d,0,0,d,0,0);ctx.clearRect(0,0,this.width,this.height);
+      const gap=Math.min(180,Math.sqrt(1280000/Math.max(1,this.nodes.length)))*this.zoom;
+      for(const node of this.nodes){
+        if(isEvent(node))continue;
+        const p=this.point(node.id);
+        if(p.x < -65 || p.y < -65 || p.x>this.width+65 || p.y>this.height+65)continue;
+        const color=dimensionColor(node.dimension),seed=hash(node.id);
+        const length=Math.min(gap*.65,scale*35);
+        const radius=this.radius(node)*scale;
+        const halo=ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,Math.max(radius*3,length*1.65));
+        halo.addColorStop(0,color+'48');halo.addColorStop(1,color+'00');
+        ctx.fillStyle=halo;const h=Math.max(radius*3,length*1.65);
+        ctx.fillRect(p.x-h,p.y-h,h*2,h*2);
+        if(length<radius*1.55)continue;
+        ctx.strokeStyle=color;ctx.lineCap='round';
+        for(let i=0;i<4;i++){
+          const angle=seed+i*TAU/4+((seed>>>(i*5))&15)*.079;
+          const x=Math.cos(angle),y=Math.sin(angle),l=length*(.64+((seed>>>(i*3))&7)*.055);
+          const w=radius*.65, bend=(i%2?1:-1)*.26*l;
+          const tipX=p.x+x*l-y*bend,tipY=p.y+y*l+x*bend;
+          ctx.fillStyle=color;ctx.globalAlpha=.57;
+          ctx.beginPath();
+          ctx.moveTo(p.x-y*w,p.y+x*w);
+          ctx.bezierCurveTo(p.x+x*w*1.2-y*w,p.y+y*w*1.2+x*w,p.x+x*l*.55+y*bend*.55,p.y+y*l*.55-x*bend*.55,tipX,tipY);
+          ctx.bezierCurveTo(p.x+x*l*.56+y*bend*.7,p.y+y*l*.56-x*bend*.7,p.x+x*w+y*w,p.y+y*w-x*w,p.x+y*w,p.y-x*w);
+          ctx.fill();
+          ctx.globalAlpha=.36;ctx.lineWidth=Math.min(1.25,radius*.21);
+          ctx.beginPath();ctx.moveTo(p.x+x*l*.47,p.y+y*l*.47);
+          ctx.quadraticCurveTo(p.x+x*l*.6+y*bend*.1,p.y+y*l*.6-x*bend*.1,p.x+x*l*.77+y*bend,p.y+y*l*.77-x*bend);
+          ctx.stroke();
         }
-        for(const n of this.nodes){
-          const p=this.positions.get(n.id),home=this.home.get(n.id),d=delta.get(n.id)||{x:0,y:0};
-          p.x+=Math.max(-8,Math.min(8,d.x+(home.x-p.x)*.16));
-          p.y+=Math.max(-8,Math.min(8,d.y+(home.y-p.y)*.16));
-        }
+        ctx.globalAlpha=1;
       }
     }
+    radius(node){
+      if(isEvent(node))return 2.1;
+      const degree=this.degree.get(node.id)||0;
+      return (node.layer==='L3'?6:node.layer==='L2'?4.7:2.6)+Math.min(2.9,Math.sqrt(degree)*1.7)+(node.importance||5)*.11;
+    }
+    highlight(ids){
+      this.highlighted=ids;
+      this.requestDraw();
+    }
+    drawHighlights(ctx,d){
+      if(!this.highlighted)return;
+      ctx.save();
+      ctx.fillStyle='rgba(4,14,22,.56)';ctx.fillRect(0,0,this.effect.width,this.effect.height);
+      for(const id of this.highlighted){
+        const n=this.nodeById.get(id),p=this.point(id);
+        if(!n||!p)continue;
+        ctx.fillStyle=dimensionColor(n.dimension);
+        const radius=(this.radius(n)+2)*this.nodeScale();
+        ctx.beginPath();ctx.arc(p.x*d,p.y*d,radius*.36*d,0,TAU);ctx.fill();
+        ctx.strokeStyle=ctx.fillStyle;ctx.lineWidth=d;
+        ctx.beginPath();ctx.arc(p.x*d,p.y*d,(radius+3)*d,0,TAU);ctx.stroke();
+      }
+      ctx.restore();
+    }
     rebuildBuffers() {
+      this.dirtyBase=true;
+      if(!this.gl)return;
       const nodeData=[],glowData=[],edgeData=[];
       for(const e of this.overviewEdges){
         const a=this.positions.get(e.fromId),b=this.positions.get(e.toId);if(!a||!b)continue;
         const control=curve(a,b,pairKey(e.fromId,e.toId));
         const from=this.nodeById.get(e.fromId),to=this.nodeById.get(e.toId);
-        const ca=rgba(from?.dimension,.38*Math.max(.35,e.weight||.5)),cb=rgba(to?.dimension,.38*Math.max(.35,e.weight||.5));
+        const ca=rgba(from?.dimension,.87*Math.max(.36,e.weight??.5)),cb=rgba(to?.dimension,.87*Math.max(.36,e.weight??.5));
         const steps=10;
         for(let i=0;i<steps;i++){
           for(const j of [i,i+1]){
@@ -316,12 +440,12 @@
       }
       for(const n of this.nodes){
         const p=this.positions.get(n.id);
-        const degree=this.degree.get(n.id)||0;
-        const size=isEvent(n)?2.2:n.layer==='L3'?7.2:n.layer==='L2'?5.8:3.2+Math.min(2.3,Math.sqrt(degree)*.8)+(n.importance||5)*.1;
+        const size=this.radius(n);
         const dims=identities(n);
         circleTriangles(glowData,p,n.dimension,size*2.4,isEvent(n)?.04:.20,0);
         if(dims.length>1){splitCircleTriangles(nodeData,p,dims,size,.98,.92);bridgeRing(nodeData,p,dims,size);}
-        else circleTriangles(nodeData,p,n.dimension,size,isEvent(n)?.5:.98,isEvent(n)?.42:.92);
+        else circleTriangles(nodeData,p,n.dimension,size,isEvent(n)?.5:.98,isEvent(n)?.42:.84);
+        if(!isEvent(n))circleTriangles(nodeData,p,'#f5ffff',size*.58,.98,0);
       }
       this.edgeData=new Float32Array(edgeData);this.nodeData=new Float32Array(nodeData);this.glowData=new Float32Array(glowData);
       if(this.gl){
@@ -332,11 +456,11 @@
       this.dirtyBase=true;
     }
     fit(ids) {
-      const positions = (ids?.length ? ids : this.nodes.filter(n => !isEvent(n)).map(n=>n.id)).map(id=>this.positions.get(id)).filter(Boolean);
+      const positions = (ids?.length ? ids : this.nodes.map(n=>n.id)).map(id=>this.positions.get(id)).filter(Boolean);
       if (!positions.length) return;
       const xs = positions.map(p=>p.x), ys = positions.map(p=>p.y);
       const minX=Math.min(...xs), maxX=Math.max(...xs), minY=Math.min(...ys), maxY=Math.max(...ys);
-      this.zoom = Math.max(.08,Math.min(2,Math.min((this.width-90)/Math.max(1,maxX-minX),(this.height-90)/Math.max(1,maxY-minY))));
+      this.zoom = Math.max(.08,Math.min(2,Math.min((this.width-64)/Math.max(1,maxX-minX),(this.height-84)/Math.max(1,maxY-minY))));
       this.offset={x:this.width/2-(minX+maxX)/2*this.zoom,y:this.height/2-(minY+maxY)/2*this.zoom}; this.dirtyBase=true; this.requestDraw();
     }
     pick(x,y) {
@@ -384,10 +508,13 @@
     }
     requestDraw() { if (!this.frame) this.frame=requestAnimationFrame(t=>{this.frame=0;this.draw(t);}); }
     draw(t) {
-      if (this.dirtyBase) { if (this.gl) this.drawGl(); else this.drawCanvas(); this.dirtyBase=false; this.emit('view'); }
+      if (this.dirtyBase) { this.drawCells(); if (this.gl) this.drawGl(); else this.drawCanvas(); this.dirtyBase=false; this.emit('view'); }
       const fx=this.effectCtx, d=this.dpr; fx.clearRect(0,0,this.effect.width,this.effect.height);
+      if(!this.selected)this.drawHighlights(fx,d);
       if(this.selected){fx.fillStyle='rgba(3,11,21,.58)';fx.fillRect(0,0,this.effect.width,this.effect.height);}
-      const propagating = this.drawFocusLinks(fx,d,t);
+      const guide=this.selected&&this.guide?.id===this.selected?this.guide:null;
+      const propagating = guide?false:this.drawFocusLinks(fx,d,t);
+      if(guide)this.drawGuide(fx,d,guide);
       this.drawSparseLabel(fx,d);
       const active=[];
       for(const f of this.flashes){const age=t-f.start;if(age<0){active.push(f);continue;}if(age>f.life)continue;active.push(f);
@@ -461,6 +588,25 @@
       ctx.globalAlpha = 1;
       return !!this.selected && elapsed < focus.maxDepth * waveGap + revealTime;
     }
+    drawGuide(ctx,d,{mode,pairs,id}){
+      const tint={trace:'#ffca7a',time:'#c6a8ff',similar:'#5ae6d1'}[mode];
+      ctx.save();ctx.scale(d,d);ctx.strokeStyle=tint;ctx.fillStyle=tint;ctx.lineWidth=1.8;
+      ctx.setLineDash(mode==='trace'?[]:mode==='time'?[2,5]:[7,5]);
+      const visible=new Set([id]);
+      for(const [from,to] of pairs){
+        const a=this.point(from),b=this.point(to);if(!a||!b)continue;
+        visible.add(from);visible.add(to);
+        const c=curve(a,b,pairKey(from,to));
+        ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.quadraticCurveTo(c.x,c.y,b.x,b.y);ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      for(const target of visible){
+        const p=this.point(target);if(!p)continue;
+        ctx.beginPath();ctx.arc(p.x,p.y,target===id?7:4,0,TAU);ctx.fill();
+        ctx.globalAlpha=.4;ctx.beginPath();ctx.arc(p.x,p.y,target===id?11:8,0,TAU);ctx.stroke();ctx.globalAlpha=1;
+      }
+      ctx.restore();
+    }
     drawSparseLabel(ctx,d) {
       if(this.nodes.length!==1)return;
       const node=this.nodes[0],point=this.point(node.id);if(!point)return;
@@ -483,14 +629,17 @@
         const a=this.point(e.fromId),b=this.point(e.toId);if(!a||!b)continue;
         if((a.x<0&&b.x<0)||(a.y<0&&b.y<0)||(a.x>this.width&&b.x>this.width)||(a.y>this.height&&b.y>this.height))continue;
         const c=curve(a,b,pairKey(e.fromId,e.toId));
-        ctx.strokeStyle=COLORS[this.nodeById.get(e.fromId)?.dimension]||'#6893b7';
-        ctx.globalAlpha=.38*Math.max(.35,e.weight||.5);ctx.lineWidth=1;
+        const gradient=ctx.createLinearGradient(a.x,a.y,b.x,b.y);
+        gradient.addColorStop(0,dimensionColor(this.nodeById.get(e.fromId).dimension));
+        gradient.addColorStop(1,dimensionColor(this.nodeById.get(e.toId).dimension));
+        ctx.strokeStyle=gradient;
+        ctx.globalAlpha=.88*Math.max(.36,e.weight??.5);ctx.lineWidth=.75+(e.weight??.5)*.9;
         ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.quadraticCurveTo(c.x,c.y,b.x,b.y);ctx.stroke();
       }
       for(const n of this.nodes){
         const p=this.point(n.id);if(!p||p.x<-20||p.y<-20||p.x>this.width+20||p.y>this.height+20)continue;
         const color=COLORS[n.dimension]||COLORS.event;
-        const radius=(isEvent(n)?2.4:n.layer==='L3'?7:n.layer==='L2'?5.5:3.8+Math.min(2,(n.importance||5)*.18))*this.nodeScale();
+        const radius=this.radius(n)*this.nodeScale();
         ctx.fillStyle=color;ctx.globalAlpha=isEvent(n)?.04:.10;ctx.beginPath();ctx.arc(p.x,p.y,radius*2.15,0,TAU);ctx.fill();
         ctx.globalAlpha=isEvent(n)?.55:1;
         const dims=identities(n);
@@ -501,6 +650,10 @@
           ctx.arc(p.x,p.y,radius+3,i*TAU/dims.length,(i+1)*TAU/dims.length);ctx.stroke();
         });
         else {ctx.beginPath();ctx.arc(p.x,p.y,radius,0,TAU);ctx.fill();}
+        if(!isEvent(n)){
+          ctx.fillStyle='#edffff';ctx.globalAlpha=.9;
+          ctx.beginPath();ctx.arc(p.x,p.y,radius*.4,0,TAU);ctx.fill();
+        }
       }
       ctx.globalAlpha=1;
     }
@@ -508,6 +661,7 @@
   }
   GraphRenderer.setDimensionDefinitions=definitions=>{for(const d of definitions||[])COLORS[d.id]=d.color;};
   GraphRenderer.dimensionColor=dimensionColor;
+  GraphRenderer.layout=layout;
   GraphRenderer.computeWeightedRipple = computeWeightedRipple;
   window.MindPondGraphRenderer = GraphRenderer;
 })();

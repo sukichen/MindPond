@@ -56,7 +56,7 @@ export async function captureKnowledge(db:Database,roleId:string,memoryIds?:stri
  let estimatedBytes=size!.bytes+scriptSize!.bytes;
  const reserve=async(sql:string,args:any[])=>{const cost=await db.get<Row>(sql,args);estimatedBytes+=cost?.bytes??0;if(estimatedBytes>CLONE_LIMITS.bytes)throw new MindPondError('material_over_budget','The selected knowledge and evidence exceed the 16 MiB package budget. Select a smaller set.');};
  await reserve(`SELECT count(*)*2048 bytes FROM memory_memberships WHERE memory_id IN (${selected})`,[ids]);
- await reserve(`SELECT sum(length(CAST(text AS BLOB))+length(CAST(basis AS BLOB))+COALESCE(length(embedding),0)+COALESCE(length(zh_embedding),0)+1024) bytes FROM memory_anchors WHERE memory_id IN (${selected})`,[ids]);
+ await reserve(`SELECT sum(length(CAST(text AS BLOB))+length(CAST(basis AS BLOB))+COALESCE((SELECT length(CAST(summary AS BLOB)) FROM memory_anchor_summaries WHERE anchor_id=memory_anchors.id),0)+COALESCE((SELECT length(CAST(entries AS BLOB)) FROM memory_anchor_details WHERE anchor_id=memory_anchors.id),0)+COALESCE(length(embedding),0)+COALESCE(length(zh_embedding),0)+1024) bytes FROM memory_anchors WHERE memory_id IN (${selected})`,[ids]);
  await reserve(`SELECT sum(length(CAST(payload AS BLOB))) bytes FROM memory_sources WHERE memory_id IN (${selected})`,[ids]);
  const members=await db.all<Row[]>(`SELECT * FROM memory_memberships WHERE memory_id IN (${selected}) ORDER BY id`,[ids]),mids=JSON.stringify(members.map(m=>m.id));
  await reserve(`SELECT sum(length(CAST(payload AS BLOB))) bytes FROM profile_records WHERE membership_id IN (${selected})`,[mids]);
@@ -88,7 +88,7 @@ export async function captureKnowledge(db:Database,roleId:string,memoryIds?:stri
   zhVectors:hasZh?await db.all<Row[]>(`SELECT * FROM nodes_zh WHERE id IN (${selected}) ORDER BY id`,[ids]):[],
   profileVectors:await db.all<Row[]>(`SELECT * FROM memory_profile_vectors WHERE memory_id IN (${selected}) ORDER BY space_key,kind,owner_id,chunk`,[ids]),
   bodyVersions:await db.all<Row[]>(`SELECT * FROM memory_profile_body_versions WHERE memory_id IN (${selected}) ORDER BY memory_id`,[ids]),
-  anchors:await db.all<Row[]>(`SELECT * FROM memory_anchors WHERE memory_id IN (${selected}) ORDER BY id`,[ids]),
+  anchors:await db.all<Row[]>(`SELECT a.*,s.summary,d.entries FROM memory_anchors a LEFT JOIN memory_anchor_details d ON d.anchor_id=a.id LEFT JOIN memory_anchor_summaries s ON s.anchor_id=a.id WHERE memory_id IN (${selected}) ORDER BY id`,[ids]),
   sources:await db.all<Row[]>(`SELECT * FROM memory_sources WHERE memory_id IN (${selected}) ORDER BY memory_id`,[ids]),
   edges:await db.all<Row[]>(`SELECT * FROM edges WHERE from_id IN (${selected}) AND to_id IN (${selected}) ORDER BY id`,[ids,ids])};
  encodeKnowledge(bundle);return bundle;
@@ -108,7 +108,11 @@ export async function installKnowledge(db:Database,b:CloneKnowledge,targetRoleId
  for(const n of b.nodes)await insert('nodes',{...n,id:nodeIds.get(n.id),domain_kind:'personal',domain_id:domain,session_id:null,superseded_by:null,created_at:now,updated_at:now,access_count:0});
  for(const n of b.nodes)if(nodeIds.has(n.superseded_by))await db.run('UPDATE nodes SET superseded_by=? WHERE id=?',[nodeIds.get(n.superseded_by),nodeIds.get(n.id)]);
  for(const m of b.members)await insert('memory_memberships',{...m,id:members.get(m.id),memory_id:nodeIds.get(m.memory_id)});
- for(const a of b.anchors)await insert('memory_anchors',{...a,id:anchorIds.get(a.id),memory_id:nodeIds.get(a.memory_id)});
+ for(const {summary,entries,...a} of b.anchors){
+  await insert('memory_anchors',{...a,id:anchorIds.get(a.id),memory_id:nodeIds.get(a.memory_id)});
+  if(entries)await insert('memory_anchor_details',{anchor_id:anchorIds.get(a.id),entries});
+  if(summary)await insert('memory_anchor_summaries',{anchor_id:anchorIds.get(a.id),summary});
+ }
  for(const n of b.nodes){
   const original=JSON.parse(b.sources.find(s=>s.memory_id===n.id)?.payload??'[]');
   const provenance={uri:'mindpond:memory/'+n.id,revision:String(n.updated_at),fingerprint:'sha256:'+contentHash(n.content),context:origin+'; independent copy, source not modified; inherited claims are not newly verified.'};

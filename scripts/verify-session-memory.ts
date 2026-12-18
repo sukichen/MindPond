@@ -40,10 +40,25 @@ try{
  assert((await call(memory,'memory_get',{nodeId:peerMemory.id})).r.isError);
  const room=(id:string,revision:number,seats:any[])=>graph.roles.configureOffice({id,title:id,state:'active',expectedRevision:revision,seats},admin);
  await room('room-a',0,[{id:'seat-a',roleId:approved.roleId,label:'Engineer',role:'member'}]);await room('room-b',0,[{id:'seat-b',roleId:peer.roleId,label:'Peer',role:'member'}]);
- const a=await ok(memory,'memory_save',{officeId:'room-a',content:'Shared keyword office A procedure',idempotencyKey:'a'});
- const b=await ok(memory,'memory_save',{officeId:'room-b',content:'Shared keyword office B procedure',idempotencyKey:'b'},'peer');
+ const query='Where to find the current office procedure';
+ const reminder=(room:string)=>({dimensions:['fact'],anchors:[{text:query,basis:'office '+room+' procedure',hint:'Use office '+room+' procedure',spaceId:'memory',memoryType:'fact'}]});
+ const a=await ok(memory,'memory_save',{...reminder('A'),officeId:'room-a',content:'Shared keyword office A procedure',idempotencyKey:'a'});
+ const b=await ok(memory,'memory_save',{...reminder('B'),officeId:'room-b',content:'Shared keyword office B procedure',idempotencyKey:'b'},'peer');
  assert(!(await call(memory,'memory_get',{nodeId:a.id})).r.isError);assert((await call(memory,'memory_get',{nodeId:b.id})).r.isError);
+ const settings=await graph.reminders.page('pending',0);
+ await graph.reminders.configure(settings.revision,{...settings.options,offices:true});
+ for(const item of settings.rows)await graph.reminders.review(item.id,true);
+ const remind=(args:any={})=>ok(memory,'memory_action',{tool:'memory_prompt_hints',arguments:args});
+ const beforeMove=await remind();
+ const refresh={stamp:beforeMove.stamp,refreshIds:[(await remind({stamp:beforeMove.stamp,query})).hints[0].id]};
+ assert.deepEqual((await remind(refresh)).hints.map((h:any)=>h.memoryId),[a.id]);
+ assert.deepEqual((await remind({...refresh,query})).hints,[]);
+ assert.deepEqual((await remind({stamp:beforeMove.stamp,query})).hints.map((h:any)=>h.memoryId),[a.id]);
  await room('room-a',1,[]);await room('room-b',1,[{id:'seat-b',roleId:peer.roleId,label:'Peer',role:'member'},{id:'seat-engineer',roleId:approved.roleId,label:'Engineer',role:'member'}]);
+ assert.deepEqual((await remind(refresh)).hints,[],'office move cancels tool-step refresh');
+ assert.deepEqual((await remind({...refresh,stamp:(await remind()).stamp})).hints,[],'new scope cannot revive a previous hint');
+ assert.deepEqual((await remind({stamp:beforeMove.stamp,query})).hints,[],'office change invalidates an outstanding probe');
+ assert.deepEqual((await remind({stamp:(await remind()).stamp,query})).hints.map((h:any)=>h.memoryId),[b.id]);
  for(const c of [memory,stdio]){assert((await call(c,'memory_get',{nodeId:a.id})).r.isError,'office move removes old access immediately');assert.equal((await ok(c,'memory_get',{nodeId:b.id})).id,b.id);assert.equal((await ok(c,'memory_get',{nodeId:own.id})).id,own.id);}
  const directory=await ok(memory,'memory_directory',{limit:50});assert(directory.memories.some((m:any)=>m.id===b.id));assert(!directory.memories.some((m:any)=>[a.id,personal.id,peerMemory.id].includes(m.id)));
  for(const c of [memory,stdio]){for(const id of [personal.id,own.id,peerMemory.id,a.id,b.id])assert.equal((await ok(c,'memory_get',{nodeId:id},'human-chat')).id,id);const all=await ok(c,'memory_directory',{limit:50},'human-chat');assert([own.id,peerMemory.id,a.id,b.id].every(id=>all.memories.some((m:any)=>m.id===id)));const found=await ok(c,'memory_search',{query:'Shared keyword',limit:30},'human-chat');assert([own.id,peerMemory.id,a.id,b.id].every(id=>found.results.some((m:any)=>m.id===id)));}

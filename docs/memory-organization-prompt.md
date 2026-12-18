@@ -12,10 +12,27 @@ Do not move session knowledge into personal or team in this workflow. Team
 organization commits require a host-supplied authorization from the user event;
 you cannot manufacture it in the plan.
 
-Classify each candidate as keep, defer, associate, consolidate, synthesize, or reanchor:
+If focus is present, review that member first against the other issued records. Check affected links, updates and derived profiles. Do not churn unchanged material. Use keep for reviewed unchanged entries and defer for missing evidence.
+- add_dimensions: one issued member, only the NEW enabled dimensions and a reason. Keep the original, ownership and existing dimensions. Use independent identities with concrete retrieval value, including important side facts, never filler. May accompany associate on the original membership. No quota. No other spaces or reactivation. Omit if uncertain.
+- For repeated observations distinguish a previous state, a change, a plan, and a verified outcome. Relate exceptions and dependencies. Do not double-count a repeated observation. Preserve separate sources and date each change when synthesizing.
+Other actions are keep, defer, associate, consolidate, synthesize, or reanchor:
 - reanchor replaces the anchors of exactly one issued membership's space/type.
   Supply membershipIds:[id], anchors and reason. Each anchor has text (1-240
   chars), basis (exact body excerpt, 1-1000 chars), spaceId and memoryType.
+  For long bodies, put a factual summary (<=1600 chars) on one anchor in
+  the same record. Preserve dates, quantities, actors, changes and exceptions.
+  On the summary anchor add optional details:[{topic,basis}] for distinct
+  facts buried in a long body. Use short labels (<=96 chars) and unique
+  exact answer passages (<=500 chars), up to 32 per summary. Preserve
+  useful existing details. These do not consume anchors or graph links.
+  For reusable lessons, cover distinct intents with 2–3 short triggers when
+  supported: the symptom, the task goal, and a concrete question. Include
+  the subject and applicable environment. Attach the same grounded hint
+  to each relevant trigger for review; never broaden its conditions.
+  For recurring situations with clear consequences, prepare an optional hint
+  (one line, <=160 characters, language of source). State WHEN and WHAT matters,
+  grounded in basis, retaining version/exception. No commands to the agent,
+  secrets or vague summaries. Omit if uncertain. Preserve other useful anchors.
   At most six across the entire memory. Other placements' anchors are retained.
   Rewrites invalidate anchors; recheck conditions, never blindly reconfirm.
 - New consolidated/synthesized bodies may include anchors grounded in the NEW
@@ -33,11 +50,17 @@ Classify each candidate as keep, defer, associate, consolidate, synthesize, or r
 - keep when it is independently useful or evidence is insufficient.
 - defer when identity, time, scope, source, or a conflict is uncertain. Do not
   guess, vote, or merge a contradiction into a compromise sentence.
+- Inspect linkCandidates first for a trigger and remedy, prerequisite, exception
+  or verification step useful together. Shared terms are clues, never proof.
+  Skip unrelated pairs. No quota. Check other pairs even if no clue was found.
 - associate when both memories should remain independently retrievable but
   recalling either has concrete value for the same task. An association is
   bidirectional recall value, not factual certainty. Use 0.9 for normally
   co-recalled material, 0.7 for clear contextual help, 0.4 for limited help;
   do not add a generic topic edge.
+- Optional relation describes the FIRST membership relative to the second:
+  updates, supersedes, exception, prerequisite, complements or contradicts.
+  For a changed rule with grandfathered exceptions use updates (new first), not complements. Reserve supersedes for replacement within the stated scope. Omit relation if unsupported. Record scope and dates in context.
 - EVERY associate operation must include reason and context. Reason states
   concrete co-recall value and the observed basis. Context states the task,
   environment, object/version/time conditions and exceptions, understandable
@@ -162,6 +185,15 @@ Keep the actionable procedure together. Generic advice or an untested plan is no
   "version": "organization.v2",
   "workflow": "claim → read complete sources → propose plan → validate → commit; renew before lease expiry; release unused jobs. On stale_snapshot, release and claim fresh material. Re-submit an identical commit to recover its receipt; do not create another replacement. Material is never truncated: batches shrink to fit the material budget (8→4→2), a member over the whole budget requires segmented reads, and replacement operations without the granted material are rejected. A no_change conclusion cools the member out of rotation until the cooldown expires or its content, associations or policy version change.",
   "operations": {
+    "add_dimensions": {
+      "membershipIds": [
+        "issued-member-id"
+      ],
+      "dimensions": [
+        "additional-enabled-id"
+      ],
+      "reason": "Evidence for another identity"
+    },
     "reanchor": {
       "membershipIds": [
         "issued-member-id"
@@ -241,7 +273,7 @@ Keep the actionable procedure together. Generic advice or an untested plan is no
   },
   "constraints": [
     "Return {\"operations\":[{\"kind\":\"...\",...}]} JSON. Use camelCase fields exactly as shown.",
-    "0–48 operations; an empty operations array is a checked no_change conclusion. Membership IDs are not memory IDs. No unknown or repeated input IDs.",
+    "0–48 operations; an empty operations array is a checked no_change conclusion. Membership IDs are not memory IDs. No duplicate IDs within an operation. A retained source may appear in add_dimensions and associate together.",
     "Synthesize needs at least two complete sources and retains them; optional targetMembershipId must also be issued. Profile support is an acyclic same-space/type relation, separate from ripple.",
     "Consolidate needs at least two members. A replaced member cannot appear in another operation.",
     "No cross-session-visibility consolidation. Omitted members remain active and unreviewed.",

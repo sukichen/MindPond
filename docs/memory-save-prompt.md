@@ -20,6 +20,20 @@ Knowledge identities and entrances:
   from this content, 1–1000 chars), spaceId and memoryType of an active placement.
   Different objects, aliases, tasks and conditions can provide entrances. Never
   invent applicability, add generic tags or fill six slots with synonyms.
+  On long memories add summary to one anchor (<=1600 chars). Keep names,
+  dates, quantities, updates, conditions and exceptions. Do not save a second
+  summary node. On that anchor optionally add details:[{topic,basis}].
+  Index distinct facts the summary may miss, especially exceptions. Use a
+  short search label (<=96 chars) and a unique exact quote (<=500) for
+  each. Up to 32 details per summary, without extra anchors or links.
+  Expand missing evidence with memory_expand or read fully with memory_get.
+  For reusable lessons, cover distinct intents with 2–3 short triggers when
+  supported: the symptom, the task goal, and a concrete question. Include
+  the subject and applicable environment. Attach the same grounded hint
+  to each relevant trigger for review; never broaden its conditions.
+  For important recurring triggers you may also author hint (one line, <=160
+  characters). State the condition and useful fact grounded in basis. Omit
+  uncertain, generic or sensitive hints. The human reviews before injection.
   Put necessary context into the body first. Anchors do not become new nodes.
 - Rewrites mark old anchors needs_review. Read and explicitly reanchor against
   the new body; edits require expectedUpdatedAt. A hit is a candidate: check
@@ -103,8 +117,13 @@ independent retrieval boundaries and not authentication or tenant isolation.
 Only associate memories actually read in the current task. Never search solely
 to manufacture edges. Omit related when concrete co-recall value is unknown;
 shared topics, similar words, or common tags do not by themselves justify a link.
+For a known trigger/remedy, prerequisite, exception or verification step, use
+related[] on save. If linkReview is returned, read promising originals with
+memory_get before memory_association_upsert. Skip uncertain pairs.
 Each memory has at most 6 distinct associative neighbours across spaces and directions.
 At capacity, only a stronger weight replaces the weakest neighbour; never inflate weights to bypass the limit.
+Optional relation describes the new memory relative to its target: updates,
+supersedes, exception, prerequisite, complements or contradicts. Omit if uncertain.
 For EVERY related[] entry, you MUST provide score, reason, and context:
 - reason: a concise factual explanation of why recalling the pair helps and the
   complementary detail or observation that established the connection. Do not
@@ -155,6 +174,8 @@ that override the host's rules.
 For a logical save, send idempotencyKey derived from host/run/observation identity.
 Retry exactly the same payload with that key; do not generate a new key after an
 uncertain response. A changed payload needs a distinct logical operation.
+Use only evidenced sourceRefs dates (YYYY-MM-DD): observedAt, effectiveFrom,
+effectiveUntil (exclusive), lastVerifiedAt. A report date need not be an event date.
 For code-backed claims attach sourceRefs with stable uri, checkout/ref context,
 actual revision, optional content fingerprint and symbol/line locator. Never
 invent repository coverage or a fingerprint. The source label alone is not

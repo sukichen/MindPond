@@ -18,6 +18,7 @@
  * env 读取全部懒求值（避免模块级 const + loadDotEnv 懒加载的静默 fallback 陷阱）。
  */
 
+import {documentWindows} from './semantic-factors.js';
 import {loadLocalTransformers,localInferenceStatus} from './local-inference.js';
 import path from 'node:path';
 import { defaultModelDirectory } from './runtime-paths.js';
@@ -139,6 +140,11 @@ export class ZhEmbeddingService {
       logger.warn(`ZH embedding inference failed: ${getErrorMessage(err)}`);
       return [];
     }
+  }
+
+  async windows(text:string) {
+    if(!(await this.ensureLoaded()))throw Error('embedding_unavailable');
+    return documentWindows(text,(await getZhPipeline(this.modelName)).tokenizer);
   }
 
   async generateBatch(texts: string[]): Promise<(number[] | null)[]> {

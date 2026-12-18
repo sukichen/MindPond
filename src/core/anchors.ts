@@ -1,4 +1,5 @@
 /** Host-authored retrieval entrances. They are indexes, never graph nodes or facts. */
+import {detailSchema} from './host-schemas.js';
 import type { Database } from 'sqlite';
 import { MindPondError } from './errors.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -6,7 +7,11 @@ import { getEmbeddingService } from './embedding.js';
 import { getZhEmbeddingService, isChineseText, zhEnabled } from './embedding-zh.js';
 import { cosineSimilarity } from './vector-index.js';
 
+export type MemoryDetail={topic:string;basis:string};
 export interface MemoryAnchor {
+  details?:MemoryDetail[];
+  hint?: string;
+  summary?: string;
   text: string;
   /** Exact supporting excerpt from the canonical body, not a generated justification. */
   basis: string;
@@ -20,6 +25,7 @@ export interface StoredAnchor extends MemoryAnchor {
 export interface AnchorMatch { id: string; text: string; channel: string; similarity: number }
 type PreparedAnchor = MemoryAnchor & { embedding: number[]; zhEmbedding: number[] };
 const fingerprint = (content: string) => createHash('sha256').update(content).digest('hex');
+const labelKey=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/[\s\p{P}]+/gu,' ').trim();
 const modelKey = () => getEmbeddingService().getModelName();
 const zhModelKey = () => getZhEmbeddingService().getModelName();
 const zhNotApplicable = 'not-applicable';
@@ -42,7 +48,7 @@ export function normalizeAnchors(input: unknown, content: string, placements: Ar
 }
 
 export function anchorIssueField(issue: AnchorIssue): string {
-  const field = issue.constraint.match(/anchor\.(text|basis|spaceId|memoryType)/)?.[1];
+  const field = issue.constraint.match(/anchor\.(text|basis|spaceId|memoryType|hint|summary|details)/)?.[1];
   return issue.index < 0 ? 'anchors' : `anchors[${issue.index}]${field ? '.' + field : ''}`;
 }
 
@@ -74,7 +80,32 @@ export function diagnoseAnchors(input: unknown, content: string, placements: Arr
         return;
       }
     }
-    const anchor = {text:a.text.trim(),basis:a.basis.trim(),spaceId:a.spaceId.trim(),memoryType:a.memoryType.trim()};
+    if(a.hint!==undefined && (typeof a.hint!=='string'||!a.hint.trim()||a.hint.trim().length>160||/[\u0000-\u001f]/.test(a.hint.trim()))){
+      issues.push({index,constraint:'anchor.hint must be a single line, 1–160 characters',fix:'write one brief evidence-backed reminder with its conditions, or omit it'});
+      return;
+    }
+    if(a.summary!==undefined && (typeof a.summary!=='string'||!a.summary.trim()||a.summary.trim().length>1600)){
+      issues.push({index,constraint:'anchor.summary must contain 1–1600 characters',fix:'Supply a concise factual summary or omit it.'});
+      return;
+    }
+    const details:MemoryDetail[]=[];
+    if(a.details!==undefined){
+      if(!Array.isArray(a.details)||a.details.length>32||(a.details.length&&!a.summary)){
+        issues.push({index,constraint:'anchor.details requires a summary and at most 32 entries',fix:'Place the detail list on the anchor carrying the summary.'});
+        return;
+      }
+      const unique=new Set<string>();
+      for(const [i,item] of a.details.entries()){
+        const parsed=detailSchema.safeParse(item);
+        if(!parsed.success||!content.includes(parsed.data.basis)||unique.has(parsed.data.basis)){
+          issues.push({index,constraint:'anchor.details['+i+'] needs a short topic and distinct exact excerpt',fix:'Use topic (1–96 chars) and basis (1–500 chars copied verbatim from this body).'});
+          return;
+        }
+        unique.add(parsed.data.basis);
+        details.push(parsed.data);
+      }
+    }
+    const anchor = {...(details.length?{details}:{}),...(a.summary?{summary:a.summary.trim()}:{}),...(a.hint?{hint:a.hint.trim()}:{}),text:a.text.trim(),basis:a.basis.trim(),spaceId:a.spaceId.trim(),memoryType:a.memoryType.trim()};
     if (!content.includes(anchor.basis)) {
       issues.push({ index, constraint: 'anchor.basis must be an exact excerpt of content',
         fix: 'copy the supporting sentence verbatim from the body — no paraphrase and no stitching across sentences' });
@@ -107,6 +138,23 @@ export class AnchorStore {
       content_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
       embedding BLOB, embedding_model TEXT, zh_embedding BLOB, zh_model TEXT
     );
+    CREATE TABLE IF NOT EXISTS memory_anchor_summaries (
+      anchor_id TEXT PRIMARY KEY REFERENCES memory_anchors(id) ON DELETE CASCADE,
+      summary TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS memory_anchor_details (
+      anchor_id TEXT PRIMARY KEY REFERENCES memory_anchors(id) ON DELETE CASCADE,
+      entries TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS memory_anchor_hints (
+      anchor_id TEXT PRIMARY KEY REFERENCES memory_anchors(id) ON DELETE CASCADE,
+      hint TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TRIGGER IF NOT EXISTS hint_ownership_changed AFTER UPDATE OF domain_id,domain_kind,superseded_by ON nodes
+    WHEN OLD.domain_id IS NOT NEW.domain_id OR OLD.domain_kind IS NOT NEW.domain_kind OR NEW.superseded_by IS NOT NULL
+    BEGIN UPDATE memory_anchor_hints SET approved=0 WHERE anchor_id IN (SELECT id FROM memory_anchors WHERE memory_id=NEW.id); END;
+    CREATE TRIGGER IF NOT EXISTS hint_invalidated AFTER UPDATE OF status ON memory_anchors WHEN NEW.status!='active'
+    BEGIN UPDATE memory_anchor_hints SET approved=0 WHERE anchor_id=NEW.id; END;
     CREATE INDEX IF NOT EXISTS memory_anchors_owner ON memory_anchors(memory_id);
     CREATE TRIGGER IF NOT EXISTS memory_anchors_content_changed AFTER UPDATE OF content ON nodes
     WHEN OLD.content != NEW.content BEGIN
@@ -128,26 +176,76 @@ export class AnchorStore {
       if ((other?.n ?? 0)+anchors.length>6) throw new Error('anchors exceed the memory-wide limit of 6; review other placements first');
       await this.db.run('DELETE FROM memory_anchors WHERE memory_id=? AND space_id=? AND memory_type=?',[memoryId,scope.spaceId,scope.memoryType]);
     } else await this.db.run('DELETE FROM memory_anchors WHERE memory_id=?',[memoryId]);
-    for (const a of anchors) await this.db.run(`INSERT INTO memory_anchors
+    for (const a of anchors) {
+      const id=randomUUID();
+      await this.db.run(`INSERT INTO memory_anchors
       (id,memory_id,text,basis,space_id,memory_type,content_hash,embedding,embedding_model,zh_embedding,zh_model)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`,[randomUUID(),memoryId,a.text,a.basis,a.spaceId,a.memoryType,fingerprint(content),bytes(a.embedding),modelKey(),bytes(a.zhEmbedding),isChineseText(a.text) ? zhModelKey() : zhNotApplicable]);
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`,[id,memoryId,a.text,a.basis,a.spaceId,a.memoryType,fingerprint(content),bytes(a.embedding),modelKey(),bytes(a.zhEmbedding),isChineseText(a.text) ? zhModelKey() : zhNotApplicable]);
+      if(a.summary)await this.db.run('INSERT INTO memory_anchor_summaries(anchor_id,summary) VALUES(?,?)',[id,a.summary]);
+      if(a.details?.length)await this.db.run('INSERT INTO memory_anchor_details(anchor_id,entries) VALUES(?,?)',[id,JSON.stringify(a.details)]);
+      if(a.hint)await this.db.run('INSERT INTO memory_anchor_hints(anchor_id,hint) VALUES(?,?)',[id,a.hint]);
+    }
   }
   async list(memoryId: string): Promise<StoredAnchor[]> {
-    return this.db.all('SELECT id,text,basis,space_id AS spaceId,memory_type AS memoryType,status FROM memory_anchors WHERE memory_id=? ORDER BY rowid',[memoryId]);
+    const rows=await this.db.all<Array<StoredAnchor & {entries?:string}>>('SELECT id,text,basis,space_id AS spaceId,memory_type AS memoryType,status,hint,summary,d.entries FROM memory_anchors a LEFT JOIN memory_anchor_details d ON d.anchor_id=a.id LEFT JOIN memory_anchor_summaries s ON s.anchor_id=a.id LEFT JOIN memory_anchor_hints h ON h.anchor_id=a.id WHERE memory_id=? ORDER BY a.rowid',[memoryId]);
+    for(const row of rows){
+      if(row.entries)row.details=JSON.parse(row.entries);
+      delete row.entries;
+      if(!row.hint)delete row.hint;
+      if(!row.summary)delete row.summary;
+    }
+    return rows;
+  }
+  /** Only fetch summaries of already authorized hits. A ripple may carry
+   * another node's matching anchors, so match id, placement and body as well. */
+  async recallCards(hits:import('./graph-memory.js').SearchResult[]) {
+    type Entry=MemoryDetail & {ref:string;similarity?:number};
+    const cards=new Map<string,{summary:string;basis:string;details:Entry[]}>();
+    if(!hits.length)return cards;
+    const byId=new Map(hits.map(h=>[h.node.id,h]));
+    const rows=await this.db.all<Array<{id:string;memory_id:string;content_hash:string;space_id:string;memory_type:string;summary:string|null;basis:string;text:string;entries:string|null}>>(
+      `SELECT a.id,a.memory_id,a.content_hash,a.space_id,a.memory_type,a.basis,a.text,s.summary,d.entries
+       FROM memory_anchors a LEFT JOIN memory_anchor_details d ON d.anchor_id=a.id LEFT JOIN memory_anchor_summaries s ON s.anchor_id=a.id
+       JOIN memory_memberships m ON m.memory_id=a.memory_id AND m.space_id=a.space_id AND m.memory_type=a.memory_type AND m.active=1
+       WHERE a.status='active' AND a.memory_id IN (SELECT value FROM json_each(?)) ORDER BY a.rowid`,
+      [JSON.stringify([...byId.keys()])]);
+    const topics=new Map<string,Entry[]>();
+    const chosen=new Map<string,number>();
+    for(const row of rows){
+      const hit=byId.get(row.memory_id)!;
+      if(hit.spaceId!==row.space_id||hit.memoryType!==row.memory_type||row.content_hash!==fingerprint(hit.node.content))continue;
+      const details=topics.get(row.memory_id)??[];
+      const similarity=Math.max(0,...(hit.matchedAnchors??[]).filter(m=>m.id===row.id&&m.channel!=='anchor-detail').map(m=>m.similarity));
+      details.push({ref:row.id,topic:row.text,basis:row.basis,similarity});
+      if(row.entries){
+        const entries:MemoryDetail[]=JSON.parse(row.entries);
+        entries.forEach((entry,i)=>details.push({...entry,ref:row.id+'.'+i}));
+      }
+      topics.set(row.memory_id,details);
+      if(!row.summary)continue;
+      if((chosen.get(row.memory_id)??-1)>=similarity)continue;
+      chosen.set(row.memory_id,similarity);
+      cards.set(row.memory_id,{summary:row.summary,basis:row.basis,details});
+    }
+    return cards;
   }
   /** Read current DB rows so edits by another process cannot leave stale anchor indexes. */
   async candidates() {
     const generation=String((await this.db.get('SELECT value FROM memory_meta WHERE key=\'index_generation\''))?.value ?? '');
     if (generation===this.generation) return this.cachedRows;
-    const rows=await this.db.all<any[]>(`SELECT a.* FROM memory_anchors a
+    const rows=await this.db.all<any[]>(`SELECT a.*,d.entries FROM memory_anchors a
+      LEFT JOIN memory_anchor_details d ON d.anchor_id=a.id
       JOIN nodes n ON n.id=a.memory_id
       JOIN memory_memberships m ON m.memory_id=a.memory_id AND m.space_id=a.space_id AND m.memory_type=a.memory_type
       WHERE a.status='active' AND m.active=1`);
-    this.cachedRows=rows.map(row=>({...row,mainVector:vector(row.embedding),zhVector:vector(row.zh_embedding),embedding:undefined,zh_embedding:undefined}));
+    // Cache only labels, never copies of the indexed passages.
+    this.cachedRows=rows.map(({entries,...row})=>({...row,
+      topics:entries?(JSON.parse(entries) as MemoryDetail[]).map(({topic})=>({topic,key:labelKey(topic)})):undefined,
+      mainVector:vector(row.embedding),zhVector:vector(row.zh_embedding),embedding:undefined,zh_embedding:undefined}));
     this.generation=generation;
     return this.cachedRows;
   }
-  async search(query: string, rows: any[], minSimilarity = 0.3, useVectors=true) {
+  async search(query: string, rows: any[], minSimilarity = 0.3, useVectors=true, includeDetails=false) {
     if (!rows.length) return [];
     const [q,zh] = await Promise.all([
       useVectors?getEmbeddingService().generateEmbedding(query).catch(()=>[]):Promise.resolve([]),
@@ -159,6 +257,9 @@ export class AnchorStore {
       return new Set(s.length<2 ? [s] : Array.from({length:s.length-1},(_,i)=>s.slice(i,i+2)));
     };
     const queryGrams = grams(query);
+    // Only explicit searches opt in. A detail is not an approved reminder trigger.
+    const key=includeDetails?labelKey(query):'';
+    const phrase=(a:string,b:string)=>/\p{Script=Han}/u.test(b)?a.includes(b):(' '+a+' ').includes(' '+b+' ');
     for (const row of rows) {
       for (const [channel,queryVec,vec,key,expected] of [
         ['anchor-vector',q,row.mainVector,row.embedding_model,modelKey()],
@@ -167,6 +268,16 @@ export class AnchorStore {
         if (!queryVec.length || key!==expected || vec.length!==queryVec.length) continue;
         const score=cosineSimilarity(queryVec,vec);
         if (Number.isFinite(score) && score>=minSimilarity) hits.push({memoryId:row.memory_id,spaceId:row.space_id,memoryType:row.memory_type,match:{id:row.id,text:row.text,channel,similarity:score}});
+      }
+      if(key.length>=2&&row.topics){
+        let best=0,text='';
+        for(const topic of row.topics){
+          if(topic.key.length<2||(!phrase(topic.key,key)&&!phrase(key,topic.key)))continue;
+          const similarity=2*Math.min(key.length,topic.key.length)/(key.length+topic.key.length);
+          if(similarity>best){best=similarity;text=topic.topic;}
+        }
+        if(best>=minSimilarity)hits.push({memoryId:row.memory_id,spaceId:row.space_id,memoryType:row.memory_type,
+          match:{id:row.id,text,channel:'anchor-detail',similarity:best}});
       }
       const docGrams=grams(row.text);
       const overlap=[...queryGrams].filter(g=>g && docGrams.has(g)).length;

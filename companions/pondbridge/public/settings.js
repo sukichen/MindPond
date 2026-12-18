@@ -1,5 +1,5 @@
 export function bindSettings({document:doc,fetcher=fetch,getState,openRole,closeConsole=()=>{},refresh=async()=>{},wait=ms=>new Promise(r=>setTimeout(r,ms))}){
-  const $=id=>doc.querySelector('#'+id);let current=null,saving=false,butlerCurrent=null,collaborationCurrent=null;
+  const $=id=>doc.querySelector('#'+id);let current=null,saving=false,butlerCurrent=null,collaborationCurrent=null,runnerCurrent=null;
   async function loadCollaboration(){
     if(!$('collaboration-enabled'))return;
     collaborationCurrent=null;$('collaboration-save').disabled=true;
@@ -12,6 +12,89 @@ export function bindSettings({document:doc,fetcher=fetch,getState,openRole,close
       $('collaboration-save').disabled=false;
     }catch(error){$('collaboration-status').textContent=error.message;}
   }
+  async function runnerRequest(body){
+    const response=await fetcher('./api/settings/office-runner',body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
+    const data=await response.json();
+    if(!response.ok)throw Error(data.error||'读取审查接单失败');
+    return data;
+  }
+  function addRunnerRoute(route={}){
+    const row=doc.createElement('div'),office=doc.createElement('input'),role=doc.createElement('select');
+    office.value=route.officeId??'';office.maxLength=160;office.placeholder='办公室编号';office.setAttribute('aria-label','办公室编号');
+    role.setAttribute('aria-label','PondBridge 负责人');
+    const options=[{id:'',name:'选择负责人'},...runnerCurrent.roles];
+    if(route.roleId&&!options.some(option=>option.id===route.roleId))options.push({id:route.roleId,name:'原角色已不可用'});
+    for(const {id,name} of options){
+      const option=doc.createElement('option');option.value=id;option.textContent=name;role.append(option);
+    }
+    role.value=route.roleId??'';
+    const remove=doc.createElement('button');remove.type='button';remove.textContent='移除';
+    remove.onclick=()=>row.remove();row.append(office,role,remove);$('office-runner-routes').append(row);
+  }
+  function renderRunnerJobs(data){
+    const box=$('office-runner-jobs');box.replaceChildren();
+    const display={claiming:'正在领取',preparing:'正在读取材料',running:'模型审查中',receipt_pending:'报告已保存在本机，待确认交付',
+      submitted:'已交付',interrupted:'执行中断，待核对',stopped:'已停止',failed:'执行失败'};
+    const reasons={engine_failed:'模型执行失败',writer_busy:'原会话已有写入者',scope_changed:'任务权限变化',source_unavailable:'冻结快照不可读或校验失败',interrupted:'执行中断',timed_out:'超过执行时限',stop_unconfirmed:'宿主未确认模型回合已停止'};
+    for(const error of data.pollErrors){
+      const note=doc.createElement('p'),role=data.roles.find(entry=>entry.id===error.roleId);
+      note.textContent=(role?.name??error.roleId)+' · '+error.officeId+' · '+error.reason;box.append(note);
+    }
+    for(const job of data.jobs){
+      const row=doc.createElement('div'),text=doc.createElement('p');
+      text.textContent=[job.officeId,job.taskId,display[job.state],reasons[job.failure]].filter(Boolean).join(' · ');row.append(text);
+      const operation=job.state==='receipt_pending'?'retry_receipt':['claiming','preparing','running'].includes(job.state)?'stop':null;
+      if(operation){
+        const action=doc.createElement('button');action.type='button';
+        action.textContent=operation==='stop'?'停止审查':'重试交付';
+        action.onclick=async()=>{
+          action.disabled=true;
+          try{
+            await runnerRequest({action:operation,id:job.id});
+            $('office-runner-status').textContent=operation==='stop'?'已请求停止。':'交付已确认。';
+            renderRunnerJobs(await runnerRequest());
+          }catch(error){$('office-runner-status').textContent=error.message;}
+          finally{action.disabled=false;}
+        };row.append(action);
+      }
+      box.append(row);
+    }
+    if(!data.jobs.length&&!data.pollErrors.length)box.textContent='暂无接单记录。';
+  }
+  async function loadRunner(){
+    if(!$('office-runner-enabled'))return;
+    runnerCurrent=null;$('office-runner-save').disabled=true;
+    try{
+      runnerCurrent=await runnerRequest();
+      $('office-runner-enabled').checked=runnerCurrent.enabled;
+      $('office-runner-timeout').value=runnerCurrent.timeoutSeconds;
+      $('office-runner-concurrency').value=runnerCurrent.maxConcurrent;
+      $('office-runner-routes').replaceChildren();
+      for(const route of runnerCurrent.routes)addRunnerRoute(route);
+      renderRunnerJobs(runnerCurrent);
+      $('office-runner-status').textContent='';
+      $('office-runner-save').disabled=false;
+    }catch(error){$('office-runner-status').textContent=error.message;}
+  }
+  $('office-runner-add')?.addEventListener('click',()=>{
+    if(runnerCurrent&&$('office-runner-routes').children.length<12)addRunnerRoute();
+  });
+  $('office-runner-refresh')?.addEventListener('click',async()=>{
+    try{renderRunnerJobs(await runnerRequest());}catch(error){$('office-runner-status').textContent=error.message;}
+  });
+  $('office-runner-save')?.addEventListener('click',async()=>{
+    if(!runnerCurrent)return;
+    const button=$('office-runner-save');button.disabled=true;
+    try{
+      runnerCurrent=await runnerRequest({enabled:$('office-runner-enabled').checked,
+        routes:[...$('office-runner-routes').children].map(({children:[office,role]})=>({officeId:office.value.trim(),roleId:role.value})),
+        timeoutSeconds:Number($('office-runner-timeout').value),maxConcurrent:Number($('office-runner-concurrency').value),
+        expectedRevision:runnerCurrent.revision});
+      renderRunnerJobs(runnerCurrent);
+      $('office-runner-status').textContent=runnerCurrent.enabled?'已保存接单范围。':'已关闭接单，已请求停止运行中的审查。';
+    }catch(error){$('office-runner-status').textContent=error.message;}
+    finally{button.disabled=false;}
+  });
   async function officeRequest(body){
     const r=await fetcher('./api/settings/collaboration-connections',body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
     const data=await r.json();if(!r.ok)throw Error(data.error||'Office 连接操作失败');return data;
@@ -49,7 +132,7 @@ export function bindSettings({document:doc,fetcher=fetch,getState,openRole,close
   function roles(){const list=(getState()?.roles||[]).filter(role=>role.engine==='opencode'),select=$('settings-role');select.replaceChildren();for(const role of list){const option=doc.createElement('option');option.value=role.id;option.textContent=role.name;select.append(option);}select.value=list.some(r=>r.id===getState()?.role?.id)?getState().role.id:list[0]?.id||'';$('settings-role-edit').disabled=!list.length;$('settings-role-note').textContent=list.length?'选择角色后，可单独修改它的 Provider、接口地址、模型和 API Key。':'先创建一个 OpenCode 角色，即可为它单独设置服务商和 Key。';}
   async function open(){
     closeConsole(false);$('settings-key-dialog').showModal();roles();if($('collaboration-office-config'))$('collaboration-office-config').value='';
-    await loadCollaboration();
+    await Promise.all([loadCollaboration(),loadRunner()]);
     if($('butler-execution-mode')){try{const r=await fetcher('./api/settings/butler-execution');const data=await r.json();if(!r.ok)throw Error(data.error);butlerCurrent=data;$('butler-execution-mode').value=data.executionMode;$('butler-execution-status').textContent='';}catch(error){$('butler-execution-status').textContent=error.message;}}
     $('default-key').value='';$('default-key-status').textContent='正在读取默认服务设置…';$('default-key-save').disabled=true;
     try{const data=await request();render(data);if(!data.error&&data.available)$('default-key-status').textContent='Key 不回显。直接粘贴新 Key 后保存。';}

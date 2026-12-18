@@ -134,9 +134,13 @@ try{
 
  const claim=await action('memory_organization_claim',{membershipIds:[a.memberships[0].id,b.memberships[0].id]});assert(claim.job&&claim.prompt);
  await failAction('memory_organization_renew',{jobId:claim.job.id},'scope_denied','other');
- const plan={operations:[{kind:'associate',membershipIds:[a.memberships[0].id,b.memberships[0].id],weight:0.75,reason:'Verified complementary skills',context:'Tested fixture runtime only'}]};
+ const plan={operations:[{kind:'associate',membershipIds:[a.memberships[0].id,b.memberships[0].id],weight:0.75,relation:'complements',reason:'Verified complementary skills',context:'Tested fixture runtime only'}]};
  assert((await action('memory_organization_validate',{jobId:claim.job.id,plan})).valid);
  await action('memory_organization_commit',{jobId:claim.job.id,plan});assert.equal((await call('memory_connections',{nodeId:a.id})).connections[0].weight,0.75);
+ const related=await call('memory_expand',{items:[{id:a.id,mode:'related'}]});
+ assert.equal(related.results[0].related[0].id,b.id);
+ assert.equal(related.results[0].related[0].weight,0.75);
+ assert.deepEqual(related.results[0].related[0].relations,[{relation:'complements',direction:'mutual',context:'Tested fixture runtime only'}]);
  const synthesis=await action('memory_organization_claim',{membershipIds:[a.memberships[0].id,b.memberships[0].id]});
  const made=await action('memory_organization_commit',{jobId:synthesis.job.id,plan:{operations:[{kind:'synthesize',membershipIds:[a.memberships[0].id,b.memberships[0].id],content:'Supported fixture environment profile',reason:'Integrate complementary evidence without deleting sources',profile:{title:'Environment profile',coverage:['Verified environment procedure and command'],unknowns:['Other runtimes unverified']},supports:[a,b].map(n=>({membershipId:n.memberships[0].id,claim:'Supplies a verified step',context:'Fixture runtime'}))}]}});
  const profileNode=await get(made.createdMemoryIds[0]);const profile=await action('memory_profile_get',{membershipId:profileNode.memberships[0].id});assert.equal(profile.supports.length,2);
@@ -158,6 +162,57 @@ try{
  await failAction('memory_source_get',{nodeId:shared.id,uri:source.uri,context:source.context},'scope_denied');
  const replay=await action('memory_finish',officeStage);assert.equal(replay.status,'partial');assert.equal(replay.receipts[0].status,'failed');
  assert.equal((await graph.getNodeById(finish.receipts[0].receipt.id))!.content,'Durable milestone knowledge');
+ const datedSource={...source,observedAt:'2024-01-02',effectiveFrom:'2024-02-01',effectiveUntil:'2024-03-01',lastVerifiedAt:'2024-02-06'};
+ await denied('memory_save',{content:'Invalid date range',sourceRefs:[{...datedSource,effectiveFrom:datedSource.effectiveUntil}],idempotencyKey:'invalid-range'},'invalid_input');
+ const past=await save('Calendar fixture old policy for trips','start-date',{tags:['calendar'],sourceRefs:[datedSource]});
+ assert.equal((await get(past.id)).sourceRefs[0].observedAt,datedSource.observedAt);
+ const later=await save('Calendar fixture new policy for trips','end-date',{tags:['calendar'],related:[{memoryId:past.id,score:0.85,relation:'supersedes',reason:'Revised travel policy',context:'From March'}]});
+ const notes=async(nodeId:string)=>(await call('memory_connections',{nodeId})).connections[0]?.relations;
+ assert.deepEqual(await notes(past.id),[{relation:'supersedes',context:'From March',direction:'incoming'}]);
+ assert.deepEqual(await notes(later.id),[{relation:'supersedes',context:'From March',direction:'outgoing'}]);
+ const calendar=async(asOf:string)=>(await call('memory_brief',{task:'Calendar fixture',tags:['calendar'],maxDepth:0,asOf})).results.find((h:any)=>h.id===past.id);
+ for(const [date,status] of [['2024-01-31','before_start'],['2024-02-01','within_window'],['2024-03-01','elapsed']]){
+   const entry=await calendar(date);
+   assert.deepEqual(entry.sourceWindows,{asOf:date,windows:[{index:0,status}]});
+   assert.equal(entry.relations,undefined);
+ }
+ const ordinary=(await call('memory_brief',{task:'Calendar fixture',tags:['calendar'],maxDepth:0})).results;
+ assert(ordinary.length>=2&&ordinary.every((h:any)=>!h.relations&&!h.sourceWindows));
+ const paging={task:'Calendar fixture',tags:['calendar'],limit:1,maxDepth:0,asOf:'2024-03-01'};
+ const one=await call('memory_brief',paging);
+ assert(one.nextCursor);
+ await denied('memory_brief',{...paging,cursor:one.nextCursor,asOf:'2024-03-02'},'stale_version');
+ const two=await call('memory_brief',{...paging,cursor:one.nextCursor});
+ assert.notEqual(one.results[0].id,two.results[0].id);
+ const [first,second]=past.memberships[0].id>later.memberships[0].id?[past,later]:[later,past];
+ const {association:edge}=await call('memory_association_upsert',{memberAId:first.id,memberBId:second.id,relation:'exception',weight:0.9,reason:'Special case',context:'Only for travel'});
+ const both=await call('memory_expand',{items:[first,second].map(n=>({id:n.id,mode:'related'}))});
+ for(const [i,direction] of ['outgoing','incoming'].entries()){
+   assert.equal(both.results[i].related[0].relations.find((n:any)=>n.relation==='exception').direction,direction);
+ }
+ await call('memory_association_review',{id:edge.id,evidenceId:edge.evidence.find((e:any)=>e.relation==='exception').id,expectedUpdatedAt:edge.updatedAt,decision:'retire',reason:'Exception no longer applies'});
+ assert.equal((await notes(first.id)).length,1);
+ assert.equal((await calendar('2024-03-01')).relations,undefined);
+ await call('memory_update',{nodeId:later.id,expectedUpdatedAt:(await get(later.id)).updatedAt,content:'Calendar fixture new travel policy amended',reason:'Update invalidates original claim'});
+ assert.equal(await notes(past.id),undefined);
+ assert.equal((await calendar('2024-03-01')).relations,undefined);
+ const current=(await call('memory_association_get',{id:edge.id}));
+ const proof=edge.evidence.find((e:any)=>e.relation==='supersedes');
+ await call('memory_association_review',{id:edge.id,evidenceId:proof.id,expectedUpdatedAt:current.updatedAt,decision:'confirm',reason:'Checked new and old versions for March'});
+ assert.equal((await notes(past.id))[0].direction,'incoming');
+ console.log('PASS dated evidence, exclusive end, typed links from both sides and retirement');
+ const body='2026-02-05\n'+'Log update. '.repeat(500)+'\nMercury exports use the offline profile. Only on laptops.';
+ const memo=await save(body,'mercury-exports',{tags:['mercury']});
+ for(const tool of ['memory_search','memory_brief']){
+   const args=tool==='memory_brief'?{task:'Mercury exports'}:{query:'Mercury exports'};
+   const response=await call(tool,{...args,tags:['mercury'],view:'excerpts',contextBudgetBytes:2048});
+   const entry=response.results.find((r:any)=>r.id===memo.id);
+   assert.equal(entry.representation,'excerpts');
+   assert.equal(entry.read.arguments.nodeId,memo.id);
+   assert(entry.evidence.some((q:string)=>q.includes('Only on laptops.')));
+   assert.equal(response.contextBudget.used,Buffer.byteLength(JSON.stringify({results:response.results})));
+   assert.equal((await get(memo.id)).content,body);
+ }
  const identity=await call('memory_identity');assert.equal(identity.owner.id,roles[0].roleId);
  assert.equal((await (graph as any).db.get('PRAGMA quick_check')).quick_check,'ok');
  console.log('PASS office revocation fences advanced reads and cached milestone receipts; private knowledge and SQLite integrity retained');

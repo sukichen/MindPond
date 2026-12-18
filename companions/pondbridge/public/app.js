@@ -2,7 +2,7 @@ import {createTimelineSync,taskText} from './timeline.js?v=20261029-memory';
 import {renderMarkdown} from './markdown.js?v=20261029-memory';
 import {updateChat,createStreamRenderer,readChatEvents} from './chat-stream.js?v=20261029-memory';
 import {bindMemory} from './memory.js?v=20261029-memory';
-import {bindSettings} from './settings.js?v=20261204-office-work';
+import {bindSettings} from './settings.js?v=20261208-office-dispatch';
 let settingsPanel=null,memoryPanel=null,shownTask=null;
 const $=s=>document.querySelector(s),messages=$('#messages');
 let currentState=null,inFlight=0,stateRequest=0;

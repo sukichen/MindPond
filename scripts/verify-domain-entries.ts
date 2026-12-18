@@ -310,6 +310,10 @@ async function main(): Promise<void> {
     ok(mcpClosed.isError, `memory_get of closed session → error (got ${JSON.stringify(mcpClosed.raw).slice(0, 200)})`);
     const mcpExpand = await mcp.call('memory_expand', { nodeId: s1.id });
     ok(mcpExpand.isError, `memory_expand without context → error (got ${JSON.stringify(mcpExpand.raw).slice(0, 200)})`);
+    const mcpBatch=await mcp.call('memory_expand',{sessionId:'S1',items:[{id:s1.id,query:'BETA-2'}]});
+    ok(!mcpBatch.isError&&mcpBatch.json?.results?.[0]?.evidence[0].includes('BETA-2'),'memory_expand batch reads its current session');
+    const mcpDenied=await mcp.call('memory_expand',{sessionId:'S1',items:[{id:s2.id,mode:'full'}]});
+    ok(mcpDenied.isError,'memory_expand batch rejects another session');
     const mcpConn = await mcp.call('memory_connections', { nodeId: s1.id });
     ok(mcpConn.isError, `memory_connections without context → error (got ${JSON.stringify(mcpConn.raw).slice(0, 200)})`);
     const mcpUpd = await mcp.call('memory_update', { nodeId: s1.id, sessionId: 'S1', tags: ['entry-matrix'] });

@@ -1,4 +1,4 @@
-/** Installed OpenCode plugin loader + real noReply session events. No model call.
+/** Installed OpenCode plugin loader + real session events. Loopback model fixture only.
  * The hook is exercised with native chat IDs; tool execution itself is covered
  * separately by verify-role-memory's generated-plugin / real HTTP MCP test. */
 import assert from 'node:assert/strict';
@@ -6,13 +6,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import net from 'node:net';
+import {createServer} from 'node:http';
 import { spawn } from 'node:child_process';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { GraphMemory } from '../src/core/graph-memory.js';
 import { createNetworkMcpApp } from '../src/integrations/network-server.js';
 import { tokenDigest } from '../src/integrations/network-config.js';
-import { renderOpenCodeSessionPlugin, verifyHostSession } from '../src/integrations/host-correlation.js';
+import { renderReminderPlugin,renderOpenCodeSessionPlugin, verifyHostSession } from '../src/integrations/host-correlation.js';
 if (!process.env.MINDPOND_TEST_OPENCODE_BIN)
     throw Error('Set MINDPOND_TEST_OPENCODE_BIN to an installed OpenCode executable');
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-native-role-'));
@@ -22,6 +23,18 @@ const admin = { v: 1 as const, principal: 'human', operator: true, issuedAt: 0, 
 let logs = '';
 let network: any, listener: any, child: ReturnType<typeof spawn> | undefined;
 const clients: Client[] = [];
+const requests:string[]=[];
+const mock=createServer(async(req,res)=>{
+    // A fresh OpenCode home may try to update its optional SDK at startup.
+    // Simulate an offline registry without contacting npm or waiting for retries.
+    if(req.url?.startsWith('/offline/')){res.writeHead(404,{'Content-Type':'application/json'});res.end('{}');return;}
+    let body='';
+    for await (const chunk of req)body+=chunk;
+    requests.push(body);
+    const frame={id:'fixture',object:'chat.completion.chunk',created:1,model:'fixture',choices:[{index:0,delta:{role:'assistant',content:'verified'},finish_reason:null}]};
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    res.end('data: '+JSON.stringify(frame)+'\n\ndata: '+JSON.stringify({...frame,choices:[{index:0,delta:{},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
+});
 try {
     await graph.init();
     await graph.offices.configureAgent({ id: 'fixture', principal: 'human', name: 'Native fixture', host: 'opencode', state: 'active', expectedRevision: 0 }, admin);
@@ -37,17 +50,20 @@ try {
     await fs.writeFile(helper, renderOpenCodeSessionPlugin());
     const plugin = `import createHooks from '../../host-session.mjs';import fs from 'node:fs/promises';export default async host=>{const hooks=await createHooks(host);return {...hooks,'chat.message':async(input)=>{const record={sessionID:input.sessionID};for(const [tool,key] of [['mindpond_office_role_sync','office'],['mindpond_memory_memory_identity','memory']]){const output={args:{}};await hooks['tool.execute.before']({tool,sessionID:input.sessionID},output);record[key]=output.args;}await fs.writeFile(${JSON.stringify(dir)}+'/'+input.sessionID+'.json',JSON.stringify(record),{mode:0o600});}};};`;
     await fs.writeFile(path.join(pluginDir, 'verify-session.js'), plugin);
-    const cfg = { mcp: { mindpond_office: { type: 'remote', url: `http://127.0.0.1:${port}/mcp`, oauth: false, headers: { Authorization: 'Bearer ' + token } }, mindpond_memory: { type: 'remote', url: `http://127.0.0.1:${port}/memory/mcp`, oauth: false, headers: { Authorization: 'Bearer ' + token } } } };
+    await fs.writeFile(path.join(pluginDir,'mindpond-reminders.js'),renderReminderPlugin());
+    await new Promise<void>(r=>mock.listen(0,'127.0.0.1',r));
+    const mockPort=(mock.address() as net.AddressInfo).port;
+    const cfg = {model:'fixture/fixture',small_model:'fixture/fixture',enabled_providers:['fixture'],provider:{fixture:{npm:'@ai-sdk/openai-compatible',name:'Fixture',options:{baseURL:'http://127.0.0.1:'+mockPort+'/v1',apiKey:'test'},models:{fixture:{name:'Fixture'}}}},mcp: { mindpond_office: { type: 'remote', url: `http://127.0.0.1:${port}/mcp`, oauth: false, headers: { Authorization: 'Bearer ' + token } }, mindpond_memory: { type: 'remote', url: `http://127.0.0.1:${port}/memory/mcp`, oauth: false, headers: { Authorization: 'Bearer ' + token } } } };
     const configFile = path.join(dir, 'opencode.json');
     await fs.writeFile(configFile, JSON.stringify(cfg), { mode: 0o600 });
     const reserve = net.createServer();
     await new Promise<void>(r => reserve.listen(0, '127.0.0.1', r));
     const hostPort = (reserve.address() as net.AddressInfo).port;
     await new Promise<void>(r => reserve.close(() => r()));
-    child = spawn(process.env.MINDPOND_TEST_OPENCODE_BIN!, ['--print-logs', 'serve', '--hostname', '127.0.0.1', '--port', String(hostPort)], { cwd: dir, env: { ...process.env, OPENCODE_CONFIG: configFile, OPENCODE_CONFIG_CONTENT: JSON.stringify(cfg), XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_DATA_HOME: path.join(dir, 'data'), XDG_CACHE_HOME: path.join(dir, 'cache'), OPENCODE_SERVER_PASSWORD: '', OPENCODE_DISABLE_DEFAULT_PLUGINS: 'true', OPENCODE_DISABLE_MODELS_FETCH: 'true' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(process.env.MINDPOND_TEST_OPENCODE_BIN!, ['--print-logs', 'serve', '--hostname', '127.0.0.1', '--port', String(hostPort)], { cwd: dir, env: { PATH:process.env.PATH,HOME:dir,npm_config_registry:'http://127.0.0.1:'+mockPort+'/offline/',NPM_CONFIG_REGISTRY:'http://127.0.0.1:'+mockPort+'/offline/',HTTPS_PROXY:'http://127.0.0.1:1',HTTP_PROXY:'http://127.0.0.1:1',NO_PROXY:'127.0.0.1,localhost',OPENCODE_DISABLE_AUTOUPDATE:'true',OPENCODE_CONFIG: configFile, OPENCODE_CONFIG_CONTENT: JSON.stringify(cfg), XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_DATA_HOME: path.join(dir, 'data'), XDG_CACHE_HOME: path.join(dir, 'cache'), OPENCODE_SERVER_PASSWORD: '', OPENCODE_DISABLE_DEFAULT_PLUGINS: 'true', OPENCODE_DISABLE_MODELS_FETCH: 'true' }, stdio: ['ignore', 'pipe', 'pipe'] });
     child.stdout?.on('data', d => logs = (logs + d).slice(-5000));
     child.stderr?.on('data', d => logs = (logs + d).slice(-5000));
-    const api = async (url: string, body?: unknown) => { const r = await fetch(`http://127.0.0.1:${hostPort}` + url, { method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(45000) }); if (!r.ok)
+    const api = async (url: string, body?: unknown) => { const r = await fetch(`http://127.0.0.1:${hostPort}` + url, { method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(150000) }); if (!r.ok)
         throw Error('Native fixture API ' + r.status); return r.json(); };
     let ready = false;
     for (let n = 0; n < 100; n++) {
@@ -95,6 +111,19 @@ try {
         assert(!r.isError, JSON.stringify(r));
         const owner = JSON.parse(r.content[0].text).owner;
         assert.equal(owner.id, role.roleId);
+        if(!seen.length){
+          const trigger='How do I reconcile the E1742 offline package?',hint='E1742: review the independent build manifest first.';
+          const roleDomain=await graph.memoryOwners.domain({kind:'agent',id:owner.id});
+          await graph.saveMemory(hint,{domain:roleDomain,memberships:[{spaceId:'memory',memoryType:'fact'}],anchors:[{text:trigger,basis:hint,hint,spaceId:'memory',memoryType:'fact'}]});
+          const page=await graph.reminders.page('pending',0);
+          await graph.reminders.review(page.rows[0].id,true);
+          await graph.reminders.configure(page.revision,{...page.options,roles:true});
+          const result=await api('/session/'+session.id+'/message',{model:{providerID:'fixture',modelID:'fixture'},parts:[{type:'text',text:trigger}]});
+          assert(requests.some(body=>body.includes(hint)),JSON.stringify({error:result?.info?.error,requests:requests.length,trigger:requests.some(b=>b.includes(trigger))}));
+          const history=await api('/session/'+session.id+'/message');
+          assert(!JSON.stringify(history).includes(hint),'injected hints must stay out of persistent chat history');
+          console.log('PASS OpenCode sends a reviewed hint to the loopback fixture without persisting it in the chat');
+        }
         seen.push(owner.id);
     }
     assert.notEqual(seen[0], seen[1]);
@@ -105,6 +134,7 @@ catch (error) {
     throw error;
 }
 finally {
+    mock.close();
     child?.kill('SIGTERM');
     if (child && child.exitCode === null)
         await new Promise<void>(r => { const timer = setTimeout(() => { child?.kill('SIGKILL'); r(); }, 4000); child!.once('exit', () => { clearTimeout(timer); r(); }); });

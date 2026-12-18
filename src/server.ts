@@ -12,9 +12,8 @@ import { protocolRulesResponse } from './core/protocol.js';
 /**
  * MindPond — standalone HTTP server (service mode).
  *
- * MindPond NEVER owns an LLM API key. All LLM judgment is done by the HOST
- * AGENT via two-phase endpoints: MindPond proposes (GET job/batch + prompt),
- * the host's own LLM answers, the host commits (POST commit).
+ * Host-driven by default. A configured web operator can also request an
+ * isolated model draft for an issued batch. Drafts never commit themselves.
  *
  * Endpoints (all JSON):
  *   GET  /health
@@ -96,6 +95,9 @@ import { defaultDatabasePath } from './core/runtime-paths.js';
 import { fileURLToPath } from 'url';
 import { timingSafeEqual } from 'node:crypto';
 import { GraphMemory } from './core/graph-memory.js';
+import {reminderOptions} from './core/memory-reminders.js';
+import { renderReminderPlugin } from './integrations/host-correlation.js';
+import { modelDraft, modelInfo } from './integrations/curation-model.js';
 import { MemoryPipelineManager } from './core/memory-pipeline.js';
 import { MemoryConsolidation } from './core/memory-consolidation.js';
 import { memorySavePolicyPayload } from './core/save-policy.js';
@@ -135,7 +137,7 @@ const WEB_DIR = path.resolve(__dirname, '..', 'web');
 const VIS_UMD = createRequire(import.meta.url).resolve('vis-network/standalone/umd/vis-network.min.js');
 
 const graphMemory = new GraphMemory();
-// Service mode: NO LLM client at all. Host agent brings its own.
+// The optional curator never runs in the ingestion or consolidation pipeline.
 const pipeline = new MemoryPipelineManager(graphMemory, undefined);
 const consolidation = new MemoryConsolidation(graphMemory, undefined);
 
@@ -264,7 +266,7 @@ function failErr(res: express.Response, err: unknown, fallbackStatus = 500) {
 }
 
 // ---- routes ----
-app.get('/health', (_req, res) => ok(res, { service: 'mindpond', version:releaseInfo().version, port: PORT, mode: 'service (no LLM inside)' }));
+app.get('/health', (_req, res) => ok(res, { service: 'mindpond', version:releaseInfo().version, port: PORT, mode: modelInfo()?'service (optional curation)':'service (no LLM inside)' }));
 const humanOperator={v:1 as const,operator:true,principal:'human',issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 async function humanOwnerFilter(req:express.Request,src:Record<string,any>){
   if(!src.ownerRoleId&&!src.ownerOfficeId)return undefined;
@@ -382,7 +384,7 @@ app.get('/api/memory/actionstream', async (req, res) => {
 
 app.post('/api/memory/search', async (req, res) => {
   try {
-    const { query, retrievalProfile, vectorAlgorithm, reranker, queries, candidateLimit, limit, sessionId, domains, dimension, layer, spaceId, memoryType, minScore, maxDepth, includeL0, includeEvents, useAnchors, sourceContext, runId, hostId, contextBudgetBytes } = req.body ?? {};
+    const { query, asOf, preferTime, cursor, retrievalProfile, vectorAlgorithm, reranker, queries, candidateLimit, limit, sessionId, domains, dimension, layer, spaceId, memoryType, minScore, maxDepth, includeL0, includeEvents, useAnchors, sourceContext, runId, hostId, contextBudgetBytes } = req.body ?? {};
     if (!query || typeof query !== 'string') return fail(res, 400, 'query (string) required');
     // R03: request parameters may only narrow the trusted read context.
     let readCtx: { sessionId?: string; domains?: MemoryDomainRef[] };
@@ -394,7 +396,7 @@ app.post('/api/memory/search', async (req, res) => {
     }
     const ownerContext=await humanOwnerFilter(req,req.body);
     const recall = await graphMemory.recallPresented({
-      query, retrievalProfile, vectorAlgorithm, reranker,
+      query, asOf, preferTime, cursor, retrievalProfile, vectorAlgorithm, reranker,
       ...(!CONTEXT_SECRET||req.trusted?.operator?{operatorAll:!ownerContext}:{}),
       limit: typeof limit === 'number' ? limit : 10,
       sessionId: readCtx.sessionId,
@@ -435,7 +437,7 @@ app.post('/api/memory/save', async (req, res) => {
     if (req.trusted && CONTEXT_SECRET) {
       Object.assign(options, narrowTrustedSaveContext(req.trusted, options));
     }
-    ok(res, await graphMemory.saveMemory(content, options));
+    ok(res, await graphMemory.saveWithReview(content, options));
   } catch (err) {
     failErr(res, err, 400);
   }
@@ -452,10 +454,10 @@ app.post('/api/memory/membership', async (req, res) => {
 
 app.post('/api/memory/association', async (req, res) => {
   try {
-    const { memberAId, memberBId, spaceId, memoryType, weight, reason, context, teamAuthorization } = req.body ?? {};
+    const { memberAId, memberBId, spaceId, memoryType, weight, reason, context, relation, teamAuthorization } = req.body ?? {};
     if (![memberAId, memberBId, spaceId, memoryType].every(value => typeof value === 'string' && value.trim())) return fail(res, 400, 'memberAId, memberBId, spaceId, memoryType (strings) required');
-    graphMemory.validateAssociationBasis({ reason, context });
-    const association = await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context }, teamAuthorization, callerContext(req, req.body));
+    graphMemory.validateAssociationBasis({ reason, context, relation });
+    const association = await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context, relation }, teamAuthorization, callerContext(req, req.body));
     ok(res, { association });
   } catch (err) { failErr(res, err, 400); }
 });
@@ -667,14 +669,16 @@ async function graphOwnerScope(req: express.Request) {
   return { context: await humanOwnerFilter(req, req.query), humanOnly: ownerUser === 'true' };
 }
 
-app.get('/api/memory/graph', async (req, res) => {
+async function graphView(req:express.Request, res:express.Response) {
   if (!requireOperator(req, res)) return;
   try {
-    const limit = Math.min(2000, Math.max(1, Number(req.query.limit) || 200));
+    const limit = Math.min(2000, Math.max(1, Math.floor(Number(req.query.limit) || 200)));
     const layerQ = typeof req.query.layer === 'string' ? req.query.layer : '';
     const layer = ['L0', 'L1', 'L2', 'L3'].includes(layerQ) ? layerQ as 'L0' | 'L1' | 'L2' | 'L3' : undefined;
     const graph = await graphMemory.getFullGraph(limit, layer, {
       ...await graphOwnerScope(req), associationsOnly: true,
+      semanticLayout: req.query.layout==='semantic',
+      keyword: req.method==='POST' ? z.string().trim().min(1).max(256).parse(req.body?.keyword) : undefined,
       spaceId: typeof req.query.spaceId === 'string' ? req.query.spaceId : undefined,
       memoryType: typeof req.query.memoryType === 'string' ? req.query.memoryType : undefined,
       includeEvents: req.query.includeEvents === 'true',
@@ -683,7 +687,9 @@ app.get('/api/memory/graph', async (req, res) => {
   } catch (err) {
     failErr(res, err);
   }
-});
+}
+app.get('/api/memory/graph', graphView);
+app.post('/api/memory/graph', graphView);
 
 // ---- Dedup: scan for near-duplicates, resolve by merging into a keeper ----
 app.post('/api/memory/dedupe/scan', async (req, res) => {
@@ -921,6 +927,54 @@ app.post('/api/memory/association/delete', async (req, res) => {
     if (typeof req.body?.id !== 'string') return fail(res, 400, 'id required');
     ok(res, { deleted: await graphMemory.deleteAssociation(req.body.id, req.body.reason, req.body.teamAuthorization, callerContext(req, req.body)) });
   } catch (err) { failErr(res, err, 409); }
+});
+
+app.get('/api/reminders',async(req,res)=>{
+  if(!requireMemoryManager(req,res))return;
+  try{
+    const {filter,offset}=z.object({filter:z.enum(['pending','approved','stale']).default('pending'),offset:z.coerce.number().int().min(0).default(0)}).parse(req.query);
+    const page=await graphMemory.reminders.page(filter,offset);
+    for(const row of page.rows)row.owner=await graphMemory.memoryOwners.owner({domain:{kind:'personal',id:row.domainId}});
+    ok(res,{...page,model:modelInfo(),curator:(await graphMemory.curation.status()).selected?.name??null});
+  }catch(err){failErr(res,err,400);}
+});
+app.post('/api/reminders',async(req,res)=>{
+  if(!requireMemoryManager(req,res))return;
+  try{
+    const input=z.discriminatedUnion('action',[
+      z.object({action:z.literal('configure'),revision:z.number().int().nonnegative(),options:reminderOptions}).strict(),
+      z.object({action:z.literal('review'),id:z.string().uuid(),approved:z.boolean()}).strict()
+    ]).parse(req.body);
+    ok(res,input.action==='configure'?await graphMemory.reminders.configure(input.revision,input.options):await graphMemory.reminders.review(input.id,input.approved));
+  }catch(err){failErr(res,err,400);}
+});
+app.get('/api/reminders/plugin',async(req,res)=>{
+  if(!requireMemoryManager(req,res))return;
+  ok(res,{source:renderReminderPlugin()});
+});
+app.get('/api/curation',async(req,res)=>{
+  if(!requireMemoryManager(req,res))return;
+  try{ok(res,{...await graphMemory.curation.status(),model:modelInfo(),modelAllowed:(await graphMemory.reminders.settings()).options.model});}catch(err){failErr(res,err);}
+});
+app.post('/api/curation',async(req,res)=>{
+  if(!requireMemoryManager(req,res))return;
+  const abort=new AbortController();
+  res.once('close',()=>{if(!res.writableEnded)abort.abort();});
+  try{
+    const jobId=z.string().uuid(),revision=z.number().int().nonnegative();
+    const input=z.discriminatedUnion('action',[
+      z.object({action:z.literal('configure'),revision,grant:z.object({binding:z.string().min(1),epoch:revision}).strict().nullable()}).strict(),
+      z.object({action:z.literal('assign'),jobId,revision}).strict(),
+      z.object({action:z.literal('result'),jobId}).strict(),
+      z.object({action:z.literal('model'),jobId,provider:z.string().length(64)}).strict()
+    ]).parse(req.body);
+    switch(input.action){
+      case 'configure':return ok(res,await graphMemory.curation.configure(input.revision,input.grant));
+      case 'assign':return ok(res,await graphMemory.curation.assign(input.revision,input.jobId));
+      case 'result':return ok(res,await graphMemory.curation.result(input.jobId));
+      case 'model':return ok(res,await modelDraft(graphMemory,input.jobId,input.provider,abort.signal));
+    }
+  }catch(err){if(!abort.signal.aborted)failErr(res,err,400);}
 });
 
 app.post('/api/organization/claim', async (req, res) => {

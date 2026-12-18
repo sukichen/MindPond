@@ -1,6 +1,11 @@
+import {relationSchema} from './core/evidence-context.js';
+import { expandDescription, expandShape, expandBatch, normalizeExpansion } from './core/memory-expansion.js';
+import {layeredRecallShape} from './core/memory-recall-schema.js';
 import {officeWaitSchema} from './core/office-wait-policy.js';
 import {RELEASE_VERSION} from './core/release-info.js';
 import {MAX_MCP_INPUT_ELEMENTS} from './core/mcp-limits.js';
+import {modelCheckId} from './core/office-model-checks.js';
+import {chatIdentityReceipt} from './core/chat-identity-receipt.js';
 import {hostChatIdentity} from './integrations/host-correlation.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import { roleRuntimeId } from './core/roles.js';
@@ -21,7 +26,7 @@ import { anchorSchema, dimensionsSchema, hostOperations, sourceReferenceSchema, 
  *   memory_search {query, limit?}          → results carry node ids + nearDuplicates
  *   memory_save  {content, related?[]}     → related = relevance scores for
  *                                            memories ACTUALLY read this turn
- *   memory_expand {nodeId, maxChars?}      → full record of one node
+ *   memory_expand {nodeId} or {items}      → full record or scoped evidence
  *   memory_get / memory_update / memory_delete / memory_list / memory_connections
  *   memory_edge_delete                     → hard delete (audited)
  *   memory_dedupe_scan / memory_dedupe_resolve → find & merge near-duplicates
@@ -108,6 +113,7 @@ function tool(name: string, description: string, shape: any, handler: (args: any
   if (!exposesMcpTool(toolProfile, name)) return;
   if(baseTrusted.agentId&&name.startsWith('work_'))return;
   if((name.startsWith('office_')||name==='role_sync')&&!['office_discussion','office_script','office_clone'].includes(name))shape={...shape,responseBudgetBytes:z.number().int().min(2048).max(65536).optional()};
+  if(['role_sync','office_guided_task_read','office_guided_task'].includes(name))shape={...shape,diagnosticId:modelCheckId.optional()};
   exposedTools.push(name);
   const execute=async (args: any,extra:{signal:AbortSignal;requestId:string|number;_meta?:Record<string,unknown>}) => {
     if(closing)return {content:[{type:'text' as const,text:JSON.stringify({error:toStructuredError(new MindPondError('temporarily_unavailable','The MCP service is shutting down. Reconnect before retrying the same operation key.'))})}],isError:true};
@@ -168,6 +174,10 @@ function tool(name: string, description: string, shape: any, handler: (args: any
         if(entry){
           const data=JSON.parse(entry.text);
           data.pondId=await graphMemory.pondIdentity();
+          result.structuredContent={pondId:data.pondId,state:data.state,identity:chatIdentityReceipt({
+            binding:data.identity,hostId:current.agentId??null,
+            chat:native?{source:native.source,id:native.id}:null,connectionScoped:current.runtimeMode==='credential'
+          })};
           if(roleIdentity&&args.includeGuidance!==false)
             data.guidance=await graphMemory.officeRules.recovery(current,{
               knownGuidanceRevision:args.knownGuidanceRevision,guidanceCursor:args.guidanceCursor
@@ -177,7 +187,7 @@ function tool(name: string, description: string, shape: any, handler: (args: any
             if(guided.change)data.guidedTaskAttention=guided.change;
             if(guided.inProgress)data.guidedTaskInProgress=guided.inProgress;
           }
-          if(current.agentId&&!roleIdentity){
+          if(current.agentId&&!data.identity){
             const accountAccess=await graphMemory.offices.accountAccess(current.principal);
             data.accountAccess=accountAccess;
             const needsRole=accountAccess==='collaborator'||Boolean(data.lastReturn);
@@ -186,6 +196,21 @@ function tool(name: string, description: string, shape: any, handler: (args: any
               ?'Ask the manager to connect this chat to your assigned role. Memory is locked until your role is active.'
               :activation.notice??'The manager can activate an existing role or approve an application. An identified personal chat uses human memory until it is bound.'};
           }
+          if(args.diagnosticId)data.diagnosticRecorded=Boolean(data.identity&&
+            await graphMemory.officeModelChecks.record(args.diagnosticId,data.identity,'office','observed'));
+          entry.text=JSON.stringify(data);
+        }
+      }
+      const taskProbe=name==='office_guided_task_read'&&['get','list'].includes(args.action)?'tasks':
+        name==='office_guided_task'&&args.action==='list'?'task_updates':null;
+      if(!result.isError&&roleIdentity&&args.diagnosticId&&taskProbe){
+        const entry=result.content?.find((c:any)=>c.type==='text');
+        if(entry){
+          const data=JSON.parse(entry.text);
+          data.diagnosticRecorded=await graphMemory.officeModelChecks.record(args.diagnosticId,roleIdentity,taskProbe,'observed',{
+            officeId:args.officeId,...(data.task?{taskStatus:data.task.status}:
+              {queuedCount:(data.tasks??[]).filter((task:any)=>task.status==='queued').length})
+          });
           entry.text=JSON.stringify(data);
         }
       }
@@ -226,13 +251,17 @@ function tool(name: string, description: string, shape: any, handler: (args: any
       return { content: [{ type: 'text' as const, text: JSON.stringify({ error: e }) }], isError: true };
     } finally {release();activeCalls.delete(active);}
   };
-  if(['office_discussion','office_script'].includes(name))server.registerTool(name,{description,inputSchema:z.object(shape).strict()},execute);
+  if(name==='office_guided_task_read')server.registerTool(name,{description,inputSchema:z.object(shape).strict(),annotations:{readOnlyHint:true}},execute);
+  else if(['office_discussion','office_script'].includes(name))server.registerTool(name,{description,inputSchema:z.object(shape).strict()},execute);
   else server.tool(name,description,shape,execute);
 }
 
 for (const op of [...roleOperations(graphMemory),...buildingOperations(graphMemory)]) {
   tool(op.name,op.description,op.schema.shape,async(args:any,runtime)=>{
     const {responseBudgetBytes,...operationInput}=args;
+    if(operationInput.diagnosticId&&op.name==='office_guided_task'&&operationInput.action!=='list')
+      throw new MindPondError('invalid_input','Use action=list to probe the task update tool without changing a task.');
+    if(['role_sync','office_guided_task_read','office_guided_task'].includes(op.name))delete operationInput.diagnosticId;
     if(op.name==='office_context'&&operationInput.action==='page'){
       const availableBytes=(responseBudgetBytes??16384)-1200;
       operationInput.characters=Math.min(operationInput.characters??1024,Math.max(64,Math.floor(availableBytes/12)));
@@ -270,13 +299,14 @@ tool(
   'Search the layered memory graph (ripple retrieval across L0-L3). Response includes recallId; after the task report used/rejected/unassessed decisions with memory_recall_feedback. Results include node ids — use them to fill related[] when saving. nearDuplicates suggests same-domain candidates for review (cosine ≥ 0.92). Read the evidence before proposing a merge.',
   {
     sourceContext: z.string().optional().describe('Source checkout/ref context for freshness evaluation'),
+    asOf:layeredRecallShape.asOf, view:layeredRecallShape.view, preferTime:layeredRecallShape.preferTime, cursor:layeredRecallShape.cursor,
     query: z.string().describe('Search query text'),
     retrievalProfile:z.string().min(1).max(64).optional().describe('Configured complete model profile from memory_retrieval_profiles; legacy selects the compatibility index'),
     vectorAlgorithm:z.enum(['exact','hnsw']).optional().describe('Exact by default; optional HNSW preserves domain filters and reports unavailable accelerator fallback'),
     reranker:z.string().min(1).max(64).optional().describe('Optional configured local cross-encoder; reorders candidates without changing ripple weights'),
     queries:z.array(z.string().min(1).max(10000)).max(4).optional().describe('Alternate entrances; all seed one shared ripple and one recall receipt.'),
-    candidateLimit:z.number().int().min(1).max(500).optional().describe('Exploration candidates before output count/byte budgets; default 40 when budgeted.'),
-    contextBudgetBytes:z.number().int().min(32).max(2000000).optional().describe('Budget for complete JSON result records in UTF-8 bytes, not token count; skipped records are reported, never truncated.'),
+    candidateLimit:z.number().int().min(1).max(500).optional().describe('Exploration candidates before output count/byte budgets; default max(40, limit).'),
+    contextBudgetBytes:z.number().int().min(32).max(2000000).optional().describe('UTF-8 result budget. Use nextCursor for more and memory_get for original text.'),
     limit: z.number().optional().describe('Max results (default 10)'),
     sessionId: z.string().optional().describe('Session filter'),
     domains: z.array(domainSchema).min(1).max(32).optional().describe('Host-supplied readable domains; default personal/default plus current session'),
@@ -291,13 +321,13 @@ tool(
   },
   async (params) => {
     const a = bound(params);
-    const recall = await graphMemory.recall({ ...a, limit: a.limit ?? 10 });
+    const recall = await graphMemory.recallPresented({ ...a, view:a.view??'compact', limit: a.limit ?? 10 },async hit=>recallEntry(hit));
     return {
       content: [
         {
           type: 'text',
           text: JSON.stringify(
-            { recallId: recall.recallId,retrieval:recall.retrieval, results: recall.results.map(recallEntry), ...(recall.contextBudget?{contextBudget:recall.contextBudget}:{}) },
+            recall,
           ),
         },
       ],
@@ -324,7 +354,7 @@ tool(
     related: z
       .array(
         z.object({
-          memoryId: z.string().optional().describe('Actual-read canonical memory ID'),
+          relation:relationSchema, memoryId: z.string().optional().describe('Actual-read canonical memory ID'),
           membershipId: z.string().optional().describe('Exact target membership from actual-read memory'),
           spaceId: z.string().optional(), memoryType: z.string().optional(),
           reason: z.string().trim().min(1).max(2000).describe('Concrete co-recall benefit and observed basis'),
@@ -336,7 +366,7 @@ tool(
       .optional(),
   },
   async ({ content, dimension, dimensions, anchors, source, tags, sessionId, domain, teamAuthorization, importance, memberships, related, sourceRefs, idempotencyKey }) => {
-    const result = await graphMemory.saveMemory(content, bound({ dimension, dimensions, anchors, source, tags, sessionId, domain, teamAuthorization, importance, memberships, related, sourceRefs, idempotencyKey }));
+    const result = await graphMemory.saveWithReview(content, bound({ dimension, dimensions, anchors, source, tags, sessionId, domain, teamAuthorization, importance, memberships, related, sourceRefs, idempotencyKey }));
     return { content: [{ type: 'text', text: JSON.stringify(result) }] };
   },
 );
@@ -356,9 +386,9 @@ tool(
 tool(
   'memory_association_upsert',
   'Create or reweight one bidirectional ripple association. Both membership ids must already be active in the exact same space and memory type; cross-space links are rejected. Provide a concrete reason and self-contained applicability context; preserve earlier situational bases.',
-  { memberAId: z.string(), memberBId: z.string(), spaceId: z.string(), memoryType: z.string(), weight: z.number().min(0).max(1), reason: z.string().trim().min(1).max(2000), context: z.string().trim().min(1).max(2000), teamAuthorization:z.string().optional() },
-  async ({ memberAId, memberBId, spaceId, memoryType, weight, reason, context, teamAuthorization }) => ({
-    content: [{ type: 'text', text: JSON.stringify({ association: await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context }, teamAuthorization, callerContext()) }) }],
+  { relation:relationSchema, memberAId: z.string(), memberBId: z.string(), spaceId: z.string(), memoryType: z.string(), weight: z.number().min(0).max(1), reason: z.string().trim().min(1).max(2000), context: z.string().trim().min(1).max(2000), teamAuthorization:z.string().optional() },
+  async ({ memberAId, memberBId, spaceId, memoryType, weight, reason, context, relation, teamAuthorization }) => ({
+    content: [{ type: 'text', text: JSON.stringify({ association: await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context, relation }, teamAuthorization, callerContext()) }) }],
   }),
 );
 
@@ -380,7 +410,7 @@ tool(
 tool(
   'memory_organization_claim',
   'Lease a bounded organization snapshot for a host LLM. It contains all content and membership versions the model may act on. The host must later commit only an explicit plan.',
-  { domain:domainSchema.optional(), spaceId: z.string(), memoryType: z.string(), maxMembers: z.number().min(2).max(24).optional(), membershipIds: z.array(z.string()).min(1).max(24).optional() },
+  { domain:domainSchema.optional(), spaceId: z.string(), memoryType: z.string(), reviewMode:z.enum(['incremental','maintenance']).optional(), maxMembers: z.number().min(2).max(24).optional(), membershipIds: z.array(z.string()).min(1).max(24).optional() },
   async (params) => {
     const job = await graphMemory.claimOrganizationJob(bound(params));
     return { content: [{ type: 'text', text: JSON.stringify(organizationTask(job)) }] };
@@ -412,19 +442,23 @@ tool(
 
 tool(
   'memory_expand',
-  'Expand one memory node to its full raw record (L0原文). Use when a search summary is not enough. Requires the read context: sessionId and/or domains.',
+  expandDescription+' Requires sessionId and/or domains.',
   {
-    nodeId: z.string(),
+    ...expandShape,
     sessionId: z.string().optional(),
     domains: z.array(domainSchema).optional(),
-    maxChars: z.number().optional().default(800),
+    maxChars: z.number().optional().describe('Deprecated. Complete reads never truncate.'),
   },
-  async ({ nodeId, sessionId, domains, maxChars }) => {
+  async ({ sessionId, domains, maxChars: _ignored, ...request }) => {
     const a = bound({ sessionId, domains });
     if (!a.sessionId && !a.domains?.length) {
       throw new MindPondError('invalid_input','domain context required: sessionId, domains',{field:'domains'});
     }
-    const node = await graphMemory.getNodeById(nodeId, { trackAccess: true, context: { sessionId: a.sessionId, domains: a.domains } });
+    const input=normalizeExpansion(request);
+    const context={sessionId:a.sessionId,domains:a.domains};
+    if(input.items)return {content:[{type:'text',text:JSON.stringify(await expandBatch(graphMemory,input,context))}]};
+    const nodeId=input.nodeId!;
+    const node = await graphMemory.getNodeById(nodeId, { trackAccess: true, context });
     if (!node) {
       return { content: [{ type: 'text', text: JSON.stringify({ error: `node not found: ${nodeId}` }) }] };
     }
@@ -436,7 +470,7 @@ tool(
             id: node.id,
             dimension: node.dimension,
             layer: node.layer,
-            content: node.content.slice(0, maxChars ?? 800),
+            content: node.content,
             importance: node.importance,
             tags: node.tags,
             createdAt: node.createdAt,

@@ -4,7 +4,7 @@ import {discussionSchema} from '../core/office-discussions.js';
 import {managedScriptSchema} from '../core/office-scripts.js';
 /** Browser-only operator control plane. This router is never mounted on /mcp. */
 import express from 'express';
-import { officeConnection, credentialConnectionDownload, OFFICE_CAPABILITIES } from './office-connection.js';
+import { codexApprovalProfile,officeConnection, credentialConnectionDownload, OFFICE_CAPABILITIES } from './office-connection.js';
 import { officeAdminServices } from './office-admin-services.js';
 import { z } from 'zod';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -50,6 +50,22 @@ export function officeWorkbench(
   router.use((_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     next();
+  });
+  const route = (name: string, fn: (req: express.Request) => Promise<unknown>) =>
+    router.post(name, async (req, res) => {
+      try {
+        res.json(await fn(req));
+      } catch (error) {
+        const e = toStructuredError(error);
+        res
+          .status(httpStatus(e.code))
+          .json({error:e.message,...e});
+      }
+    });
+  // Launcher capability is independent of cookies, MCP connectors and chat identity.
+  route('/guided-tasks/launcher-receipt',req=>{
+    z.object({}).strict().parse(req.body??{});
+    return graph.guidedTasks.reportLauncherWriterBusy(req.header('authorization'));
   });
   router.post('/login', async (req, res, next) => {
     try {
@@ -135,17 +151,6 @@ export function officeWorkbench(
     next();
     } catch(error) { next(error); }
   });
-  const route = (name: string, fn: (req: express.Request) => Promise<unknown>) =>
-    router.post(name, async (req, res) => {
-      try {
-        res.json(await fn(req));
-      } catch (error) {
-        const e = toStructuredError(error);
-        res
-          .status(httpStatus(e.code))
-          .json({error:e.message,...e});
-      }
-    });
   // Notifications carry only a revision. All content still passes authenticated
   // POST projections, and one bounded clock serves every observer in this router.
   const observers=new Map<express.Response,{key:string;revision:number;heartbeat:number}>();
@@ -201,13 +206,13 @@ export function officeWorkbench(
     const choices=conditionalProjection(await graph.offices.choices(operator),known.choicesRevision);
     const templates=conditionalProjection(settings.mcpUrl?Object.fromEntries(registry.agents.map((a:any)=>[a.id,officeConnection({host:a.host,id:a.id,url:settings.mcpUrl,accountAccess:a.accountAccess})])):{},known.connectionTemplatesRevision);
     return {
-      ...registry, choices:choices.value,choicesRevision:choices.revision, selectedOffice:req.body.selectedOfficeId?{id:z.string().min(1).max(160).parse(req.body.selectedOfficeId),exists:await graph.offices.officeExists(req.body.selectedOfficeId,operator)}:null, settings, replyWaitPolicy:await graph.building.replyWaitPolicy.get(), release:releaseInfo(),capabilities: OFFICE_CAPABILITIES,hostReports:await graph.officeCollaboration.observations(operator),
+      ...registry, choices:choices.value,choicesRevision:choices.revision, selectedOffice:req.body.selectedOfficeId?{id:z.string().min(1).max(160).parse(req.body.selectedOfficeId),exists:await graph.offices.officeExists(req.body.selectedOfficeId,operator)}:null, settings, replyWaitPolicy:await graph.building.replyWaitPolicy.get(), release:releaseInfo(),capabilities: OFFICE_CAPABILITIES,hostReports:await graph.officeCollaboration.observations(operator),modelChecks:await graph.officeModelChecks.list(registry.agents.map((a:any)=>a.id),operator),
       connectionTemplates:templates.value,connectionTemplatesRevision:templates.revision,
       characters: await graph.roles.state(operator, req.body.roleAfterSeq,windows,req.body.roleDirectoryRevision),
       credentialIssuance: !!options.configFile, credentialPolicies, credentialPolicyError, oauth: false
     };
   });
-  route('/connection-template',async req=>{const i=z.object({agentId:z.string().min(1).max(128),identityMode:z.enum(['connection','native'])}).strict().parse(req.body);const agent=await graph.offices.agent(i.agentId,operator);if(!agent)throw new MindPondError('not_found','Connection not found');const settings=await graph.offices.settings(operator);if(!settings.mcpUrl)throw new MindPondError('invalid_input','Save the public MCP address first');return officeConnection({host:agent.host,id:agent.id,url:settings.mcpUrl,identityMode:i.identityMode,accountAccess:agent.accountAccess});});
+  route('/connection-template',async req=>{const i=z.object({agentId:z.string().min(1).max(128),identityMode:z.enum(['connection','native']),approvalProfile:codexApprovalProfile.optional()}).strict().parse(req.body);const agent=await graph.offices.agent(i.agentId,operator);if(!agent)throw new MindPondError('not_found','Connection not found');const settings=await graph.offices.settings(operator);if(!settings.mcpUrl)throw new MindPondError('invalid_input','Save the public MCP address first');return officeConnection({host:agent.host,id:agent.id,url:settings.mcpUrl,identityMode:i.identityMode,accountAccess:agent.accountAccess,approvalProfile:i.approvalProfile});});
   route('/reply-wait-policy',req=>graph.building.replyWaitPolicy.manage(req.body,operator));
   route('/settings', (req) => graph.offices.settings(operator, req.body.mcpUrl));
   officeAdminServices(graph,route,operator);
@@ -229,6 +234,7 @@ export function officeWorkbench(
   route('/role/clones',req=>graph.roleClones.manage(req.body,operator));
   route('/role/memory-permissions',req=>graph.roleMemoryPermissions.manage(req.body,operator));
   route('/role/configure', req => graph.roles.configure(roleConfigureSchema.parse(req.body), operator));
+  route('/role/profile',req=>graph.roles.profile(roleConfigureSchema.pick({roleId:true}).strict().parse(req.body).roleId,operator));
   route('/role/guidance',req=>graph.roles.workingGuidance(roleConfigureSchema.pick({roleId:true}).strict().parse(req.body).roleId,operator));
   route('/role/reorganization/choices',req=>graph.roleReorganization.choices(req.body,operator));
   route('/role/reorganization/preview',req=>graph.roleReorganization.preview(req.body,operator));
@@ -263,8 +269,12 @@ export function officeWorkbench(
   route('/discussion-history',req=>graph.discussions.history(req.body,operator));
   route('/rules',req=>graph.officeRules.manage(req.body,operator));
   route('/guided-tasks',req=>graph.guidedTasks.run(req.body,operator));
+  route('/guided-tasks/readiness',req=>graph.guidedTasks.dispatchReadiness(req.body,operator));
   route('/task-console',req=>graph.guidedTasks.console(req.body,operator));
   route('/guided-tasks/settings',req=>graph.guidedTasks.settings(req.body,operator));
+  route('/model-check',req=>graph.officeModelChecks.start(req.body,operator));
+  route('/guided-tasks/launcher-grant',req=>graph.guidedTasks.issueLauncherHandoff(req.body,operator));
+  route('/guided-tasks/execution',req=>graph.officeExecutions.manage(req.body,operator));
   route('/guided-tasks/usage',req=>graph.guidedTasks.usage(req.body,operator));
   route('/scripts',req=>graph.scripts.run(managedScriptSchema.parse(req.body),operator));
   route('/discussion-memory',async req=>{

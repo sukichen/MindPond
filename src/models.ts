@@ -12,7 +12,7 @@ if(!['status','devices','build','activate'].includes(command))throw new Error('U
 const graph=new GraphMemory('.',{dbPath:flag('--db')??defaultDatabasePath()});
 try{
   await graph.init();
-  if(command==='status')console.log(JSON.stringify(await graph.retrievalProfiles(),null,2));
+  if(command==='status')console.log(JSON.stringify({...await graph.retrievalProfiles(),semanticIndex:await graph.semanticIndexStatus()},null,2));
   if(command==='devices')console.log(JSON.stringify(await graph.retrievalDevices(),null,2));
   if(command==='activate'){
     const id=flag('--profile');if(!id)throw new Error('--profile required');

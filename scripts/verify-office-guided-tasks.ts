@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {createHash,randomBytes} from 'node:crypto';
+import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {roleRuntimeId} from '../src/core/roles.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
 import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import express from 'express';
+import {officeWorkbench} from '../src/integrations/office-workbench.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-guided-tasks-'));
@@ -16,7 +18,7 @@ process.env.MINDPOND_EMBEDDING_MODE='text';
 const graph=new GraphMemory('.',{dbPath:path.join(dir,'fixture.db')});
 const human={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const token=randomBytes(32).toString('base64url');
-let network:ReturnType<typeof createNetworkMcpApp>|undefined,listener:any,client:Client|undefined;
+let network:ReturnType<typeof createNetworkMcpApp>|undefined,listener:any,client:Client|undefined,memory:Client|undefined;
 try{
   await graph.init();
   await graph.offices.configureAgent({id:'fixture',principal:'human',name:'Synthetic',host:'codex',state:'active',expectedRevision:0},human);
@@ -24,7 +26,12 @@ try{
   network=createNetworkMcpApp(graph,{allowedHosts:hosts,configuration:async()=>({version:2,grants:[
     {principal:'human',agentId:'fixture',credentialId:'fixture',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}
   ]})});
-  listener=network.app.listen(0,'127.0.0.1');
+  const web=express();
+  web.use(express.json());
+  const admin=officeWorkbench(graph,{apiKey:'',operatorKey:'fixture-operator-key',contextSecret:''});
+  web.use('/api/office-admin',admin);
+  web.use(network.app);
+  listener=web.listen(0,'127.0.0.1');
   await new Promise<void>((resolve,reject)=>listener.once('listening',resolve).once('error',reject));
   const base=new URL('http://127.0.0.1:'+listener.address().port);hosts.push(base.host);
   client=new Client({name:'guided-task-fixture',version:'1'});
@@ -42,10 +49,15 @@ try{
     assert(!result.isError,JSON.stringify(result));
     return payload;
   }
+  memory=new Client({name:'guided-task-memory-fixture',version:'1'});
+  await memory.connect(new StreamableHTTPClientTransport(new URL('/memory/mcp',base),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
   const role:Record<string,string>={};
   for(const chat of ['lead','worker','guest']){
     const application=await call(chat,'role_application',{action:'submit',name:chat,introduction:'Specialist '+chat,reason:'Regression',key:'apply'});
-    const approved=await graph.roles.review({applicationId:application.applicationId,expectedRevision:1,action:'approve'},human);
+    assert.equal(application.revision,1);
+    assert.deepEqual(application.statusCall,{tool:'role_application',arguments:{action:'status'}});
+    assert.equal((await call(chat,application.statusCall.tool,application.statusCall.arguments)).application.id,application.applicationId);
+    const approved=await graph.roles.review({applicationId:application.applicationId,expectedRevision:application.revision,action:'approve'},human);
     role[chat]=approved.roleId;
   }
   for(const officeId of ['studio','other'])await graph.roles.configureOffice({
@@ -57,6 +69,8 @@ try{
   const discussion=(chat:string,args:Record<string,unknown>,code?:string)=>call(chat,'office_discussion',args,code);
   const tools=await client.listTools();
   assert(tools.tools.some(t=>t.name==='office_guided_task'));
+  assert.equal(tools.tools.find(t=>t.name==='office_guided_task_read')?.annotations?.readOnlyHint,true);
+  assert.notEqual(tools.tools.find(t=>t.name==='office_guided_task')?.annotations?.readOnlyHint,true);
   assert(!tools.tools.some(t=>t.name==='memory_brief'),'task guidance must not add memory to Office MCP');
 
   const assignment={action:'create',ownerId:role.worker,title:'Inspect offline build',goal:'Find the first reproducible failure',acceptance:'Command and ABI evidence',instruction:'Use the staged archive',key:'assign'};
@@ -85,6 +99,8 @@ try{
   assert.deepEqual(payload.resume,wake.resume);
   const taskId=created.id;
   assert.equal(created.status,'queued');
+  assert(Number.isSafeInteger(created.receipts.queuedAt));
+  assert.equal(created.receipts.claimedAt,null);
   const queuedDashboard=await task('lead',{action:'dashboard'});
   assert.equal(queuedDashboard.counts.queued,1);
   assert.equal(queuedDashboard.tasks[0].ownerName,'worker');
@@ -95,6 +111,17 @@ try{
   await task('lead',{...assignment,title:'Different'},'idempotency_conflict');
   await task('guest',{action:'get',taskId},'not_found');
   assert.deepEqual((await task('guest',{action:'list'})).tasks,[]);
+  const [officeIdentity,memoryIdentity]=await Promise.all([
+    client.callTool({name:'role_sync',arguments:{responseBudgetBytes:2048},_meta:{threadId:'worker'}}),
+    memory.callTool({name:'memory_identity',arguments:{},_meta:{threadId:'worker'}})
+  ]);
+  assert.equal(officeIdentity.isError??false,false);
+  assert.deepEqual(officeIdentity.structuredContent?.identity,memoryIdentity.structuredContent?.identity);
+  assert.equal(officeIdentity.structuredContent?.pondId,memoryIdentity.structuredContent?.pondId);
+  assert.deepEqual(officeIdentity.structuredContent?.identity,{
+    protocol:'mindpond.chat-identity.v1',mode:'role',roleId:role.worker,
+    bindingId:(memoryIdentity.structuredContent!.identity as any).bindingId,bindingEpoch:1,hostId:'fixture',chat:{source:'codex',id:'worker'}
+  });
   const sync=await call('worker','role_sync',{});
   assert.equal(sync.guidedTaskAttention.kind,'assignment');
   assert.deepEqual(sync.guidedTaskAttention.nextCall,wake.nextCall);
@@ -108,7 +135,38 @@ try{
   assert.deepEqual(work.guidance.memory.arguments,{task:'Inspect offline build',limit:3});
   assert.equal(work.guidance.memory.tool,'memory_brief');
   assert.deepEqual(work.claim,wake.nextCall);
-  assert.equal((await task('worker',wake.nextCall.arguments)).task.status,'working');
+  assert.deepEqual(work.toolReadiness.required,['office_guided_task_read','office_guided_task']);
+  const claimedFirst=(await task('worker',wake.nextCall.arguments)).task;
+  assert.equal(claimedFirst.status,'working');
+  const recallProbe=await graph.saveMemory('Inspect offline build using locally verified checksums.',
+    {domain:await graph.memoryOwners.domain({kind:'office',id:officeId})});
+  const resumed=await memory.callTool({name:'memory_resume',arguments:{},_meta:{threadId:'worker'}});
+  const evidence=JSON.parse((resumed.content as any)[0].text);
+  assert.equal(evidence.taskEvidence?.taskId,taskId,JSON.stringify(evidence));
+  assert(evidence.taskEvidence.results.some((h:any)=>h.id===recallProbe.id));
+  assert.equal(evidence.contextBudget.used,Buffer.byteLength(JSON.stringify(evidence)));
+  assert(!JSON.stringify(claimedFirst).includes('locally verified checksums'));
+  assert(Number.isSafeInteger(claimedFirst.receipts.claimedAt));
+  const probe=claimedFirst.submission.preflight;
+  assert.equal(claimedFirst.submission.maxTextLengths.note,2000);
+  assert.equal(claimedFirst.submission.maxTextLengths.delivery.checks.observed,240);
+  assert.equal((await call('worker','office_guided_task_read',{action:'get',officeId,taskId})).task.revision,claimedFirst.revision);
+  await call('guest','office_guided_task_read',{action:'get',officeId,taskId},'not_found');
+  await call('lead',probe.tool,{...probe.arguments,submission:{note:'Another role cannot validate'}},'scope_denied');
+  const rejected=await call('worker',probe.tool,{...probe.arguments,submission:{
+    note:' '+ '证'.repeat(2001)+' ',delivery:{summary:'Example',observations:'长'.repeat(801),
+      checks:[{criterion:'Check',status:'verified',observed:'X'.repeat(241),evidenceVersion:'z'.repeat(161)}]}
+  }});
+  assert.equal(rejected.valid,false);
+  assert.deepEqual(rejected.issues.map(({field,actual,maximum}:any)=>[field,actual,maximum]),[
+    ['note',2001,2000],['delivery.checks.0.observed',241,240],['delivery.checks.0.evidenceVersion',161,160],
+    ['delivery.observations',801,800]
+  ]);
+  const valid=await call('worker',probe.tool,{...probe.arguments,submission:claimedFirst.submission.example});
+  assert.equal(valid.valid,true);
+  const afterPreflight=(await task('worker',{action:'get',taskId})).task;
+  assert.equal(afterPreflight.revision,claimedFirst.revision);
+  assert.equal(afterPreflight.receipts.submittedAt,null);
   const working=await call('worker','role_sync',{});
   assert.equal(working.guidedTaskAttention,undefined);
   assert.equal(working.guidedTaskInProgress.nextCall.arguments.taskId,taskId);
@@ -173,13 +231,13 @@ try{
   const publish=(officeId:string)=>call('worker','office_material',{action:'publish',officeId,title:'Cache log',content:'command: verify-cache --offline',key:'log-'+officeId});
   const {materialId}=await publish(officeId);
   const otherMaterial=await publish('other');
-  const upload=async (scope:'office'|'role')=>{
+  const upload=async (scope:'office'|'role',suffix='',chat='worker')=>{
     const bytes=Buffer.from('verified cache log');
-    const {artifact,transfer}=await call('worker','office_artifact',{action:'prepare',filename:'cache.log',mime:'text/plain',
-      size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),scope,key:'file-'+scope,
+    const {artifact,transfer}=await call(chat,'office_artifact',{action:'prepare',filename:'cache.log',mime:'text/plain',
+      size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),scope,key:'file-'+scope+suffix,
       ...(scope==='office'?{officeId}:{})});
     const response=await fetch(new URL(transfer.path,base),{method:'PUT',body:bytes,
-      headers:{Authorization:'Bearer '+token,'X-MindPond-Meta':JSON.stringify({threadId:'worker'})}});
+      headers:{Authorization:'Bearer '+token,'X-MindPond-Meta':JSON.stringify({threadId:chat})}});
     assert.equal(response.status,201,await response.text());
     return artifact.artifactId;
   };
@@ -248,9 +306,12 @@ try{
   assert.equal((await call('guest','office_wait',{afterTaskChange:0,waitMs:100})).status,'timeout');
   const settings=await graph.guidedTasks.settings({officeId,supervisorId:role.lead,reviewMode:'exceptions',expectedRevision:1},human);
   assert.equal(settings.reviewMode,'exceptions');
-  const batch={goal:'Check one shared release',briefMaterialId:materialId,assignments:[
+  const toolchain={tools:[{name:'compiler',path:'/opt/fixture/bin/compiler',version:'1.2.3'}],
+    files:[{path:'/work/inputs.txt',access:'read',sha256:'a'.repeat(64)}]};
+  const peerToolchain={tools:[{name:'local-checker'}]};
+  const batch={goal:'Check one shared release',briefMaterialId:materialId,toolchain,assignments:[
     {ownerId:role.worker,title:'Check dependency cache',acceptance:'Give verified evidence',key:'batch-cache'},
-    {ownerId:role.guest,title:'Check runtime ABI',acceptance:'Give verified evidence',key:'batch-abi',memoryQuery:null}
+    {ownerId:role.guest,title:'Check runtime ABI',acceptance:'Give verified evidence',key:'batch-abi',memoryQuery:null,toolchain:peerToolchain}
   ]};
   await task('lead',{action:'dispatch',batch:{...batch,briefMaterialId:otherMaterial.materialId}},'not_found');
   await task('lead',{action:'dispatch',batch:{...batch,assignments:[batch.assignments[0],{...batch.assignments[1],ownerId:'not-a-member'}]}},'invalid_input');
@@ -263,9 +324,15 @@ try{
   assert.equal(mixedDispatch.error.field,'batch.assignments');
   const batched=(await task('worker',{action:'get',taskId:dispatched.tasks[0].id})).task;
   assert.equal(batched.goal,batch.goal);
+  assert.deepEqual(batched.toolchain,toolchain);
+  await call('guest','office_guided_task_read',{action:'get',officeId,taskId:batched.id},'not_found');
   assert.equal(batched.brief.nextCall.arguments.materialId,materialId);
+  const inputSha256=createHash('sha256').update('command: verify-cache --offline').digest('hex');
+  assert.equal(batched.brief.sha256,inputSha256);
   const claimed=(await task('worker',batched.claim.arguments)).task;
   const peer=(await task('guest',{action:'get',taskId:dispatched.tasks[1].id})).task;
+  assert.deepEqual(peer.toolchain,peerToolchain);
+  await task('guest',{action:'guide',taskId:peer.id,expectedRevision:peer.revision,key:'not-manager',toolchain:null},'scope_denied');
   assert.deepEqual((await task('guest',peer.evidenceIndex.arguments)).evidence,[]);
   const published=await call('worker','office_material',{action:'publish',officeId,title:'Verified cache trace',
     version:'candidate-a',content:'Cache trace for this candidate.',key:'progress-trace'});
@@ -303,8 +370,21 @@ try{
   const missingEvidence=await task('worker',{...unlinked.submission.nextCall.arguments,
     delivery:{summary:'Missing evidence',checks:[{criterion:'Cache',status:'verified'}]}},'invalid_input');
   assert.equal(missingEvidence.error.field,'delivery.checks[0]');
-  const cleanDelivery={summary:'No missing evidence',observations:'One additional verified observation',
-    checks:[{criterion:'Cache restored',status:'verified',materialId,conclusion:'pass',observed:'Pinned cache is complete',evidenceVersion:'candidate-a'}]};
+  const cleanDelivery={summary:'No missing evidence',observations:'One additional verified observation',inputSha256,
+    checks:[{criterion:'Cache restored',status:'verified',materialId,conclusion:'pass',observed:'Pinned cache is complete',evidenceVersion:'candidate-a',activity:'inspection'}]};
+  const verifyInput=(delivery:typeof cleanDelivery)=>call('worker',unlinked.submission.preflight.tool,
+    {...unlinked.submission.preflight.arguments,submission:{delivery}});
+  const wrongInput={...cleanDelivery,inputSha256:'0'.repeat(64)};
+  const wrongInputCheck=await verifyInput(wrongInput);
+  assert.equal(wrongInputCheck.valid,false);
+  assert.equal(wrongInputCheck.issues[0].code,'input_digest_mismatch');
+  assert.equal(wrongInputCheck.issues[0].expectedSha256,inputSha256);
+  const wrongInputWrite=await task('worker',{...unlinked.submission.nextCall.arguments,delivery:wrongInput},'invalid_input');
+  assert.equal(wrongInputWrite.error.field,'delivery.inputSha256');
+  assert.equal((await verifyInput(cleanDelivery)).valid,true);
+  const fabricated=await client.callTool({name:'office_guided_task',_meta:{threadId:'worker'},
+    arguments:{...unlinked.submission.nextCall.arguments,delivery:{...cleanDelivery,hostInput:{materialId,sha256:inputSha256}}}});
+  assert.equal(fabricated.isError,true,'callers cannot submit a host receipt as part of delivery');
   await task('worker',{...unlinked.submission.nextCall.arguments,delivery:cleanDelivery});
   const clean=(await task('lead',{action:'review_queue',taskId:claimed.id})).tasks[0];
   assert.equal(clean.status,'review','review priority must not change the task status');
@@ -312,13 +392,23 @@ try{
   assert.equal(clean.checks[0].conclusion,'pass');
   assert.equal(clean.checks[0].observed,'Pinned cache is complete');
   assert.equal(clean.checks[0].evidenceVersion,'candidate-a');
+  assert.equal(clean.checks[0].activity,'inspection');
   assert.equal(clean.reviewCall.arguments.expectedRevision,clean.revision);
-  assert.equal((await task('lead',clean.nextCall.arguments)).task.delivery.observations,cleanDelivery.observations);
+  const verifiedDelivery=(await task('lead',clean.nextCall.arguments)).task;
+  assert.equal(verifiedDelivery.delivery.observations,cleanDelivery.observations);
+  assert.equal(verifiedDelivery.deliveryInput.basis,'reported_digest_matched');
+  assert.equal(verifiedDelivery.deliveryInput.sha256,inputSha256);
+  const {task:clearedToolchain}=await task('lead',{action:'guide',taskId:peer.id,expectedRevision:peer.revision,key:'clear-toolchain',toolchain:null});
+  assert.equal(clearedToolchain.toolchain,undefined);
   const secondBatch=(await task('guest',{action:'get',taskId:dispatched.tasks[1].id})).task;
+  assert.equal(secondBatch.toolchain,undefined);
   const secondClaim=(await task('guest',secondBatch.claim.arguments)).task;
   await task('guest',{action:'submit',taskId:secondClaim.id,expectedRevision:secondClaim.revision,
     delivery:{summary:'ABI mismatch',checks:[{criterion:'ABI',status:'verified',conclusion:'fail',evidence:'Measured ABI; '.repeat(45)}]},key:'abi-submit'});
   const failedCheck=(await task('lead',{action:'review_queue',taskId:secondClaim.id})).tasks[0];
+  const otherInput=(await task('lead',{action:'get',taskId:secondClaim.id})).task.deliveryInput;
+  assert.equal(otherInput.basis,'digest_not_reported');
+  assert.equal(otherInput.sha256,inputSha256);
   assert(failedCheck.needsAttention&&failedCheck.reviewSuggested);
   assert.equal(failedCheck.checks[0].evidencePreview.length,160);
   assert.equal(failedCheck.checks[0].observed,undefined);
@@ -401,7 +491,7 @@ try{
   assert.equal((await task('guest',read)).submissionId,packet.submissionId);
   await task('guest',{action:'review_queue'},'scope_denied');
   const finding={index:packet.checks[2].index,outcome:'discrepancy',observed:'ABI 118, contradicts reported ABI 127',
-    method:'script',source:'isolated native ABI probe',evidenceVersion:'new',materialId:newEvidence.materialId};
+    method:'script',activity:'execution',source:'isolated native ABI probe',evidenceVersion:'new',materialId:newEvidence.materialId};
   const audit={action:'audit',taskId:riskTask.id,key:'audit-finding',audit:{submissionId:packet.submissionId,entries:[finding]}};
   await task('worker',audit,'scope_denied');
   await task('guest',{...audit,key:'wrong-office-audit',audit:{...audit.audit,entries:[{...finding,materialId:otherMaterial.materialId}]}},'not_found');
@@ -411,6 +501,7 @@ try{
   const expanded=await task('lead',read);
   assert.equal(expanded.requiredCount,17);
   assert.equal(expanded.checks.find((c:any)=>c.index===finding.index).finding,'discrepancy');
+  assert.equal(expanded.checks.find((c:any)=>c.index===finding.index).latestAudit.activity,'execution');
   const accept={action:'review',taskId:riskTask.id,expectedRevision:riskSubmitted.revision,verdict:'accept',note:'Reviewed',key:'risk-accept'};
   await task('guest',accept,'not_found');
   await task('lead',accept,'invalid_input');
@@ -749,11 +840,204 @@ try{
     assert(currentActivity.activity.every(e=>e.kind==='task_event'&&e.taskId===original.id));
     console.log('PASS task reassignment: exact revisions, former-owner fencing, prior delivery, atomic history, idempotent retries and role-filtered replay');
   }
+  {
+    const execution=(chat:string,args:Record<string,unknown>,code?:string)=>call(chat,'office_task_execution',{officeId,...args},code);
+    const snapshot=await call('lead','office_material',{action:'publish',officeId,title:'Frozen source',
+      version:'input-v1',key:'host-snapshot',content:'export const source = 1;'});
+    const pending=(await graph.guidedTasks.run({...assignment,officeId,key:'host-assignment',briefMaterialId:snapshot.materialId,
+      input:{sha256:snapshot.sha256,version:'input-v1'}},human)).task;
+    assert.equal((await execution('worker',{action:'next'})).execution,null);
+    const options={officeId,taskId:pending.id,expectedRevision:pending.revision,materialId:snapshot.materialId};
+    await assert.rejects(graph.officeExecutions.manage({action:'schedule',...options},workerActor),/scope_denied/);
+    const authorized=await graph.officeExecutions.manage({action:'schedule',...options},human);
+    assert.equal(authorized!.state,'queued');
+    assert.equal(authorized!.source.sha256,createHash('sha256').update('export const source = 1;').digest('hex'));
+    assert.equal((await execution('worker',{action:'next'})).execution.id,authorized!.id);
+    assert.equal((await execution('worker',{action:'next',officeId:'other'})).execution,null);
+    assert.equal((await execution('guest',{action:'next'})).execution,null);
+    const ref={executionId:authorized!.id,runKey:randomUUID()};
+    await execution('guest',{action:'claim',...ref},'not_found');
+    const first=await execution('worker',{action:'claim',...ref});
+    assert.equal(first.task.status,'working');assert.equal(first.task.id,pending.id);
+    await task('worker',{action:'claim',taskId:pending.id,expectedRevision:first.task.revision,key:'parallel-manual'},'invalid_input');
+    await task('worker',{...first.task.submission.nextCall.arguments,note:'Parallel manual submit'},'invalid_input');
+    assert.equal((await execution('worker',{action:'claim',...ref})).replayed,true);
+    await execution('worker',{action:'claim',...ref,runKey:randomUUID()},'stale_version');
+    await execution('worker',{action:'submit',...ref,runKey:randomUUID(),report:'Unauthorized'},'scope_denied');
+    assert.equal((await execution('worker',{action:'started',...ref})).execution.state,'started');
+    assert.equal((await task('worker',{action:'get',taskId:pending.id})).task.execution.state,'started');
+    await graph.officeExecutions.manage({action:'stop',...options,expectedRevision:first.task.revision},human);
+    assert.equal((await execution('worker',{action:'status',...ref})).shouldStop,true);
+    await execution('worker',{action:'submit',...ref,report:'Cannot land late'},'stale_version');
+    assert.equal((await execution('worker',{action:'stopped',...ref,failure:'interrupted'})).execution.state,'stopped');
+    const retry=await graph.officeExecutions.manage({action:'schedule',...options,expectedRevision:first.task.revision},human);
+    assert.notEqual(retry!.id,authorized!.id);
+    const attempt={executionId:retry!.id,runKey:randomUUID()};
+    await execution('worker',{action:'claim',...attempt});
+    const submit={action:'submit',...attempt,report:'Found one line in the frozen source. No tests run.'};
+    const result=(await execution('worker',submit)).execution;
+    assert.equal(result.state,'submitted');
+    const artifact=await call('worker','office_material',{action:'get',officeId,materialId:result.resultMaterialId,number:0});
+    assert.equal(artifact.chunk.content,submit.report);
+    assert.equal(result.resultSha256,createHash('sha256').update(submit.report).digest('hex'));
+    assert.equal(artifact.manifest.version,'input-v1');
+    assert.equal((await execution('worker',submit)).replayed,true);
+    await execution('worker',{...submit,report:'Replace immutable report'},'stale_version');
+    const delivered=(await task('worker',{action:'get',taskId:pending.id})).task;
+    assert.equal(delivered.status,'review');assert.equal(delivered.delivery.checks[0].status,'not_verified');
+    assert.equal(delivered.execution.resultMaterialId,result.resultMaterialId);
+    assert.equal(delivered.deliveryInput.basis,'host_snapshot');
+    assert.equal(delivered.deliveryInput.materialId,snapshot.materialId);
+    assert.equal(delivered.deliveryInput.sha256,snapshot.sha256);
+    assert.equal(delivered.delivery.hostInput,undefined);
+    assert.equal(delivered.delivery.checks[0].evidenceVersion,'input-v1');
+    assert.equal(delivered.delivery.checks[0].activity,'inspection');
+    assert.equal(delivered.delivery.inputSha256,snapshot.sha256);
+    console.log('PASS authorized host execution: pinned material, double-claim fencing, explicit stop, immutable report and exact submit replay');
+
+    const diagnostic=await graph.officeModelChecks.start({roleId:role.worker,officeId},human);
+    const diagnosis={diagnosticId:diagnostic.diagnosticId};
+    const latest=async()=> (await graph.officeModelChecks.list(['fixture'],human)).find(check=>check.diagnosticId===diagnostic.diagnosticId)!;
+    await call('guest','role_sync',diagnosis);
+    await call('worker','office_guided_task_read',{action:'list',officeId:'other',...diagnosis});
+    assert.deepEqual((await latest()).checks,{});
+    await call('worker','office_model_check',{...diagnosis,stage:'tasks',outcome:'approval_blocked'});
+    assert.equal((await latest()).checks.tasks?.outcome,'approval_blocked');
+    await call('worker','role_sync',{includeGuidance:false,...diagnosis});
+    await call('worker','office_guided_task_read',{action:'get',officeId,taskId:pending.id,...diagnosis});
+    await call('worker','office_model_check',{...diagnosis,stage:'task_updates',outcome:'tool_missing'});
+    assert.equal((await graph.guidedTasks.dispatchReadiness({officeId,roleId:role.worker},human)).taskTools?.updates,'tool_missing');
+    await call('guest','office_guided_task',{action:'list',officeId,...diagnosis});
+    await call('worker','office_guided_task',{action:'list',officeId:'other',...diagnosis});
+    assert.equal((await latest()).checks.task_updates?.outcome,'tool_missing');
+    await task('worker',{action:'claim',taskId:pending.id,...diagnosis},'invalid_input');
+    assert.equal((await task('worker',{action:'list',limit:1,...diagnosis})).diagnosticRecorded,true);
+    await db.run("INSERT OR REPLACE INTO memory_meta(key,value) VALUES ('active_embedding_space','fixture-missing-space'),('active_embedding_profile','fixture-missing-profile')");
+    const observedMemory=await memory.callTool({name:'memory_identity',arguments:diagnosis,_meta:{threadId:'worker'}});
+    assert.equal(observedMemory.isError??false,false);
+    assert.equal((observedMemory.structuredContent as any).retrieval.fallbackReason,'active_profile_not_configured');
+    await call('worker','office_model_check',{...diagnosis,stage:'tasks',outcome:'call_failed'});
+    const verified=(await latest()).checks;
+    assert.equal(verified.office?.outcome,'observed');
+    assert.equal(verified.memory?.outcome,'observed');
+    assert.equal(verified.memory?.retrieval?.requestedProfile,'fixture-missing-profile');
+    const readiness=await graph.guidedTasks.dispatchReadiness({officeId,roleId:role.worker},human);
+    assert.equal(readiness.memory.chat?.retrieval?.fallbackReason,'active_profile_not_configured');
+    assert.equal(readiness.memory.chat?.retrieval?.textAvailable,true);
+    assert.equal(readiness.memory.chat?.fresh,true);
+    assert.deepEqual(readiness.taskTools,{preflight:'observed',updates:'observed'});
+    assert.equal((await graph.guidedTasks.dispatchReadiness({officeId:'other',roleId:role.worker},human)).taskTools,null);
+    assert.equal(readiness.memory.officeServer.profile,'legacy');
+    await assert.rejects(graph.guidedTasks.dispatchReadiness({officeId,roleId:role.worker},workerActor),/scope_denied/);
+    assert.equal((await graph.roles.profile(role.worker,human)).connection?.chat?.id,'worker');
+    assert.equal(verified.tasks?.outcome,'observed');
+    assert.equal(verified.tasks?.taskStatus,'review');
+    const fencedTask=(await graph.guidedTasks.run({...assignment,officeId,key:'binding-fence'},human)).task;
+    const fenced=await graph.officeExecutions.manage({action:'schedule',officeId,taskId:fencedTask.id,
+      expectedRevision:fencedTask.revision,materialId:snapshot.materialId},human);
+    const report={action:'report_handoff',taskId:fencedTask.id,expectedRevision:fencedTask.revision,outcome:'writer_busy'};
+    await execution('guest',report,'not_found');
+    await execution('worker',{...report,expectedRevision:fencedTask.revision+1},'stale_version');
+    assert.equal((await execution('worker',report)).handoff.outcome,'writer_busy');
+    assert.equal((await execution('worker',report)).replayed,true);
+    const queued=(await task('worker',{action:'get',taskId:fencedTask.id})).task;
+    assert.equal(queued.status,'queued');
+    assert.equal(queued.revision,fencedTask.revision);
+    assert.equal(queued.hostStatus.handoff.outcome,'writer_busy');
+    const endpoint='/api/office-admin';
+    const post=(route:string,body:object,headers:Record<string,string>={})=>fetch(new URL(endpoint+route,base),{
+      method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(body)
+    });
+    const grantArgs={officeId,taskId:fencedTask.id,expectedRevision:fencedTask.revision};
+    await assert.rejects(graph.guidedTasks.issueLauncherHandoff(grantArgs,workerActor),/scope_denied/);
+    const grantRoute='/guided-tasks/launcher-grant',receiptRoute='/guided-tasks/launcher-receipt';
+    assert.equal((await post(grantRoute,grantArgs,{Authorization:'Bearer '+token})).status,401);
+    const login=await post('/login',{operatorKey:'fixture-operator-key'});
+    assert.equal(login.status,200);
+    const cookie=login.headers.get('set-cookie')!.split(';')[0];
+    const issue=async(args=grantArgs)=>{
+      const response=await post(grantRoute,args,{cookie});
+      assert.equal(response.status,200);
+      return response.json();
+    };
+    const replacement=await issue(),grant=await issue();
+    const send=(credential:string,body={})=>post(receiptRoute,body,{Authorization:'Bearer '+credential});
+    assert.equal((await send(replacement.token)).status,403);
+    assert.equal((await send(token)).status,403);
+    assert.equal((await post(receiptRoute,{},{cookie})).status,403);
+    assert.equal((await send(grant.token,{action:'claim',taskId:pending.id})).status,400);
+    assert.equal((await post('/guided-tasks',{officeId,action:'list'},{Authorization:'Bearer '+grant.token})).status,401);
+    const receipts=await Promise.all([send(grant.token),send(grant.token)]).then(items=>Promise.all(items.map(async response=>{
+      assert.equal(response.status,200);
+      return response.json();
+    })));
+    assert.equal(receipts.filter(receipt=>receipt.replayed).length,1);
+    assert.deepEqual(receipts[0].handoff,receipts[1].handoff);
+    assert.equal(receipts[0].handoff.source,'launcher');
+    const recorded=(await task('worker',{action:'get',taskId:fencedTask.id})).task;
+    assert.equal(recorded.status,'queued');assert.equal(recorded.revision,fencedTask.revision);
+    assert.equal(recorded.hostStatus.handoff.source,'launcher');
+    const aged=await issue();
+    await db.run('UPDATE office_launcher_handoff_grants SET expires_at=0 WHERE task_id=?',[fencedTask.id]);
+    assert.equal((await send(aged.token)).status,403);
+    const another=(await graph.guidedTasks.run({...assignment,officeId,key:'launcher-task-claim'},human)).task;
+    const obsolete=await issue({officeId,taskId:another.id,expectedRevision:another.revision});
+    await task('worker',{action:'claim',taskId:another.id,expectedRevision:another.revision,key:'launcher-claim'});
+    assert.equal((await send(obsolete.token)).status,409);
+    const afterDisconnect=await issue();
+    const consoleReport=(await graph.guidedTasks.console({officeId},human)).tasks.find(task=>task.id===fencedTask.id);
+    assert.equal(consoleReport?.handoffOutcome,'writer_busy');
+    const profile=(await graph.roles.state(human)).roles!.find((item:any)=>item.id===role.worker)!;
+    await graph.roles.disconnect({roleId:role.worker,expectedRevision:profile.revision,bindingId:fenced!.bindingId},human);
+    assert.equal((await graph.officeExecutions.receipt(officeId,fencedTask.id))?.state,'superseded');
+    assert(!(await graph.officeModelChecks.list(['fixture'],human)).some(check=>check.diagnosticId===diagnostic.diagnosticId));
+    const disconnected=(await graph.guidedTasks.run({action:'get',officeId,taskId:fencedTask.id},human)).task;
+    assert.equal((await send(afterDisconnect.token)).status,403);
+    assert.equal(disconnected.status,'queued');
+    assert.equal(disconnected.hostStatus.handoff,null);
+    assert.equal(disconnected.hostStatus.connected,false);
+    console.log('PASS target chat diagnostic: cross-role and cross-office isolation, separate Memory identity, observed reads supersede self reports');
+  }
+  {
+    const source=(await call('lead','office_material',{action:'publish',officeId,title:'Pinned brief',version:'candidate42',
+      key:'pinned-input-brief',content:'Frozen manifest contents'}));
+    const input={version:'candidate42',workspace:'release/candidate42',sha256:source.sha256};
+    const create={...assignment,ownerId:role.guest,key:'pinned-material',briefMaterialId:source.materialId};
+    await task('lead',{...create,input:{...input,sha256:'0'.repeat(64)}},'invalid_input');
+    const pinned=(await task('lead',{...create,input})).task;
+    assert.equal(pinned.input.kind,'material');
+    const claimed=(await task('guest',{action:'claim',taskId:pinned.id,key:'claim-pinned',expectedRevision:pinned.revision})).task;
+    assert.equal(claimed.input.sha256,source.sha256);
+    assert.equal(claimed.input.workspace,input.workspace);
+    assert.equal(claimed.input.nextCall.arguments.materialId,source.materialId);
+    const delivery={summary:'Reviewed the manifest',checks:[{criterion:'Read digest',status:'verified',evidence:'Read published manifest'}]};
+    const probe=claimed.submission.preflight;
+    const absent=await call('guest',probe.tool,{...probe.arguments,submission:{delivery}});
+    assert.equal(absent.issues[0].code,'input_digest_required');
+    await task('guest',{...claimed.submission.nextCall.arguments,note:'Skipped the digest'},'invalid_input');
+    const submitted=(await task('guest',{...claimed.submission.nextCall.arguments,delivery:{...delivery,inputSha256:source.sha256}})).task;
+    assert.equal(submitted.deliveryInput.basis,'reported_digest_matched');
+
+    const sourceArtifactId=await upload('office','-pinned-input','guest');
+    const details=await call('guest','office_artifact',{action:'get',artifactId:sourceArtifactId});
+    const pinnedArtifact={...input,artifactId:sourceArtifactId,sha256:details.artifact.sha256};
+    const artifactTask=(await task('lead',{...create,briefMaterialId:undefined,key:'pinned-artifact',input:pinnedArtifact})).task;
+    assert.equal(artifactTask.input.kind,'artifact');
+    assert.equal(artifactTask.input.nextCall.arguments.artifactId,sourceArtifactId);
+    await assert.rejects(graph.guidedTasks.run({...create,officeId:'other',briefMaterialId:undefined,key:'cross-office-artifact',input:pinnedArtifact},human),/invalid_input/);
+    await assert.rejects(graph.officeExecutions.manage({action:'schedule',officeId,taskId:artifactTask.id,expectedRevision:artifactTask.revision,materialId:source.materialId},human),/invalid_input/);
+    await db.run("UPDATE office_artifacts SET expires_at=0 WHERE id=?",[sourceArtifactId]);
+    await task('guest',{action:'claim',taskId:artifactTask.id,key:'claim-expired',expectedRevision:artifactTask.revision},'invalid_input');
+    const external=(await task('lead',{...create,briefMaterialId:undefined,key:'pinned-external',input})).task;
+    assert.equal(external.input.kind,'external');
+    assert.equal(external.input.available,null);
+    console.log('PASS pinned input versions: digest required, exact office material and shared artifact, expired source, external declaration');
+  }
   assert.equal((await db.get('PRAGMA quick_check')).quick_check,'ok');
   assert.deepEqual(await db.all('PRAGMA foreign_key_check'),[]);
   console.log('PASS guided tasks: task wait and cursor, direct claim, progress recovery, structured blocking, review evidence access, meeting outcome and exact retry, authority revocation');
 }finally{
-  await client?.close();
+  await memory?.close();await client?.close();
   if(listener?.listening)await network?.close(listener);
   await graph.close();
   await fs.rm(dir,{recursive:true,force:true});

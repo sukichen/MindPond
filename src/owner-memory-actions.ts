@@ -1,5 +1,6 @@
 /** Advanced operations share the exact identity/authorization boundary of the
  * small direct catalog. Schemas are fetched on demand, not repeated in prompts. */
+import { expandDescription, expandShape, expandBatch, normalizeExpansion } from './core/memory-expansion.js';
 import {z} from 'zod';
 import type {GraphMemory,MemoryNode,MemoryWriteHooks} from './core/graph-memory.js';
 import type {MemoryOwner} from './core/memory-owners.js';
@@ -73,8 +74,13 @@ export function registerOwnerMemoryActions(api:Options){
     const snapshot=await graph.getFullGraph(a.limit??100,undefined,{context:ctx,includeEvents:a.includeEvents,associationsOnly:true});
     return {...snapshot,nodes:await graph.memoryOwners.labelGraphNodes(snapshot.nodes)};
   });
-  action('memory_expand','Read one complete authorized memory and record actual recall access; never truncate a knowledge unit.',{nodeId:id},async(a,o)=>{
-    await get(a.nodeId,o);return graph.memoryOwners.present((await graph.getNodeById(a.nodeId,{trackAccess:true,context:await context(o)}))!);
+  tool('memory_expand',expandDescription,expandShape,async(a,o)=>{
+    const input=normalizeExpansion(a);
+    const scope=await context(o);
+    if(input.items)return expandBatch(graph,input,scope);
+    const node=await graph.getNodeById(a.nodeId,{trackAccess:true,context:scope});
+    if(!node)throw new MindPondError('not_found','Memory not found in your knowledge');
+    return graph.memoryOwners.present(node);
   });
   action('memory_neighborhood','Inspect authorized semantic neighbours and provenance separately from query scoring.',{nodeId:id,limit:page.limit},async(a,o)=>{
     const view=await graph.graphNeighborhood(a.nodeId,await context(o),a.limit,{associationsOnly:true});
@@ -133,15 +139,36 @@ export function registerOwnerMemoryActions(api:Options){
     if(rows.some(m=>m.spaceId!==rows[0].spaceId||m.memoryType!==rows[0].memoryType)||nodes.some(n=>!sameDomain(n.domain,nodes[0].domain)))throw new MindPondError('invalid_input','Organization requires one owner, space and memory type');
     return {rows,nodes};
   };
-  action('memory_organization_candidates','Find same-owner/type organization candidates from an authorized membership; no workspace or identity selection.',{membershipId:id,query:z.string().min(1).max(10000).optional(),limit:z.number().int().min(2).max(24).optional()},async(a,o)=>{
+  action('memory_organization_candidates','Start at this membership. Find same-owner/type link candidates for joint recall and other unreviewed material.',{membershipId:id,query:z.string().min(1).max(10000).optional(),limit:z.number().int().min(2).max(24).optional()},async(a,o,g)=>{
     const {rows,nodes}=await members([a.membershipId],o);
-    return graph.organizationCandidates({domain:nodes[0].domain,spaceId:rows[0].spaceId,memoryType:rows[0].memoryType,query:a.query,limit:a.limit});
+    return graph.organizationCandidates({domain:nodes[0].domain,spaceId:rows[0].spaceId,memoryType:rows[0].memoryType,membershipId:a.membershipId,query:a.query,limit:a.limit},associationHooks(o,g).authorizeAssociation);
+  });
+  async function visibleJob(job:Awaited<ReturnType<GraphMemory['claimOrganizationJob']>>,o:Actor,g:Guard){
+    if (!job?.linkCandidates?.length) return job;
+    const linkCandidates=[];
+    for (const pair of job.linkCandidates) {
+      try { await associationHooks(o,g).authorizeAssociation!(pair.memoryAId,pair.memoryBId); }
+      catch { continue; } // a readable original may be locked for this role
+      linkCandidates.push(pair);
+    }
+    await g();
+    return {...job,linkCandidates};
+  }
+  action('memory_organization_review','Use one readable membership to select its owner, space and type. Claim changed knowledge and relevant prior memories, or review aging isolated memories. Review focus first. Release or commit the returned job.',{
+    membershipId:id,reviewMode:z.enum(['incremental','maintenance']).default('incremental'),maxMembers:z.number().int().min(2).max(24).optional()
+  },async(a,o,g)=>{
+    const {rows,nodes}=await members([a.membershipId],o);
+    const authorize=async()=>{await g();await members([a.membershipId],o);};
+    const job=await graph.claimOrganizationJob({domain:nodes[0].domain,spaceId:rows[0].spaceId,memoryType:rows[0].memoryType,reviewMode:a.reviewMode,maxMembers:a.maxMembers},authorize);
+    await authorize();
+    if(job)for(const m of job.members)await get(m.memory.id,o);
+    return organizationTask(await visibleJob(job,o,g));
   });
   action('memory_organization_claim','Claim bounded complete material from 1–24 actual-read memberships of one owner/type. Returns the organization policy and snapshot.',{membershipIds:z.array(id).min(1).max(24)},async(a,o,g)=>{
     const selected=await members(a.membershipIds,o);
     const authorize=async()=>{await g();await members(a.membershipIds,o);};
     const job=await graph.claimOrganizationJob({domain:selected.nodes[0].domain,spaceId:selected.rows[0].spaceId,memoryType:selected.rows[0].memoryType,membershipIds:a.membershipIds},authorize);
-    return organizationTask(job);
+    return organizationTask(await visibleJob(job,o,g));
   });
   const jobAccess=async(jobId:string,o:Actor,g:Guard,plan?:any)=>{
     await g();const job=await graph.getOrganizationJob(jobId);
@@ -153,13 +180,13 @@ export function registerOwnerMemoryActions(api:Options){
       for(const memberId of ids){
         const m=job.members.find(m=>m.membership.id===memberId);
         if(!m)throw new MindPondError('invalid_input','Plan references a member outside the claimed snapshot');
-        await writable(m.memory.id,o,g,op.kind==='consolidate');
+        await writable(m.memory.id,o,g,op.kind==='consolidate'||op.kind==='add_dimensions');
       }
     }
     return job;
   };
   action('memory_organization_validate','Preview a claimed plan and any removed associations; rejects changed snapshots and unauthorized targets.',{jobId:id,plan:organizationPlanSchema},async(a,o,g)=>graph.validateOrganizationPlan(a.jobId,a.plan,()=>jobAccess(a.jobId,o,g,a.plan).then(()=>{})));
-  action('memory_organization_commit','Atomically commit evidence-preserving associate/reanchor/consolidate/synthesize operations. Current identity, office locks and evictions are rechecked.',{jobId:id,plan:organizationPlanSchema},async(a,o,g)=>{
+  action('memory_organization_commit','Atomically commit evidence-preserving add_dimensions/associate/reanchor/consolidate/synthesize operations. Current identity, office locks and evictions are rechecked.',{jobId:id,plan:organizationPlanSchema},async(a,o,g)=>{
     await jobAccess(a.jobId,o,g,a.plan);
     return graph.commitOrganizationPlan(a.jobId,a.plan,undefined,undefined,{...associationHooks(o,g),authorize:()=>jobAccess(a.jobId,o,g,a.plan).then(()=>{})});
   });
@@ -181,7 +208,9 @@ export function registerOwnerMemoryActions(api:Options){
   action('memory_organization_request_next','Resume an authorized request and claim its next bounded snapshot. Waiting and partial are explicit, never reported as completed.',{requestId:id},async(a,o,g)=>{
     const authorize=()=>requestAccess(a.requestId,o,g).then(()=>{});await authorize();
     const r=await graph.organizationRequests.nextBatch(a.requestId,{},authorize);
-    return {...r,...('batch' in r&&r.batch?{task:organizationTask(r.batch)}:{})};
+    if (!('batch' in r) || !r.batch) return r;
+    const batch=await visibleJob(r.batch,o,g);
+    return {...r,batch,task:organizationTask(batch)};
   });
   action('memory_organization_request_status','Read an authorized request’s coverage, progress and terminal receipt.',{requestId:id},async(a,o,g)=>requestAccess(a.requestId,o,g));
   action('memory_organization_request_events','Read a stable sequence page of authorized organization request events.',{requestId:id,afterSeq:z.number().int().min(0).optional(),limit:page.limit},async(a,o,g)=>{await requestAccess(a.requestId,o,g);return graph.organizationRequests.listEvents(a.requestId,a);});

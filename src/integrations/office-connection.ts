@@ -2,11 +2,14 @@ import {MindPondError} from '../core/errors.js';
 /** One public configuration contract for the workbench and native CLI bundles.
  * Inputs contain secret variable names only; this module never reads credentials. */
 import { createHash } from 'node:crypto';
+import {z} from 'zod';
 import {renderOpenCodeSessionPlugin} from './host-correlation.js';
 import { OFFICE_WAIT_MS, OFFICE_TOOL_TIMEOUT_MS, OFFICE_TOOL_TIMEOUT_SECONDS, officeWaitCapacity } from '../core/office-wait-policy.js';
 
 /** Ordinary MCP needs no harness-specific chat metadata. Native chat isolation
  * is an explicit enhancement, never inferred from a client product name. */
+export const codexApprovalProfile=z.enum(['inspection','reviewer','supervisor']);
+
 export const DEFAULT_OFFICE_IDENTITY='connection' as const;
 
 export const OFFICE_CAPABILITIES = {
@@ -27,10 +30,11 @@ export function memoryMcpEndpoint(value:string) {
   url.pathname=url.pathname.replace(/\/mcp\/?$/,'/memory/mcp');return url.href;
 }
 
-export function officeConnection(o: { host: string; id: string; url: string; tokenEnv?: string; sessionLabel?: string; name?: string; identityMode?:'connection'|'native'; accountAccess?:'personal'|'collaborator' }): {
+export function officeConnection(o: { host: string; id: string; url: string; tokenEnv?: string; sessionLabel?: string; name?: string; identityMode?:'connection'|'native'; accountAccess?:'personal'|'collaborator';approvalProfile?:z.infer<typeof codexApprovalProfile> }): {
   env: string; name: string;identityMode:'connection'|'native'; warnings: string[]; capabilities: typeof OFFICE_CAPABILITIES;
   place: string; text: string; docs: string | null; config?: Record<string, unknown>;files?:Record<string,string>;
 } {
+  if(o.approvalProfile&&o.host!=='codex')throw new MindPondError('invalid_input','逐工具审批模板仅适用于 Codex。');
   const url = new URL(o.url);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
     throw new Error('Use an HTTP MCP endpoint without credentials, query or fragment');
@@ -51,8 +55,20 @@ export function officeConnection(o: { host: string; id: string; url: string; tok
   const memoryUrl=memoryMcpEndpoint(o.url);
   warnings.push(connectionScoped?'通用连接身份：共享这份配置的聊天共享一个角色；需要不同角色时创建独立连接。无需插件，Office 和 Memory 身份一致。':'逐聊天身份：需要宿主提供可靠聊天标识，请在实际客户端验证。支持的 Codex 可提供 threadId，OpenCode 可选会话插件。'+(colleague?'同事账户缺少聊天标识时无法使用，请检查宿主配置。':'不支持时可为个人账户使用通用连接身份。'));
   const base = { env, name,identityMode:connectionScoped?'connection' as const:'native' as const, warnings, capabilities: OFFICE_CAPABILITIES };
-  if (o.host === 'codex') return { ...base, place: 'Codex 的 ~/.codex/config.toml（或可信项目的 .codex/config.toml）', docs: 'https://learn.chatgpt.com/docs/config-file/config-reference',
-    text: [name,memoryName].map((entry,i)=>`[mcp_servers.${entry}]\nurl = ${JSON.stringify(i===0?o.url:memoryUrl)}\nbearer_token_env_var = ${JSON.stringify(env)}\ntool_timeout_sec = ${OFFICE_TOOL_TIMEOUT_SECONDS}\n${connectionScoped?'http_headers = { "X-MindPond-Identity" = "connection" }\n':''}`).join('\n') };
+  if (o.host === 'codex') {
+    const officeTools=['role_sync','office_guided_task_read','office_model_check','office_context'];
+    if(o.approvalProfile&&o.approvalProfile!=='inspection')officeTools.push('office_guided_task','office_material');
+    if(o.approvalProfile==='supervisor')officeTools.push('office_directory');
+    const text=[name,memoryName].map((entry,i)=>{
+      const connection=`[mcp_servers.${entry}]\nurl = ${JSON.stringify(i===0?o.url:memoryUrl)}\nbearer_token_env_var = ${JSON.stringify(env)}\ntool_timeout_sec = ${OFFICE_TOOL_TIMEOUT_SECONDS}\n${connectionScoped?'http_headers = { "X-MindPond-Identity" = "connection" }\n':''}`;
+      if(!o.approvalProfile)return connection;
+      const tools=i===0?officeTools:['memory_identity','memory_brief','memory_get'];
+      return connection+`default_tools_approval_mode = "prompt"\nenabled_tools = ${JSON.stringify(tools)}\n`+
+        tools.map(tool=>`\n[mcp_servers.${entry}.tools.${tool}]\napproval_mode = "approve"\n`).join('');
+    }).join('\n');
+    return {...base,text,place:'Codex 的 ~/.codex/config.toml（或可信项目的 .codex/config.toml）',
+      docs:'https://learn.chatgpt.com/docs/config-file/config-reference'};
+  }
   const config = o.host === 'opencode' ? { mcp: { [name]: { type: 'remote', url: o.url, oauth: false, headers: { Authorization: `Bearer {env:${env}}`, ...headers }, timeout: OFFICE_TOOL_TIMEOUT_MS },[memoryName]:{type:'remote',url:memoryUrl,oauth:false,headers:{Authorization:`Bearer {env:${env}}`,...headers},timeout:OFFICE_TOOL_TIMEOUT_MS} } }
     : { mcpServers: { [name]: { type: 'http', url: o.url, headers: { Authorization: 'Bearer ${' + env + '}', ...headers }, timeout: OFFICE_TOOL_TIMEOUT_MS },[memoryName]:{type:'http',url:memoryUrl,headers:{Authorization:'Bearer ${'+env+'}',...headers},timeout:OFFICE_TOOL_TIMEOUT_MS} } };
   if (o.host === 'opencode' || o.host === 'claude') return { ...base, config,

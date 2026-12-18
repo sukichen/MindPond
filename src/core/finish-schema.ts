@@ -1,3 +1,4 @@
+import {relationSchema} from './evidence-context.js';
 import { z } from 'zod';
 import {memoryUseShape} from './memory-use-schema.js';
 import { domainSchema, dimensionsSchema, sourceReferenceSchema } from './host-schemas.js';
@@ -6,7 +7,7 @@ import { domainSchema, dimensionsSchema, sourceReferenceSchema } from './host-sc
 export function memoryFinishSchema() {
   const save=z.object({content:z.string().min(1).max(100000),dimensions:dimensionsSchema.optional(),dimension:z.string().optional(),
     anchors:z.unknown().optional(),memberships:z.array(z.object({spaceId:z.string().min(1).max(128),memoryType:z.string().max(128).optional()})).max(16).optional(),
-    related:z.array(z.object({membershipId:z.string().optional(),memoryId:z.string().optional(),spaceId:z.string().optional(),memoryType:z.string().optional(),score:z.number().min(0).max(1),reason:z.string().min(1).max(2000),context:z.string().min(1).max(2000)})).max(64).optional(),
+    related:z.array(z.object({relation:relationSchema,membershipId:z.string().optional(),memoryId:z.string().optional(),spaceId:z.string().optional(),memoryType:z.string().optional(),score:z.number().min(0).max(1),reason:z.string().min(1).max(2000),context:z.string().min(1).max(2000)})).max(64).optional(),
     importance:z.number().int().min(1).max(10).optional(),tags:z.array(z.string()).max(16).optional(),source:z.string().max(64).optional(),sessionId:z.string().max(256).optional(),domain:domainSchema.optional(),sourceRefs:z.array(sourceReferenceSchema).max(64).optional(),teamAuthorization:z.string().optional()}).strict();
   const update=z.object({content:z.string().min(1).max(100000).optional(),dimensions:dimensionsSchema.optional(),anchors:z.unknown().optional(),importance:z.number().int().min(1).max(10).optional(),tags:z.array(z.string()).max(16).optional(),verified:z.boolean().optional(),expectedUpdatedAt:z.number().int(),sourceRefs:z.array(sourceReferenceSchema).max(64).optional(),reason:z.string().min(1).max(2000),teamAuthorization:z.string().optional()}).strict();
   const report=z.object(memoryUseShape).strict();

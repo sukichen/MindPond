@@ -78,6 +78,10 @@ export class CodexEngine {
     const tools=data.find(server=>server.name==='pond_files')?.tools||{};
     if(!config.mcp_servers.pond_files.enabled_tools.every(name=>Object.hasOwn(tools,name)))throw Error('Codex 角色工具未加载完整，当前会话已保留。');
   }
+  async verifyReviewSession(threadId){
+    const {data,nextCursor}=await this.rpc('mcpServerStatus/list',{threadId,detail:'toolsAndAuthOnly'});
+    if(!Array.isArray(data)||data.length||nextCursor)throw Error('审查会话含有额外 MCP 权限');
+  }
   async unloadThread(threadId){
     if(this.turns.has(threadId))throw Error('Codex 会话仍在执行，暂不能更新角色工具');
     await this.rpc('thread/unsubscribe',{threadId});

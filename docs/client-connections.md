@@ -49,6 +49,12 @@ tool_timeout_sec = 1860
 
 [Codex 官方 MCP 配置说明](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)。
 
+#### 非交互审批与模型回合核对
+
+在 **宿主连接 → HTTP MCP 配置与凭据 → Codex 非交互用法** 可预览仅查看、只读工作区审查或任务主管配置。模板填好 `enabled_tools`，只为列出的工具写入 `approval_mode = "approve"`。用户选择并合并配置后才生效，受实际 Codex 版本和管理策略约束。只读工作区由 Codex 沙箱设置控制。审查和主管模板允许办公室写操作，服务端会逐动作校验角色权限。仅查看模板可读任务和核对身份。 [OpenAI Docs 的 Codex 配置说明](https://learn.chatgpt.com/docs/config-file/config-reference)
+
+若模型提示 `MCP tool call requires approval, but approval policy is never`，在目标聊天使用「连接诊断 → 生成聊天诊断」，分别验证 `role_sync`、`memory_identity`、交付预检用的 `office_guided_task_read`、领取和提交用的 `office_guided_task`。两个任务探针都用 `list`，只记录工具可调用的回执。要验证实际领取，使用用户授权的测试任务并核对状态。审批发生在宿主内，被拦截的调用可能根本没有到达 MindPond。仅查看配置有意省略任务更新工具。
+
 ### OpenCode：两个 MCP，加一个本地会话插件
 
 默认用户配置文件是 `~/.config/opencode/opencode.json`。将下面的 `mcp` 项合并进去；项目级也可放在项目根目录 `opencode.json`。保留已有 provider、model、command、plugin 等设置。
@@ -112,7 +118,7 @@ OpenCode 对应使用 `MINDPOND_OPENCODE_TOKEN` 并运行 `opencode`。这只影
 
 1. 在自己的终端运行 `codex mcp list` / `opencode mcp list`，确认 Office 和 Memory 两个服务可发现。这一步只验证服务，不证明角色绑定。
 2. 在一个**未绑定角色**的聊天调用 `memory_identity`，应返回 `owner.kind = user`、`identity.mode = unbound_chat`，以及该聊天的真实 `identity.chat.id`。可以正常访问人类、角色和办公室的全部知识。
-3. 需要角色协作时，在该聊天调用 `role_application`，或 `role_sync` 后在网页激活已有角色。批准/激活后再调用 `role_sync` 与 `memory_identity`，核对两者 `pondId` 一致，角色ID和绑定ID一致，Memory 返回 `owner.kind = agent`。
+3. 需要角色协作时，在该聊天调用 `role_application`，或 `role_sync` 后在网页激活已有角色。批准或激活后再调用 `role_sync` 与 `memory_identity`，比较两者 `structuredContent.pondId` 和 `structuredContent.identity` 下的 `mode`、`roleId`、`bindingId`、`bindingEpoch` 和 `chat`。两者的结构化协议均为 `mindpond.chat-identity.v1`。原有 Memory 正文里的 `owner.kind = agent` 表示角色知识归属。
 4. 在同一个 Codex/OpenCode 中新建另一个聊天，再查询身份；未绑定的新聊天应为人类，不能继承前一个聊天的角色。重新打开原聊天应恢复原角色。
 5. 网页“角色与申请 → 角色目录 → 点击角色 → 当前连接”应显示对应宿主和真实聊天ID。调换办公室后，Memory 的可访问办公室立即跟随。
 

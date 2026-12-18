@@ -1,5 +1,7 @@
+import type {Relation} from '../core/evidence-context.js';
 /** One Node worker shares one DB/index. Host-supplied native sessions are
  * authority; agent-authored arguments may only narrow that binding. No LLM. */
+import { expandSchema, expandBatch, normalizeExpansion } from '../core/memory-expansion.js';
 import { z } from 'zod';
 import { nativeOperationSchema, nativeOperationNames } from './native-operation-schemas.js';
 import { GraphMemory } from '../core/graph-memory.js';
@@ -7,6 +9,7 @@ import { MemoryPipelineManager } from '../core/memory-pipeline.js';
 import { hostOperations, organizationPlanSchema } from '../core/host-contract.js';
 import { memorySavePolicyPayload } from '../core/save-policy.js';
 import { organizationTask, organizationPolicyPayload } from '../core/organization-policy.js';
+import {layeredRecallShape} from '../core/memory-recall-schema.js';
 import { recallEntry } from '../core/context-assembly.js';
 import { exposesMcpTool } from '../core/mcp-tool-profile.js';
 import { narrowTrustedContext, narrowTrustedSaveContext, narrowTrustedDomain, narrowTrustedDomains, narrowTrustedSession, type TrustedCallContext } from '../core/trust.js';
@@ -62,10 +65,16 @@ export class HostSessionService {
     switch(tool) {
       case 'memory_search': {
         if(typeof a.query!=='string'||!a.query.trim()||a.query.length>10000)throw new MindPondError('invalid_input','query requires 1–10000 characters');
-        const recall=await this.graph.recall({...a,...context,query:a.query,contextBudgetBytes:typeof a.contextBudgetBytes==='number'?a.contextBudgetBytes:12000});
+        const options={...a,...context,query:a.query,contextBudgetBytes:typeof a.contextBudgetBytes==='number'?a.contextBudgetBytes:12000};
+        if(a.view!==undefined)return this.graph.recallPresented({...options,view:layeredRecallShape.view.parse(a.view)},async hit=>recallEntry(hit));
+        const recall=await this.graph.recall(options);
         return {...recall,results:recall.results.map(recallEntry)};
       }
       case 'memory_get': case 'memory_expand': {
+        if(tool==='memory_expand'){
+          const input=normalizeExpansion(expandSchema.parse(a));
+          if(input.items)return expandBatch(this.graph,input,context);
+        }
         if(typeof a.nodeId!=='string')throw new MindPondError('invalid_input','nodeId required');
         const node=await this.graph.getNodeById(a.nodeId,{trackAccess:true,context});
         if(!node)throw new MindPondError('scope_denied','Memory unavailable in current readable scope');
@@ -77,7 +86,7 @@ export class HostSessionService {
       }
       case 'memory_association_upsert': {
         if(typeof a.memberAId!=='string'||typeof a.memberBId!=='string'||typeof a.spaceId!=='string'||typeof a.memoryType!=='string'||typeof a.weight!=='number'||typeof a.reason!=='string'||typeof a.context!=='string')throw new MindPondError('invalid_input','Association requires both members, space/type, weight, reason and applicability context');
-        return {association:await this.graph.upsertAssociation(a.memberAId,a.memberBId,a.spaceId,a.memoryType,a.weight,{reason:a.reason,context:a.context},a.teamAuthorization as string|undefined,context)};
+        return {association:await this.graph.upsertAssociation(a.memberAId,a.memberBId,a.spaceId,a.memoryType,a.weight,{reason:a.reason,context:a.context,relation:a.relation as Relation|undefined},a.teamAuthorization as string|undefined,context)};
       }
       case 'memory_association_review': {
         if(typeof a.id!=='string'||typeof a.evidenceId!=='string'||!['confirm','retire'].includes(a.decision as string)||typeof a.reason!=='string')throw new MindPondError('invalid_input','Evidence review requires IDs, confirm/retire and reason');
@@ -90,7 +99,7 @@ export class HostSessionService {
         const {content,...input}=a;
         const schema=this.operations.find(op=>op.name==='memory_save_validate')!.schema;
         const parsed=schema.parse({...input,content,...narrowTrustedSaveContext(trusted,input)}) as any;
-        return this.graph.saveMemory(parsed.content,parsed);
+        return this.graph.saveWithReview(parsed.content,parsed);
       }
       case 'memory_update': {
         const schema=(await import('../core/finish-schema.js')).memoryFinishSchema();

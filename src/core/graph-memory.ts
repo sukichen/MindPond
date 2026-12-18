@@ -1,7 +1,17 @@
+import {reviewSchema,invalidateSupportedReviews,reviewSeed,reviewDependencies,markReviewed,type ReviewMode,type ReviewFocus} from './incremental-review.js';
+import {asOfSchema,sourceWindows,relationSchema,type Relation,linkNotes,type LinkNote} from './evidence-context.js';
+import {SemanticIndex} from './semantic-index.js';
+import { linkCandidates, reviewBatch, reviewQuery, type LinkCandidate, type LinkCheck } from './link-review.js';
+import { SparseRecall } from './sparse-recall.js';
+import {literalTerms,literalMatches,recallWindow,spreadEvidence,evidenceNotes,type TimeWindow} from './recall-strategy.js';
 import {RoleClones} from './role-clones.js';
+import {MemoryReminders} from './memory-reminders.js';
+import { Curation } from './curation.js';
 import {RoleMemoryPermissions} from './role-memory-permissions.js';
 import {OfficeDiscussions} from './office-discussions.js';
 import { initSeatArchive, retireSeatEngine } from './office-seat-archive.js';
+import {OfficeModelChecks} from './office-model-checks.js';
+import {OfficeTaskExecutions} from './office-task-executions.js';
 import {OfficeGuidanceTasks} from './office-guidance-tasks.js';
 import {OfficeRules} from './office-rules.js';
 import {RoleReorganization} from './role-reorganization.js';
@@ -12,6 +22,7 @@ import {preparePrivateDatabase,reservePrivateBackup} from './sqlite-files.js';
 import { admitDegreeNeighbour, degreeNeighbours, degreeRepairPlan, evictDegreeNeighbour, DEFAULT_MAX_ASSOCIATION_DEGREE } from './association-degree.js';
 import { databaseFilesystem } from './runtime-status.js';
 import { ProfileRetrieval, type ProfileRetrievalDependencies } from './profile-retrieval.js';
+import { retrievalStatus } from './retrieval-status.js';
 import type { RetrievalConfigInput } from './embedding-profiles.js';
 import {embeddingRuntimeSchema} from './embedding-profiles.js';
 import {ProfileVectorIndex} from './profile-vector-index.js';
@@ -19,7 +30,7 @@ import { MemoryWorkflow } from './memory-workflow.js';
 import { initializeTextIndex, trigramExpression } from './text-index.js';
 import { PriorityQueue } from './priority-queue.js';
 import { DEFAULT_DIMENSION_CONFIGURATION, LEGACY_DIMENSION_CONFIGURATION, validateDimensionConfiguration, migrateDimensionPresentation, dimensionPolicy, type DimensionConfiguration } from './dimension-config.js';
-import { assembleRecall, assemblePresentedRecall, recallEntry, validateContextBudget, type RecallBudget } from './context-assembly.js';
+import { assembleRecall, assemblePresentedRecall, EXPANSION_HINT, recallEntry, validateContextBudget, type RecallBudget } from './context-assembly.js';
 /**
  * Graph Memory — canonical bodies, independent space memberships, and ripple.
  *
@@ -149,7 +160,7 @@ export interface MemoryMembership {
 }
 
 /** An unordered, bidirectional association between two members in one space. */
-export interface AssociationBasis { reason: string; context: string }
+export interface AssociationBasis { relation?: Relation; reason: string; context: string }
 export interface AssociationEvidence extends AssociationBasis {
   id: string; createdAt: number;
   memberAId: string; memberBId: string; versionA: number; versionB: number;
@@ -172,10 +183,16 @@ export interface MemoryAssociation {
   memoryA?: { id: string; content: string };
   memoryB?: { id: string; content: string };
   evidence?: AssociationEvidence[];
+  /** Relative to member A as returned by the graph. */
+  relations?: LinkNote[];
   evidenceStatus?: 'supported' | 'needs_review' | 'missing' | 'retired';
 }
 
 export interface MemoryQuery {
+  view?:'compact'|'full'|'excerpts';
+  asOf?:string;
+  preferTime?:TimeWindow;
+  cursor?:string;
   /** Human service only; never accepted from agent tool arguments. */
   operatorAll?:boolean;
   retrievalProfile?:string;
@@ -212,6 +229,8 @@ export interface MemoryQuery {
 }
 
 export interface SearchResult {
+  sourceWindows?: ReturnType<typeof sourceWindows>;
+  routes?:string[];
   rerankScore?:number;
   matchedAnchors?: AnchorMatch[];
   dimensionBridges?: Array<{memoryId:string;spaceId:string;from:string;to:string}>;
@@ -233,12 +252,14 @@ export interface SearchResult {
 /** One host-visible retrieval event. `recallId` is the join key for later
  * adoption feedback; merely injecting a result into a prompt is not adoption. */
 export interface RetrievalDiagnostics {
+  preferredTime?:TimeWindow;
   profile?:{selected:string;fallbackReason?:string;algorithm?:unknown;runtime?:unknown};
   degraded:boolean;
   channels:Array<{channel:string;status:'available'|'unavailable'|'failed'|'disabled';code?:string}>;
 }
 export type SearchResults=SearchResult[] & {retrieval?:RetrievalDiagnostics};
 export interface RecallResult {
+  nextCursor?:string|null;remaining?:number;
   retrieval?:RetrievalDiagnostics;
   contextBudget?: RecallBudget;
   recallId: string;
@@ -311,6 +332,8 @@ export interface OrganizationJob {
   /** Complete source material and read versions; never an implicit corpus. */
   members: Array<{ membership: MemoryMembership; memory: MemoryNode; profileDetails?: Awaited<ReturnType<GrowthStore['profileGet']>> }>;
   associations?: MemoryAssociation[];
+  focus?: ReviewFocus;
+  linkCandidates?: LinkCandidate[];
   dimensionPolicy?:Awaited<ReturnType<GraphMemory['getDimensionPolicy']>>;
   growthRevision?: number;
 }
@@ -328,10 +351,11 @@ export interface WorkTask {
 }
 
 export type OrganizationOperation =
+  | {kind:'add_dimensions'; membershipIds:[string]; dimensions:string[]; reason:string}
   | {kind:'reanchor';membershipIds:[string];anchors:MemoryAnchor[];reason:string}
   | SynthesizeOperation
   | { kind: 'keep' | 'defer'; membershipIds: string[]; reason?: string }
-  | { kind: 'associate'; membershipIds: [string, string]; weight: number; reason: string; context: string }
+  | { kind: 'associate'; relation?:Relation; membershipIds: [string, string]; weight: number; reason: string; context: string }
   | {
       kind: 'consolidate';
       dimensions?:KnowledgeDimension[];anchors?:MemoryAnchor[];
@@ -441,10 +465,14 @@ export class GraphMemory {
   building!: OfficeBuilding;
   officeCollaboration!: OfficeCollaboration;
   memoryOwners!:MemoryOwners;
+  curation!:Curation;
+  reminders!:MemoryReminders;
   roleMemoryPermissions!:RoleMemoryPermissions;
   roleContinuity!:RoleContinuityStore;
   discussions!:OfficeDiscussions;
   guidedTasks!:OfficeGuidanceTasks;
+  officeExecutions!:OfficeTaskExecutions;
+  officeModelChecks!:OfficeModelChecks;
   scripts!:OfficeScripts;
   artifacts!:OfficeArtifacts;
   officeRules!:OfficeRules;
@@ -457,6 +485,7 @@ export class GraphMemory {
   private anchors!: AnchorStore;
   private revisions!: MemoryRevisions;
   private profileRetrieval!:ProfileRetrieval;
+  private semanticIndex!:SemanticIndex;
   private retrievalConfig?:RetrievalConfigInput;
   private retrievalDependencies?:ProfileRetrievalDependencies;
   private approximateIndexes=new WeakMap<VectorIndex,{generation:number;index:Promise<ProfileVectorIndex>}>();
@@ -819,6 +848,7 @@ export class GraphMemory {
         CHECK(member_a_id < member_b_id),
         UNIQUE(space_id, memory_type, member_a_id, member_b_id)
       );
+      ${reviewSchema}
       CREATE TABLE IF NOT EXISTS organization_cooldowns (
         membership_id TEXT PRIMARY KEY REFERENCES memory_memberships(id) ON DELETE CASCADE,
         space_id TEXT NOT NULL, memory_type TEXT NOT NULL,
@@ -1162,6 +1192,7 @@ export class GraphMemory {
     await this.db.run('INSERT OR IGNORE INTO memory_meta(key,value) VALUES (?,?)',['pond_instance_id',crypto.randomUUID()]);
     this.growth = new GrowthStore(this.db, this.clock);
     await this.growth.init();
+    await this.db.exec(invalidateSupportedReviews);
     // O01: request model over the fixed watermark — one request = one bounded
     // organization pass; batches are claimed only inside the watermark.
     this.organizationRequests = this.coordinator.service(new OrganizationRequestStore(this.db, {
@@ -1185,8 +1216,14 @@ export class GraphMemory {
     await this.roles.migrateModel();
     this.roleContinuity=this.coordinator.service(new RoleContinuityStore(this.db,this,work=>this.growthWrite(work),this.clock),['init','resume','checkpoint','updateTask','tasks','history','archive']);
     await this.roleContinuity.init();
-    this.guidedTasks=this.coordinator.service(new OfficeGuidanceTasks(this.db,this,work=>this.growthWrite(work),this.clock,work=>this.coordinator.transaction(this.db!,work,'read')),['init','run','settings','attention','usage','console']);
+    this.guidedTasks=this.coordinator.service(new OfficeGuidanceTasks(this.db,this,work=>this.growthWrite(work),this.clock,work=>this.coordinator.transaction(this.db!,work,'read')),['init','run','readTask','settings','attention','usage','console']);
     await this.guidedTasks.init();
+    this.officeExecutions=this.coordinator.service(new OfficeTaskExecutions(this.db,this,work=>this.growthWrite(work),this.clock),
+      ['init','manage','run','receipt']);
+    await this.officeExecutions.init();
+    this.officeModelChecks=this.coordinator.service(new OfficeModelChecks(this.db,work=>this.growthWrite(work),this.clock),
+      ['init','start','record','list']);
+    await this.officeModelChecks.init();
     await this.growthWrite(async()=>{
       await initSeatArchive(this.db!);
       await retireSeatEngine(this.db!,this.clock());
@@ -1198,6 +1235,9 @@ export class GraphMemory {
     this.officeRules=new OfficeRules(this.db,this,work=>this.growthWrite(work),this.clock);await this.officeRules.init();
     this.roleReorganization=this.coordinator.service(new RoleReorganization(this.db,this,work=>this.growthWrite(work),this.clock),['init','choices','preview','apply']);await this.roleReorganization.init();
     this.roleClones=this.coordinator.service(new RoleClones(this.db,this,work=>this.growthWrite(work),this.clock),['init','manage','office','memory','describe','assertUsable','assertReorganizable']);await this.roleClones.init();
+    this.curation=this.coordinator.service(new Curation(this.db,this,work=>this.growthWrite(work),this.clock),
+      ['init','status','configure','assign','result','role']);
+    await this.curation.init();
     this.roles.cloneStatus=roleId=>this.roleClones.describe(roleId);
     this.roles.assertCloneUsable=roleId=>this.roleClones.assertUsable(roleId);
     this.roles.assertCloneReorganizable=roleId=>this.roleClones.assertReorganizable(roleId);
@@ -1232,9 +1272,13 @@ export class GraphMemory {
       await this.db!.run("INSERT INTO office_meta VALUES('dimension-presentation.v1',?)",[String(this.clock())]);
     });
     this.anchors=new AnchorStore(this.db, work => this.growthWrite(work));await this.anchors.init();
+    this.reminders=this.coordinator.service(new MemoryReminders(this.db,this.anchors,work=>this.growthWrite(work)),['init','settings','configure','page','review','select']);
+    await this.reminders.init();
     this.revisions=new MemoryRevisions(this.db);await this.revisions.init();
     this.profileRetrieval=new ProfileRetrieval(this.db,work=>this.growthWrite(work),this.retrievalConfig,this.retrievalDependencies);
     await this.profileRetrieval.init();
+    this.semanticIndex=new SemanticIndex(this.db,work=>this.growthWrite(work),undefined,()=>this.closing);
+    await this.semanticIndex.init();
     await this.db.exec(`CREATE TABLE IF NOT EXISTS memory_team_references (
       id TEXT PRIMARY KEY,source_member_id TEXT NOT NULL REFERENCES memory_memberships(id) ON DELETE CASCADE,
       target_member_id TEXT NOT NULL REFERENCES memory_memberships(id) ON DELETE CASCADE,
@@ -1301,6 +1345,7 @@ export class GraphMemory {
     // Backfill embeddings for nodes that were created while embedding API was offline.
     // Runs in background — does not block startup.
     this.scheduleEmbeddingBackfill();
+    if(this.semanticIndex.enabled&&process.env.MINDPOND_SEMANTIC_BUILD!=='off')this.later(()=>this.fillSemanticIndex(),1500);
     for(const id of await this.profileRetrieval.startupProfiles())this.scheduleProfileBuild(id);
 
     logger.info('[GraphMemory] initialized', { dataPath: this.dataPath });
@@ -1405,6 +1450,15 @@ export class GraphMemory {
     const work = this.fillEmbeddings();
     this.embeddingBackfill = work;
     try { await work; } finally { this.embeddingBackfill = undefined; }
+  }
+
+  private async fillSemanticIndex(){
+    let delay=15000;
+    try {
+      const {completed,failed}=await this.semanticIndex.build(16,await this.profileRetrieval.activeFactorModel());
+      if(completed)delay=80;
+      if(failed)logger.warn('Semantic index incomplete; retrying in background. Full text remains searchable.');
+    } finally {this.later(()=>this.fillSemanticIndex(),delay);}
   }
 
   private async fillEmbeddings(): Promise<void> {
@@ -1857,6 +1911,48 @@ export class GraphMemory {
     });
   }
 
+  /** Host-facing save only. Leave bulk ingestion and durable receipts alone.
+   * Suggestions are read after commit, including on a retry, and carry no grant. */
+  async saveWithReview(content:string, options:Parameters<GraphMemory['saveMemory']>[1]={}, hooks:MemoryWriteHooks={}) {
+    const receipt=await this.saveMemory(content,options,hooks);
+    if (receipt.edgesCreated) return receipt;
+    try {
+      const domain=normalizeDomain(options.domain,options.sessionId);
+      const pairs=await this.reviewNeighbors(receipt.id,domain,hooks.authorizeAssociation);
+      if (pairs.length) {
+        await hooks.authorize?.();
+        return {...receipt,linkReview:{candidates:pairs,
+          nextAction:'Read both originals with memory_get. Only for concrete joint use, call memory_association_upsert with the proposed membership IDs, weight, reason and context. Shared terms are clues only.'}};
+      }
+      return receipt;
+    } catch {
+      // A failed advisory read must not turn an acknowledged write into a retry.
+      return {...receipt,linkReview:{status:'unavailable' as const}};
+    }
+  }
+
+  private async reviewNeighbors(id:string,domain:MemoryDomainRef,check?:LinkCheck,focus?:MemoryMembership) {
+    const context={domains:[domain],sessionId:domain.kind==='session'?domain.id:undefined};
+    const memory=await this.getNodeById(id,{trackAccess:false,context});
+    if (!memory || memory.supersededBy || memory.quarantined || memory.kind==='event') return [];
+    const placements=focus?[focus]:await this.getMemberships(id,{activeOnly:true});
+    const query=reviewQuery(memory);
+    if (!placements.length || !query) return [];
+    const hits=await this.ngramSearch(query,{...context,minScore:0,
+      spaceId:[...new Set(placements.map(p=>p.spaceId))],memoryType:[...new Set(placements.map(p=>p.memoryType))]},16);
+    const nodes=new Map(hits.filter(h=>h.node.id!==id).map(h=>[h.node.id,h.node]));
+    if (!nodes.size) return [];
+    const rows=await this.db!.all<any[]>(`SELECT m.* FROM memory_memberships m JOIN nodes n ON n.id=m.memory_id
+      WHERE m.active=1 AND n.superseded_by IS NULL AND n.domain_kind=? AND n.domain_id=?
+      AND m.memory_id IN (SELECT value FROM json_each(?)) ORDER BY m.id`,[domain.kind,domain.id,JSON.stringify([...nodes.keys()])]);
+    const entries=placements.map(membership=>({membership,memory}));
+    for (const node of nodes.values()) for (const row of rows) {
+      if (row.memory_id===node.id && placements.some(p=>p.spaceId===row.space_id && p.memoryType===row.memory_type))
+        entries.push({memory:node,membership:this.rowToMembership(row)});
+    }
+    return linkCandidates(this.db!,this.maxAssociationDegree,entries,check,id);
+  }
+
   /** A02: side-effect-free save validation preview. Mirrors saveMemory's
    * front-matter checks (same error strings), resolves the placements the
    * save would use, and reports anchor/association problems as INDEXED issues
@@ -1921,7 +2017,7 @@ export class GraphMemory {
         maxDepth:0,limit:8})).filter(hit=>placements.some(p=>p.spaceId===hit.spaceId&&p.memoryType===hit.memoryType));
       const bounded=assembleRecall(candidates,6000);
       possibleExisting={status:'ready',results:bounded.results.map(recallEntry),omitted:bounded.contextBudget.omitted.map(o=>o.memoryId),
-        note:'Review complete candidates before saving: update, reuse, or explicitly save a distinct claim. Similarity alone is not a duplicate judgment.'};
+        note:'Check complete originals. Reuse or update the same claim. For independent facts needed together, save with related[] and state the reason and conditions. Similarity alone proves neither duplication nor a link.'};
     } catch {
       possibleExisting={status:'unavailable',results:[],omitted:[],note:'Candidate lookup unavailable; validation still checks structural constraints. Search the intended scope before saving when possible.'};
     }
@@ -2288,6 +2384,20 @@ export class GraphMemory {
     return rows.map((row: any) => this.rowToMembership(row));
   }
 
+  // Batch within each phase. Recheck active placements after channel fusion,
+  // since another writer can move a memory while a query is in flight.
+  private async activePlacements(ids:Iterable<string>) {
+    const grouped=new Map<string,MemoryMembership[]>();
+    for(const id of ids)if(!grouped.has(id))grouped.set(id,[]);
+    if(!grouped.size)return grouped;
+    const rows=await this.db!.all<Array<{memory_id:string}>>(
+      `SELECT * FROM memory_memberships WHERE active=1
+       AND memory_id IN (SELECT value FROM json_each(?))
+       ORDER BY memory_id,created_at,rowid`,[JSON.stringify([...grouped.keys()])]);
+    for(const row of rows)grouped.get(row.memory_id)!.push(this.rowToMembership(row));
+    return grouped;
+  }
+
   async getMembershipById(id:string, context?:DomainReadContext):Promise<MemoryMembership> {
     const row=await this.db!.get<any>('SELECT * FROM memory_memberships WHERE id=? AND active=1',[id]);
     if(!row || !await this.getNodeById(row.memory_id,{trackAccess:false,context}))
@@ -2380,22 +2490,25 @@ export class GraphMemory {
   }
 
   validateAssociationBasis(basis: AssociationBasis): void {
+    if(basis?.relation!==undefined&&!relationSchema.safeParse(basis.relation).success)
+      throw new MindPondError('invalid_input','Unknown relationship. Use updates, supersedes, exception, prerequisite, complements or contradicts.');
     if (!basis || typeof basis.reason !== 'string' || !basis.reason.trim() || basis.reason.length > 2000 ||
         typeof basis.context !== 'string' || !basis.context.trim() || basis.context.length > 2000)
       throw new Error('Association reason and context are required (1–2000 characters each)');
   }
 
-  private async associationEvidence(id: string, a: string, b: string): Promise<Pick<MemoryAssociation, 'evidence' | 'evidenceStatus'>> {
+  private async associationEvidence(id: string, a: string, b: string): Promise<Pick<MemoryAssociation, 'evidence' | 'evidenceStatus' | 'relations'>> {
     const rows = await this.db!.all<any>('SELECT payload FROM association_evidence WHERE association_id = ? ORDER BY id', [id]);
     const evidence: AssociationEvidence[] = rows.map((r: any) => JSON.parse(r.payload));
     const versions = await this.db!.all<any>('SELECT id, version FROM memory_memberships WHERE id IN (?, ?)', [a, b]);
     const current = new Map(versions.map((r: any) => [r.id, r.version]));
-    return this.describeEvidence(evidence, current);
+    return this.describeEvidence(evidence, current,a,b);
   }
 
-  private describeEvidence(evidence: AssociationEvidence[], current: Map<unknown, unknown>): Pick<MemoryAssociation, 'evidence' | 'evidenceStatus'> {
+  private describeEvidence(evidence: AssociationEvidence[], current: Map<unknown, unknown>,a:string,b:string): Pick<MemoryAssociation, 'evidence' | 'evidenceStatus' | 'relations'> {
     const active = evidence.filter(e => e.review?.decision !== 'retire');
-    return { evidence, evidenceStatus: !evidence.length ? 'missing' : !active.length ? 'retired' : active.every(e => {
+    const relations=linkNotes(active,a,b,current);
+    return { evidence, ...(relations.length?{relations}:{}), evidenceStatus: !evidence.length ? 'missing' : !active.length ? 'retired' : active.every(e => {
       const basis = e.review?.decision === 'confirm' ? e.review : e;
       return current.get(basis.memberAId) === basis.versionA && current.get(basis.memberBId) === basis.versionB;
     }) ? 'supported' : 'needs_review' };
@@ -2471,8 +2584,11 @@ export class GraphMemory {
       [id, spaceId, memoryType, memberA, memberB, clamped, now, now]
     );
     if (basis) {
-      const source = { reason: basis.reason.trim(), context: basis.context.trim(), memberAId: memberA, memberBId: memberB,
-        versionA: memberA === a.id ? a.version : b.version, versionB: memberB === b.id ? b.version : a.version };
+      // A typed statement preserves caller order even when the graph sorts
+      // the undirected pair. Untyped evidence keeps its original stable hash.
+      const source = { reason: basis.reason.trim(), context: basis.context.trim(), ...(basis.relation
+        ? {relation:basis.relation,memberAId:a.id,memberBId:b.id,versionA:a.version,versionB:b.version}
+        : {memberAId:memberA,memberBId:memberB,versionA:memberA===a.id?a.version:b.version,versionB:memberB===b.id?b.version:a.version}) };
       const evidence: AssociationEvidence = { ...source, id: crypto.createHash('sha256').update(JSON.stringify(source)).digest('hex'), createdAt: now };
       await this.db.run('INSERT OR IGNORE INTO association_evidence (association_id, id, payload) VALUES (?, ?, ?)', [id, evidence.id, JSON.stringify(evidence)]);
     }
@@ -2612,7 +2728,7 @@ export class GraphMemory {
         const restoring=restoreRevisionId?await this.revisions.assertRestorable(nodeId,restoreRevisionId):undefined;
         const beforeSnapshot=await this.revisions.snapshot(nodeId);
         const after = { ...before, content: patch.content ?? before.content, importance: patch.importance ?? before.importance,
-          tags: patch.tags ?? before.tags, verified: patch.verified ?? before.verified, updatedAt: Math.max(Date.now(), before.updatedAt + 1) };
+          tags: patch.tags ?? before.tags, verified: patch.verified ?? before.verified, updatedAt: Math.max(this.now(), before.updatedAt + 1) };
         await this.db!.run('UPDATE nodes SET content = ?, importance = ?, tags = ?, verified = ?, updated_at = ? WHERE id = ?',
           [after.content, after.importance, JSON.stringify(after.tags), after.verified ? 1 : 0, after.updatedAt, nodeId]);
         if(patch.dimensions!==undefined) {
@@ -2718,7 +2834,7 @@ export class GraphMemory {
     return rows.map((r: any) => ({ id: r.id, spaceId: r.space_id, memoryType: r.memory_type,
       memberAId: r.member_a_id, memberBId: r.member_b_id, weight: r.weight, createdAt: r.created_at, updatedAt: r.updated_at,
       memoryA: { id: r.memory_a_id, content: r.content_a }, memoryB: { id: r.memory_b_id, content: r.content_b },
-      ...this.describeEvidence(JSON.parse(r.evidence_json), new Map([[r.member_a_id, r.version_a], [r.member_b_id, r.version_b]])) }));
+      ...this.describeEvidence(JSON.parse(r.evidence_json), new Map([[r.member_a_id, r.version_a], [r.member_b_id, r.version_b]]),r.member_a_id,r.member_b_id) }));
   }
 
   async deleteAssociation(id: string, reason = 'host-requested removal', teamAuthorization?: string, context?: DomainReadContext, hooks:MemoryWriteHooks = {}): Promise<boolean> {
@@ -2738,20 +2854,32 @@ export class GraphMemory {
   }
 
   /** Claim and snapshot selection happen under SQLite's writer lock. */
-  async organizationCandidates(options:{domain?:MemoryDomainRef;spaceId:string;memoryType:string;query?:string;limit?:number}) {
+  async organizationCandidates(options:{domain?:MemoryDomainRef;spaceId:string;memoryType:string;query?:string;limit?:number;membershipId?:string},check?:LinkCheck) {
     textField(options.spaceId,'spaceId',128);textField(options.memoryType,'memoryType',128);
     const domain=normalizeDomain(options.domain);
     const limit=options.limit ?? 8;
     if(!Number.isInteger(limit)||limit<2||limit>24)throw new Error('candidate limit must be 2–24');
+    const focus=options.membershipId ? await this.getMembershipById(options.membershipId,{domains:[domain]}) : undefined;
+    if (focus && (focus.spaceId!==options.spaceId || focus.memoryType!==options.memoryType))
+      throw new MindPondError('invalid_input','Focus membership must belong to this space and type');
+    const nearby=focus ? await this.reviewNeighbors(focus.memoryId,domain,check,focus) : [];
     const hits=options.query ? await this.search({query:options.query,domains:[domain],spaceId:options.spaceId,memoryType:options.memoryType,limit:Math.ceil(limit/2)}) : [];
     const rows=await this.db!.all<any>("SELECT m.* FROM memory_memberships m JOIN nodes n ON n.id=m.memory_id WHERE m.space_id=? AND m.memory_type=? AND n.domain_kind=? AND n.domain_id=? AND m.active=1 AND n.layer!='L0' AND n.superseded_by IS NULL " +
       // O03/T16: cooled members are not re-surfaced while unchanged (claim filter parity).
       "AND NOT EXISTS (SELECT 1 FROM organization_cooldowns c WHERE c.membership_id = m.id AND c.cooled_until > ? AND c.policy_version = ? AND c.member_version = m.version " +
       "AND c.assoc_stamp = (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) FROM memory_associations WHERE member_a_id = m.id OR member_b_id = m.id)) " +
       "ORDER BY COALESCE(m.last_reviewed_at,0),m.updated_at,m.id LIMIT ?",[options.spaceId,options.memoryType,domain.kind,domain.id,this.now(),ORGANIZATION_POLICY_VERSION,limit]);
-    const ids=[...new Set([...hits.map(h=>h.membershipPath?.at(-1)).filter((id):id is string=>!!id),...rows.map((r:any)=>r.id)])].slice(0,limit);
+    const ids=[...new Set([...(focus?[focus.id]:[]),
+      ...hits.map(h=>h.membershipPath?.at(-1)).filter((id):id is string=>!!id),
+      ...nearby.map(pair=>pair.memberBId),...rows.map((r:any)=>r.id)])].slice(0,limit);
     const candidates=[];
-    for(const id of ids){const m=await this.db!.get<any>('SELECT * FROM memory_memberships WHERE id=?',[id]);if(m)candidates.push({membership:this.rowToMembership(m),memory:await this.getNodeById(m.memory_id,{trackAccess:false}),freshness:await this.growth.freshness(id),classes:[] as string[]});}
+    for (const id of ids) {
+      const row=await this.db!.get<any>('SELECT * FROM memory_memberships WHERE id=? AND active=1 AND space_id=? AND memory_type=?',[id,options.spaceId,options.memoryType]);
+      if (!row) continue;
+      const memory=await this.getNodeById(row.memory_id,{trackAccess:false,context:{domains:[domain]}});
+      if (!memory || memory.supersededBy || memory.layer==='L0') continue;
+      candidates.push({membership:this.rowToMembership(row),memory:{...memory,embedding:[]},freshness:await this.growth.freshness(id),classes:[] as string[]});
+    }
     // O03: cheap pre-LLM eligibility labels — why each candidate surfaced.
     const assocCount=new Map<string,number>();
     for(const a of await this.listAssociations(undefined,{membershipIds:ids})){assocCount.set(a.memberAId,(assocCount.get(a.memberAId)??0)+1);assocCount.set(a.memberBId,(assocCount.get(a.memberBId)??0)+1);}
@@ -2770,12 +2898,35 @@ export class GraphMemory {
       if(j>=0.6){if(!a.classes.includes('duplicate'))a.classes.push('duplicate');}
       else if(j>=0.2){if(!a.classes.includes('complementary'))a.classes.push('complementary');}
     }
-    return {candidates,leased:false};
+    const pairs=await linkCandidates(this.db!,this.maxAssociationDegree,candidates,check,focus?.memoryId);
+    return {candidates,linkCandidates:pairs,leased:false};
+  }
+
+  private async planReview(options:{domain?:MemoryDomainRef;spaceId:string;memoryType:string},mode:ReviewMode,authorize?:()=>Promise<void>){
+    await authorize?.();
+    const domain=normalizeDomain(options.domain,options.domain?.kind==='session'?options.domain.id:undefined);
+    const policy=ORGANIZATION_POLICY_VERSION+':'+(await this.getDimensionConfiguration()).revision;
+    const seed=await reviewSeed(this.db!,domain,options,mode,policy,this.now());
+    if(!seed)return null;
+    const dependencies=await reviewDependencies(this.db!,seed.id);
+    // Reuse the ordinary authorized hybrid search. Model inference is outside
+    // the write transaction. Recheck the seed and all scope/lease filters below.
+    const query=reviewQuery({content:seed.content,tags:JSON.parse(seed.tags||'[]')});
+    const hits=query?await this.search({query,domains:[domain],sessionId:domain.kind==='session'?domain.id:undefined,
+      spaceId:options.spaceId,memoryType:options.memoryType,limit:24,maxDepth:0}):[];
+    const ids=[...new Set([seed.id,...dependencies,...hits.flatMap(h=>h.membershipPath?.slice(-1)??[])])];
+    return {ids,policy,version:seed.version,stamp:seed.updated_at,focus:{mode,membershipId:seed.id,reason:seed.reason}};
   }
 
   async claimOrganizationJob(options: {
+    reviewMode?:ReviewMode;
     domain?: MemoryDomainRef; teamAuthorization?: string; spaceId: string; memoryType: string; maxMembers?: number; leaseMs?: number; membershipIds?: string[];
   },authorize?:()=>Promise<void>): Promise<OrganizationJob | null> {
+    const mode=options.reviewMode;
+    if(mode!==undefined && (!['incremental','maintenance'].includes(mode)||options.membershipIds!==undefined))
+      throw new MindPondError('invalid_input','Specify incremental or maintenance without explicit membershipIds.');
+    const review=mode?await this.planReview(options,mode,authorize):null;
+    if(mode&&!review)return null;
     return this.withWriteLock(async () => {
       if (!options.spaceId?.trim() || !options.memoryType?.trim()) throw new Error('spaceId and memoryType required');
       // A session domain must resolve against its own session id; without the
@@ -2797,27 +2948,27 @@ export class GraphMemory {
       await this.db!.exec('BEGIN IMMEDIATE');
       try {
         await authorize?.();
+        if(review){
+          const policy=ORGANIZATION_POLICY_VERSION+':'+(await this.getDimensionConfiguration()).revision;
+          const seed=await reviewSeed(this.db!,domain,options,review.focus.mode,policy,now);
+          if(policy!==review.policy||seed?.id!==review.focus.membershipId||seed.version!==review.version||seed.updated_at!==review.stamp)throw new MindPondError('stale_version','Review focus changed. Claim a new batch.');
+        }
+        const selection=review?.ids??requested;
         let rows = await this.db!.all<any>(
           "SELECT m.*, n.content AS candidate_content FROM memory_memberships m JOIN nodes n ON n.id = m.memory_id WHERE m.space_id = ? AND m.memory_type = ? AND n.domain_kind=? AND n.domain_id=? AND m.active = 1 AND n.superseded_by IS NULL AND n.layer != 'L0' " +
-          (requested ? 'AND m.id IN (' + requested.map(() => '?').join(',') + ') ' : '') +
+          (selection ? 'AND m.id IN (' + selection.map(() => '?').join(',') + ') ' : '') +
           "AND NOT EXISTS (SELECT 1 FROM organization_job_members jm JOIN organization_jobs j ON j.id = jm.job_id WHERE jm.membership_id = m.id AND j.status = 'leased' AND j.lease_expires_at >= ?) " +
           // O03/T16: no_change-cooled members whose content, associations and
           // policy versions are all unchanged stay out of rotation until the
           // cooldown expires or any version moves.
-          "AND NOT EXISTS (SELECT 1 FROM organization_cooldowns c WHERE c.membership_id = m.id AND c.cooled_until > ? AND c.policy_version = ? AND c.member_version = m.version " +
-          "AND c.assoc_stamp = (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) FROM memory_associations WHERE member_a_id = m.id OR member_b_id = m.id)) " +
+          (review ? "" : "AND NOT EXISTS (SELECT 1 FROM organization_cooldowns c WHERE c.membership_id = m.id AND c.cooled_until > ? AND c.policy_version = ? AND c.member_version = m.version " +
+          "AND c.assoc_stamp = (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) FROM memory_associations WHERE member_a_id = m.id OR member_b_id = m.id)) ") +
           "ORDER BY COALESCE(m.last_reviewed_at, 0), m.updated_at, m.id LIMIT ?",
-          [options.spaceId, options.memoryType, domain.kind, domain.id, ...(requested ?? []), now, now, ORGANIZATION_POLICY_VERSION, requested ? max : Math.min(192, max * 12)]);
-        if (!requested && rows.length > max) {
-          // Keep the oldest due item to avoid starvation. Similarity only orders
-          // candidates; the host still decides whether to merge or associate.
-          const terms = (body:string) => new Set((body.normalize('NFKC').toLowerCase().match(/[a-z0-9_]{3,}|[\p{Script=Han}]{2}/gu) ?? []));
-          const first=rows[0], seed=terms(first.candidate_content);
-          const rank=(row:any) => { const words=terms(row.candidate_content); let overlap=0; for(const w of words)if(seed.has(w))overlap++; return overlap/Math.max(1,Math.sqrt(seed.size*words.size)); };
-          rows=[first,...rows.slice(1).map((row:any,index:number)=>({row,index,score:rank(row)})).sort((a:any,b:any)=>b.score-a.score || a.index-b.index).slice(0,max-1).map((x:any)=>x.row)];
-        }
+          [options.spaceId, options.memoryType, domain.kind, domain.id, ...(selection ?? []), now, ...(review?[]:[now, ORGANIZATION_POLICY_VERSION]), selection?.length??Math.min(192, max * 12)]);
+        if(review)rows=rows.sort((a:{id:string},b:{id:string})=>review.ids.indexOf(a.id)-review.ids.indexOf(b.id)).slice(0,max);
+        else if (!requested) rows=reviewBatch(rows,max);
         if (requested && rows.length !== requested.length) throw new Error('Selected members are unavailable, leased, or outside this space/type');
-        if (rows.length < (requested?.length===1?1:2)) { await this.db!.exec('COMMIT'); return null; }
+        if (rows.length < (review||requested?.length===1?1:2)) { await this.db!.exec('COMMIT'); return null; }
         const members: OrganizationJob['members'] = [];
         for (const row of rows) {
           const memory = await this.getNodeById(row.memory_id, { trackAccess: false });
@@ -2837,6 +2988,7 @@ export class GraphMemory {
         for (const member of members) {
           const assoc = allAssociations.filter(a => [...kept, member].some(c => c.membership.id === a.memberAId || c.membership.id === a.memberBId));
           if (packChars([...kept, member], assoc) > this.materialBudgetChars) {
+            if(review && !kept.length)break; // never silently skip the focus
             if (kept.length === 0) continue; // oversized single member: leave for an explicit segmented read
             break; // would exceed: shrink here — unclaimed members stay for the next pass
           }
@@ -2847,8 +2999,11 @@ export class GraphMemory {
         const associations = allAssociations.filter(a => ids.has(a.memberAId) || ids.has(a.memberBId));
         const job: OrganizationJob = {
           id: crypto.randomUUID(), domain, spaceId: options.spaceId, memoryType: options.memoryType,
-          status: 'leased', attempts: 1, createdAt: now,
+          ...(review?{focus:review.focus}:{}),status: 'leased', attempts: 1, createdAt: now,
           leaseExpiresAt: now + Math.max(10_000, Math.min(1_800_000, options.leaseMs ?? 300_000)), members: kept, associations, dimensionPolicy:await this.getDimensionPolicy(), growthRevision: await this.growth.revision() };
+        const pairs=await linkCandidates(this.db!,this.maxAssociationDegree,kept);
+        if (pairs.length && JSON.stringify(organizationMaterial({...job,linkCandidates:pairs})).length<=this.materialBudgetChars)
+          job.linkCandidates=pairs;
         await this.db!.run(
           "INSERT INTO organization_jobs (id, domain_kind, domain_id, space_id, memory_type, status, created_at, updated_at, lease_expires_at, attempts) VALUES (?, ?, ?, ?, ?, 'leased', ?, ?, ?, 1)",
           [job.id, domain.kind, domain.id, job.spaceId, job.memoryType, now, now, job.leaseExpiresAt]);
@@ -2940,12 +3095,25 @@ export class GraphMemory {
     }
     const replaced = new Set<string>();
     for (const op of plan.operations) {
-      if (!op || !['keep', 'defer', 'associate', 'consolidate', 'synthesize','reanchor'].includes(op.kind) ||
+      if (!op || !['keep', 'defer', 'associate', 'consolidate', 'synthesize','reanchor','add_dimensions'].includes(op.kind) ||
         !Array.isArray(op.membershipIds) || !op.membershipIds.length ||
         new Set(op.membershipIds).size !== op.membershipIds.length ||
         op.membershipIds.some(id => typeof id !== 'string' || !byId.has(id)))
         throw new Error('Invalid operation or membership outside issued snapshot');
       if (op.reason !== undefined && typeof op.reason !== 'string') throw new Error('reason must be text');
+      if(op.kind==='add_dimensions'){
+        const id=op.membershipIds[0],memory=byId.get(id)!.memory;
+        const previous=memory.dimensions??[memory.dimension];
+        if(op.membershipIds.length!==1||!op.reason?.trim()||op.reason.length>2000||
+           !Array.isArray(op.dimensions)||!op.dimensions.length||!previous.includes(job.memoryType)||
+           previous.length+op.dimensions.length>10||plan.operations.filter(x=>x.kind==='add_dimensions'&&x.membershipIds.includes(id)).length!==1)
+          throw new MindPondError('invalid_input','Add only new configured dimensions to one issued knowledge member, with a reason (10 total).');
+        normalizeDimensions([...previous,...op.dimensions],memory.dimension);
+        await this.assertDimensions(op.dimensions);
+        const memberships=await this.getMemberships(memory.id);
+        if(memberships.some(m=>m.active&&m.spaceId!==job.spaceId || m.spaceId===job.spaceId&&op.dimensions.includes(m.memoryType)))
+          throw new MindPondError('invalid_input','Cannot alter shared bodies or reactivate a previous membership through organization.');
+      }
       if(op.kind==='reanchor' || op.kind==='consolidate' || op.kind==='synthesize') {
         if(op.kind==='reanchor' && (op.membershipIds.length!==1 || !op.reason?.trim() || !Array.isArray(op.anchors)))throw new Error('reanchor requires one member, anchors and a reason');
         const memory=byId.get(op.membershipIds[0])!.memory;
@@ -2961,7 +3129,7 @@ export class GraphMemory {
         }
         const target=op.kind==='reanchor'?op.membershipIds[0]:op.kind==='synthesize'?op.targetMembershipId:undefined;
         if(op.anchors!==undefined && target && (byId.get(target)!.memory.anchors??[]).filter(a=>a.spaceId!==job.spaceId || a.memoryType!==job.memoryType).length+op.anchors.length>6)throw new Error('anchors exceed the memory-wide limit of 6');
-        if(op.kind==='reanchor' && plan.operations.filter(o=>o.membershipIds.includes(op.membershipIds[0])).length!==1)throw new Error('A reanchored membership cannot appear in another operation');
+        if(op.kind==='reanchor' && plan.operations.filter(o=>o.kind!=='add_dimensions'&&o.membershipIds.includes(op.membershipIds[0])).length!==1)throw new Error('A reanchored membership cannot appear in another operation');
       }
       if (op.kind === 'associate' && (op.membershipIds.length !== 2 || !Number.isFinite(op.weight) || op.weight < 0 || op.weight > 1))
         throw new Error('associate requires two distinct members and weight 0–1');
@@ -3094,6 +3262,13 @@ export class GraphMemory {
             await this.db!.run('UPDATE nodes SET dimensions=?,primary_dimension=? WHERE id=?',[JSON.stringify(dimensions),dimensions[0],memoryId]);
             if(!target)for(const placement of dimensionPlacements([{spaceId:job.spaceId,memoryType:job.memoryType}],dimensions,job.memoryType))await this.addMembershipLocked(memoryId,placement.spaceId,placement.memoryType);
             if(prepared.has(op))await this.anchors.replace(memoryId,op.content.trim(),prepared.get(op)!,{spaceId:job.spaceId,memoryType:job.memoryType});
+          } else if(op.kind==='add_dimensions'){
+            const memory=byId.get(op.membershipIds[0])!.memory;
+            const dimensions=normalizeDimensions([...(memory.dimensions??[memory.dimension]),...op.dimensions],memory.dimension);
+            await this.db!.run('UPDATE nodes SET dimensions=?,updated_at=? WHERE id=?',
+              [JSON.stringify(dimensions),Math.max(now,memory.updatedAt+1),memory.id]);
+            for(const dimension of op.dimensions)await this.addMembershipLocked(memory.id,job.spaceId,dimension);
+            updatedMemoryIds.push(memory.id);
           } else if(op.kind==='reanchor') {
             const memory=byId.get(op.membershipIds[0])!.memory;
             await this.anchors.replace(memory.id,memory.content,prepared.get(op)!,{spaceId:job.spaceId,memoryType:job.memoryType});
@@ -3137,7 +3312,10 @@ export class GraphMemory {
           await this.db!.run('INSERT INTO memory_action_log (ts, action, edge_id, reason) VALUES (?, ?, ?, ?)',
             [now, 'association_deleted', edge.id, JSON.stringify({ jobId, reason: 'endpoint consolidated', ...edge })]);
         }
-        const receipt = { createdMemoryIds, ...(updatedMemoryIds.length ? {updatedMemoryIds} : {}) };
+        const reviewed=new Set(plan.operations.length ? plan.operations.flatMap(op=>op.kind==='defer'?[]:op.membershipIds) : job.members.map(m=>m.membership.id));
+        for(const op of plan.operations) if(op.kind==="synthesize" && op.targetMembershipId) reviewed.add(op.targetMembershipId);
+        await markReviewed(this.db!,job,reviewed,ORGANIZATION_POLICY_VERSION+':'+job.dimensionPolicy?.revision,now);
+        const receipt = { createdMemoryIds, ...(updatedMemoryIds.length ? {updatedMemoryIds:[...new Set(updatedMemoryIds)]} : {}) };
         await this.db!.run("UPDATE organization_jobs SET status = 'completed', updated_at = ?, lease_expires_at = NULL WHERE id = ?", [now, jobId]);
         await this.db!.run('UPDATE organization_payloads SET plan = ?, receipt = ? WHERE job_id = ?', [JSON.stringify(plan), JSON.stringify(receipt), jobId]);
         await this.db!.run("UPDATE memory_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'index_generation'");
@@ -4192,16 +4370,18 @@ export class GraphMemory {
     // explicitly before any channel is eligible to return scoped candidates.
     this.queryDomains(query);
     this.profileRetrieval.validateSelection(query);
+    const time=recallWindow(query,this.clock());
+    if(time)query={...query,preferTime:time};
 
     await this.refreshIndexIfStale();
     const limit = Math.min(500, Math.max(1, Math.floor(query.limit || 20)));
     const minScore = query.minScore ?? this.DEFAULT_MIN_SCORE;
     const maxDepth = Math.min(5, Math.max(0, Math.floor(query.maxDepth ?? this.DEFAULT_MAX_DEPTH)));
 
-    const retrieval:RetrievalDiagnostics={degraded:false,channels:[]};
+    const retrieval:RetrievalDiagnostics={degraded:false,channels:[],...(time?{preferredTime:time}:{})};
     const delivered=(hits:SearchResult[]):SearchResults=>Object.assign(hits,{retrieval});
     // Step 1: Get seeds via hybrid search (ANN + text) or ID lookup
-    let seeds: Array<{node:MemoryNode;score:number;spaceId?:string;memoryType?:string;matchedAnchors?:AnchorMatch[]}> = [];
+    let seeds: Array<{routes?:string[];node:MemoryNode;score:number;spaceId?:string;memoryType?:string;matchedAnchors?:AnchorMatch[]}> = [];
 
     if (query.nodeId) {
       const node = await this.getNodeById(query.nodeId, { trackAccess: false });
@@ -4211,10 +4391,30 @@ export class GraphMemory {
         throw new MindPondError('invalid_input', 'queries must contain at most four nonempty alternate entrances');
       const entrances = [...new Set([query.query, ...(query.queries ?? [])].filter((text): text is string => !!text))];
       const selection=await this.profileRetrieval.select(query.retrievalProfile);
-      for (const entrance of entrances) seeds.push(...await this.hybridSearch(entrance, {...query, embedding: entrance === query.query ? query.embedding : undefined}, limit * 2, retrieval,selection));
+      const coverage=new Map<string,number>();
+      for(const entrance of entrances){
+        const matches=await this.hybridSearch(entrance,{...query,embedding:entrance===query.query?query.embedding:undefined},limit*2,retrieval,selection);
+        seeds.push(...matches);
+        for(const hit of matches){
+          if(hit.score<minScore)continue;
+          const key=hit.node.id+'|'+hit.spaceId+'|'+hit.memoryType;
+          coverage.set(key,(coverage.get(key)??0)+1);
+        }
+      }
+      // Distinct formulations may corroborate one membership. Never require all.
+      if(entrances.length>1)for(const hit of seeds){
+        const count=coverage.get(hit.node.id+'|'+hit.spaceId+'|'+hit.memoryType)??0;
+        if(count>1&&hit.score>=minScore)hit.score=Math.min(1,hit.score+.025*(count-1));
+      }
     }
 
     seeds = seeds.filter(seed => seed.score >= minScore);
+    const routes=new Map<string,Set<string>>();
+    for(const seed of seeds){
+      const set=routes.get(seed.node.id)??new Set<string>();
+      for(const route of seed.routes??[])set.add(route);
+      routes.set(seed.node.id,set);
+    }
     if (seeds.length === 0) return delivered([]);
 
     // Step 2: each direct hit becomes an independent entry point in every
@@ -4231,8 +4431,9 @@ export class GraphMemory {
     const bestByMembership = new Map<string, number>();
     const stateKey = (memberId:string, depth:number) => `${memberId}:${depth}`;
 
+    const seedPlacements=await this.activePlacements(routes.keys());
     for (const seed of seeds) {
-      const memberships = await this.getMemberships(seed.node.id, { activeOnly: true });
+      const memberships = seedPlacements.get(seed.node.id)!;
       for (const membership of memberships) {
         if (!this.matchesMembershipScope(membership, query)) continue;
         if(seed.spaceId!==undefined && (seed.spaceId!==membership.spaceId || seed.memoryType!==membership.memoryType))continue;
@@ -4332,6 +4533,15 @@ export class GraphMemory {
     }
 
     let results = [...bestByNode.values()];
+    for(const hit of results){
+      const sources=routes.get(hit.node.id)??new Set<string>();
+      if(hit.depth)sources.add('graph');
+      if(time){
+        const stamp=hit.node[time.field??'createdAt'];
+        if(stamp>=time.from&&stamp<time.until)sources.add('time');
+      }
+      if(sources.size)hit.routes=[...sources];
+    }
     results.sort((a, b) => b.score - a.score);
     if(query.reranker&&query.query){
       const ranked=await this.profileRetrieval.rerank(query.reranker,query.query,results);
@@ -4339,7 +4549,12 @@ export class GraphMemory {
       retrieval.channels.push({channel:'reranker',status:ranked.status,...(ranked.status==='failed'?{code:'reranker_unavailable'}:{})});
       retrieval.degraded ||= ranked.status==='failed';
     }
-    const top = results.slice(0, limit);
+    // Retain original ripple scores for audit. Window preference changes order only.
+    if(time&&!query.reranker) {
+      const priority=(h:SearchResult)=>h.score+(h.routes?.includes('time') ? .08 : 0);
+      results.sort((a,b)=>priority(b)-priority(a));
+    }
+    const top = (query.reranker||query.nodeId?results:spreadEvidence(results)).slice(0, limit);
     const descriptors=await this.growth.metadataMany(top.map(hit=>hit.node.id));
     // Carry the original situational basis to the host, not just a score.
     for (const hit of top) {
@@ -4364,6 +4579,22 @@ export class GraphMemory {
   }
 
   retrievalCoverage(){return {indexedVectors:this.vectorIndex.getStats().totalItems,collectionCutoff:null,auditProcessWriteFailures:this.auditWriteFailures,text:this.textIndexReady?'fts5-trigram-with-complete-short-query-fallback':'paged-like',outputBounded:true};}
+  async retrievalReadiness(){
+    const profile=await this.profileRetrieval.select();
+    const {primary,chinese,localInference}=retrievalStatus();
+    const vector=profile.id!=='legacy'?'configured':
+      [primary.state,chinese.state].includes('ready')?'ready':
+      !localInference.enabled?'unavailable':
+      [primary.state,chinese.state].includes('uninitialized')?'unverified':'unavailable';
+    return {profile:profile.id,requestedProfile:profile.requested??profile.id,
+      fallbackReason:profile.reason??(vector==='unavailable'?localInference.reason:null)??null,
+      textAvailable:true,vector};
+  }
+  async semanticIndexStatus(){
+    return {enabled:this.semanticIndex.enabled,background:this.semanticIndex.enabled&&process.env.MINDPOND_SEMANTIC_BUILD!=='off',
+      spaces:this.semanticIndex.enabled?await this.semanticIndex.coverage(await this.profileRetrieval.activeFactorModel()):[]};
+  }
+
   async retrievalProfiles(){return this.profileRetrieval.catalog();}
   async retrievalDevices(){return this.profileRetrieval.devices();}
   async buildRetrievalProfile(profileId:string,maxItems=64){
@@ -4408,47 +4639,67 @@ export class GraphMemory {
   async taskBrief(task:string, options:Omit<MemoryQuery,'query'> & {query?:string;runId?:string;hostId?:string;sinceDimensionRevision?:number;includeDirectory?:boolean}={}) {
     textField(task,'task',1000);
     const {sinceDimensionRevision,...queryOptions}=options;
-    const result=await this.recall({...queryOptions,query:options.query??task,limit:options.limit??8,
-      maxDepth:options.maxDepth??2,contextBudgetBytes:options.contextBudgetBytes??12000});
-    return {directory:options.includeDirectory ? await this.memoryDirectory(options,12) : undefined,recallId:result.recallId,results:result.results.map(recallEntry),contextBudget:result.contextBudget,retrieval:result.retrieval,...await this.dimensionPolicyDelta(sinceDimensionRevision)};
+    const result=await this.recallPresented({...queryOptions,view:options.view??'compact',query:options.query??task,limit:options.limit??8,
+      maxDepth:options.maxDepth??2},async hit=>recallEntry(hit),undefined,12000);
+    return {directory:options.includeDirectory ? await this.memoryDirectory(options,12) : undefined,recallId:result.recallId,results:result.results,...(result.expansionHint?{expansionHint:result.expansionHint}:{}),nextCursor:result.nextCursor,remaining:result.remaining,suggestions:result.suggestions,contextBudget:result.contextBudget,retrieval:result.retrieval,...await this.dimensionPolicyDelta(sinceDimensionRevision)};
   }
 
   /** Search plus a durable, privacy-preserving recall receipt for host feedback. */
   async recall(query: MemoryQuery & { runId?: string; hostId?: string }): Promise<RecallResult> {
     const {candidates,resultLimit}=await this.recallCandidates(query);
-    const assembled=query.contextBudgetBytes===undefined?undefined:assembleRecall(candidates,query.contextBudgetBytes,resultLimit);
-    const results=assembled?.results??candidates.slice(0,resultLimit);
+    const {cursor,contextBudgetBytes,...scope}=query;
+    const {selected:results,nextCursor,remaining,contextBudget}=await assemblePresentedRecall(candidates,contextBudgetBytes,resultLimit,
+      async hit=>recallEntry(hit),{cursor,scope:digest(scope)});
     const recallId=await this.recordRecall(query,results);
-    return {recallId,results,retrieval:candidates.retrieval,...(assembled?{contextBudget:assembled.contextBudget}:{})};
+    return {recallId,results,nextCursor,remaining,retrieval:candidates.retrieval,...(contextBudget?{contextBudget}:{})};
   }
 
   async recallPresented<T>(
     query:MemoryQuery & {runId?:string; hostId?:string},
     present:(result:SearchResult)=>Promise<T>,
     authorize?:()=>Promise<void>,
+    defaultBudget?:number,
   ) {
-    const {candidates,resultLimit}=await this.recallCandidates(query);
-    const {selected,results,contextBudget}=await assemblePresentedRecall(candidates,query.contextBudgetBytes,resultLimit,present);
-    const recallId=await this.recordRecall(query,selected,authorize);
-    return {recallId,results,retrieval:candidates.retrieval,...(contextBudget?{contextBudget}:{})};
+    const {cursor,contextBudgetBytes,...scope}=query;
+    const budget=contextBudgetBytes??defaultBudget;
+    const {candidates,resultLimit}=await this.recallCandidates({...query,contextBudgetBytes:budget});
+    const {selected,results,contextBudget,nextCursor,remaining}=await assemblePresentedRecall(candidates,budget,resultLimit,present,
+      {cursor,scope:digest(scope),excerpts:query.view==='excerpts',cards:query.view==='compact'?await this.anchors.recallCards(candidates):undefined,
+       query:[query.query,...(query.queries??[])].join(' '),softLimit:contextBudgetBytes===undefined&&defaultBudget!==undefined});
+    const suggestions=evidenceNotes(selected);
+    const recallId=await this.recordRecall(query,selected,authorize,results);
+    return {recallId,results,...(results.some(r=>r.representation==='summary'||r.representation==='excerpts')?{expansionHint:EXPANSION_HINT}:{}),
+      nextCursor,remaining,retrieval:candidates.retrieval,...(suggestions.length?{suggestions}:{}),...(contextBudget?{contextBudget}:{})};
   }
 
   private async recallCandidates(query:MemoryQuery) {
+    if(query.asOf!==undefined&&!asOfSchema.safeParse(query.asOf).success)throw new MindPondError('invalid_input','asOf requires YYYY-MM-DD.');
     validateContextBudget(query.contextBudgetBytes);
     if(query.candidateLimit!==undefined && (!Number.isInteger(query.candidateLimit)||query.candidateLimit<1||query.candidateLimit>500))throw new MindPondError('invalid_input','candidateLimit requires 1–500');
     const resultLimit=Math.min(500,Math.max(1,Math.floor(query.limit??20)));
-    const exploration=query.candidateLimit??(query.contextBudgetBytes===undefined?resultLimit:Math.max(resultLimit,40));
-    return {candidates:await this.search({...query,limit:exploration}),resultLimit};
+    const exploration=query.candidateLimit??Math.max(resultLimit,40);
+    const candidates=await this.search({...query,limit:exploration});
+    if(query.asOf!==undefined)for(const hit of candidates){
+      const windows=sourceWindows(hit.node.sourceRefs,query.asOf);
+      if(windows)hit.sourceWindows=windows;
+    }
+    return {candidates,resultLimit};
   }
 
-  private async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>) {
+  private async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];representation?:string;content?:unknown}>) {
     const recallId = crypto.randomUUID();
-    const resultIds = results.map(result => ({ id: result.node.id, score: result.score, depth: result.depth,
-      updatedAt:result.node.updatedAt,contentHash:digest(result.node.content) }));
+    const resultIds = results.map((result,i) => {
+      const row=presented?.[i];
+      const shown=row?.representation==='excerpts'&&typeof row.content==='string'
+        ?[row.content,...(row.evidence??[])]:row?.evidence;
+      return {id:result.node.id,score:result.score,depth:result.depth,
+        ...(shown?.length?{shown:shown.map(s=>[result.node.content.indexOf(s),s.length])}:{}),
+        updatedAt:result.node.updatedAt,contentHash:digest(result.node.content)};
+    });
     const queryHash = crypto.createHash('sha256').update(stableJSON({
       query: query.query ?? null, queries: query.queries ?? null, nodeId: query.nodeId ?? null, domains: query.domains ?? null,
       sessionId: query.sessionId ?? null, spaceId: query.spaceId ?? null, memoryType: query.memoryType ?? null,
-      maxDepth: query.maxDepth ?? null, minScore: query.minScore ?? null,
+      maxDepth: query.maxDepth ?? null, minScore: query.minScore ?? null, preferTime:query.preferTime??null,...(query.asOf?{asOf:query.asOf}:{}),
     })).digest('hex');
     await this.growthWrite(async () => {
       await authorize?.();
@@ -4463,7 +4714,7 @@ export class GraphMemory {
       for (const result of results) {
         await this.logAction({ action: 'memory_read', nodeId: result.node.id, reason: stableJSON({
           recallId, runId: query.runId ?? null, depth: result.depth, score: result.score,
-          path: result.path, spaceId: result.spaceId ?? null, memoryType: result.memoryType ?? null,
+          path: result.path, routes:result.routes??[], spaceId: result.spaceId ?? null, memoryType: result.memoryType ?? null,
         }) });
       }
     });
@@ -4775,7 +5026,7 @@ export class GraphMemory {
    * Always runs both paths and merges results using reciprocal-rank fusion.
    * This ensures memories are findable even without embeddings.
    */
-  private async hybridSearch(queryText:string, query:MemoryQuery, limit:number, diagnostic:RetrievalDiagnostics,selection:Awaited<ReturnType<ProfileRetrieval['select']>>):Promise<Array<{node:MemoryNode;score:number;spaceId:string;memoryType:string;matchedAnchors:AnchorMatch[]}>> {
+  private async hybridSearch(queryText:string, query:MemoryQuery, limit:number, diagnostic:RetrievalDiagnostics,selection:Awaited<ReturnType<ProfileRetrieval['select']>>):Promise<Array<{node:MemoryNode;score:number;routes:string[];spaceId:string;memoryType:string;matchedAnchors:AnchorMatch[]}>> {
     diagnostic.profile={selected:selection.id,...(selection.fallback?{fallbackReason:selection.reason}: {})};
     diagnostic.degraded ||= selection.fallback;
     let profileHits:Awaited<ReturnType<GraphMemory['profileSearch']>>|undefined;
@@ -4788,7 +5039,8 @@ export class GraphMemory {
     const vectorEnabled=getEmbeddingService().status().state!=='disabled'||!!query.embedding?.length;
     if(selection.id==='legacy' && query.vectorAlgorithm && !vectorEnabled)
       diagnostic.profile.algorithm={requested:query.vectorAlgorithm,actual:'unavailable',fallbackReason:'vector_channel_disabled'};
-    const [main,text,zh]=await Promise.all([
+    const literals=query.minScore ? [] : literalTerms(queryText);
+    const [main,text,zh,exact,dated]=await Promise.all([
       run('body-vector',vectorEnabled,()=>selection.id!=='legacy'||!!query.embedding?.length || getEmbeddingService().status().state==='ready',async()=>{
         if(selection.id==='legacy') return this.annSearch(queryText,query,limit,diagnostic);
         if(query.embedding?.length)throw new MindPondError('invalid_input','Precomputed vectors require a matching profile identity; use a text query');
@@ -4799,20 +5051,47 @@ export class GraphMemory {
       }),
       run('body-text',true,()=>true,()=>this.ngramSearch(queryText,query,limit)),
       run('body-zh',selection.id==='legacy'&&!!this.zhVectorIndex,()=>getZhEmbeddingService().status().state==='ready',()=>this.zhAnnSearch(queryText,query,limit)),
+      run('literal',!!literals.length,()=>true,()=>this.literalSearch(literals,query,limit)),
+      run('time',!!query.preferTime,()=>true,async()=>{
+        const t=query.preferTime!,column=t.field==='updatedAt'?'updated_at':'created_at';
+        const scope=this.seedScope(query);
+        const rows=await this.db!.all<NodeRow[]>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n
+          WHERE n.${column}>=? AND n.${column}<? AND ${scope.where} ORDER BY n.${column} DESC,n.id LIMIT ?`,
+          [t.from,t.until,...scope.params,Math.min(limit,40)]);
+        return rows.map(row=>this.rowToNode(row)).filter(n=>this.matchesNodeScope(n,query))
+          .map((node,i)=>({node,score:1/(i+1)}));
+      }),
     ]);
+    const auxiliary=await run('semantic-index',(selection.id==='legacy'||!!profileHits)&&vectorEnabled&&!query.embedding?.length&&this.semanticIndex.enabled,()=>true,async()=>{
+        const scope=this.seedScope(query);
+        const {windows,factors}=await this.semanticIndex.search(queryText,scope,limit,
+          this.profileRetrieval.factorModel(selection.id),profileHits?.queryVector);
+        const ids=[...new Set([...windows,...factors].map(hit=>hit.id))];
+        if(!ids.length)return [];
+        const rows=await this.db!.all<Array<NodeRow & {version:number}>>(
+          `SELECT ${NODE_COLUMNS_NO_EMBEDDING_N},COALESCE(v.version,0) version FROM nodes n
+           LEFT JOIN memory_profile_body_versions v ON v.memory_id=n.id
+           WHERE n.id IN (SELECT value FROM json_each(?)) AND ${scope.where}`,[JSON.stringify(ids),...scope.params]);
+        const current=new Map(rows.map(row=>[row.id,{node:this.rowToNode(row),version:row.version}]));
+        return [['body-window',windows] as const,['factor',factors] as const].flatMap(([channel,hits])=>hits.flatMap(hit=>{
+          const record=current.get(hit.id);
+          return record?.version===hit.version&&this.matchesNodeScope(record.node,query)?[{channel,node:record.node,score:hit.score,exactFactor:hit.exactFactor}]:[];
+        }));
+    });
     const hits=await run('anchors',query.useAnchors!==false,()=>false,async()=>{
       const rows=await this.anchors.candidates();
       const eligible=await this.eligibleNodeIds([...new Set(rows.map(r=>r.memory_id))],query);
       const scoped=rows.filter(r=>eligible.has(r.memory_id) && this.matchesMembershipScope({active:true,spaceId:r.space_id,memoryType:r.memory_type} as MemoryMembership,query));
-      return [...await this.anchors.search(queryText,scoped,0.3,selection.id==='legacy'),...(profileHits?.anchors??[])];
+      return [...await this.anchors.search(queryText,scoped,0.3,selection.id==='legacy',true),...(profileHits?.anchors??[])];
     });
     diagnostic.channels.push(...states);
     diagnostic.degraded ||= states.some(s=>s.status==='failed' || (s.status==='unavailable' && s.channel!=='anchors'));
     if(states.some(s=>s.status==='failed') && !states.some(s=>s.status==='available'))
       throw new MindPondError('temporarily_unavailable','All effective retrieval channels failed; retry after checking service health',{retryable:true,details:{retrieval:diagnostic}});
     type Hit={node:MemoryNode;score:number;spaceId?:string;memoryType?:string;match?:AnchorMatch};
-    const channels=new Map<string,Hit[]>([['body-vector',main],['body-text',text],['body-zh',zh]]);
-    const nodes=new Map([...main,...text,...zh].map(h=>[h.node.id,h.node]));
+    const channels=new Map<string,Hit[]>([['body-vector',main],['body-text',text],['body-zh',zh],['literal',exact],['time',dated]]);
+    for(const channel of ['body-window','factor'])channels.set(channel,auxiliary.filter(hit=>hit.channel===channel));
+    const nodes=new Map([...main,...text,...zh,...auxiliary].map(h=>[h.node.id,h.node]));
     const grouped=new Map<string,typeof hits>();
     for(const h of hits){const list=grouped.get(h.match.channel)??[];list.push(h);grouped.set(h.match.channel,list);}
     for(const [channel,list] of grouped) {
@@ -4831,7 +5110,7 @@ export class GraphMemory {
       channels.set(channel,candidates);
     }
     const merged=new Map<string,{node:MemoryNode;spaceId:string;memoryType:string;strengths:Map<string,number>;matches:Map<string,AnchorMatch>}>();
-    const placements=new Map<string,MemoryMembership[]>();
+    const placements=await this.activePlacements([...channels.values()].flatMap(list=>list.map(hit=>hit.node.id)));
     for(const [channel,list] of channels) {
       const best=new Map<string,number>();for(const h of list)best.set(h.node.id,Math.max(best.get(h.node.id)??-1,h.score));
       const ranked=[...best].sort((a,b)=>b[1]-a[1]);
@@ -4840,7 +5119,6 @@ export class GraphMemory {
       for(let i=0;i<ranked.length;i++){const [id,score]=ranked[i];if(score<previousScore){rank=i+1;previousScore=score;}ranks.set(id,rank);}
       for(const h of list) {
         const rank=ranks.get(h.node.id)!;
-        if(!placements.has(h.node.id))placements.set(h.node.id,await this.getMemberships(h.node.id,{activeOnly:true}));
         for(const m of placements.get(h.node.id)!) {
           if(!this.matchesMembershipScope(m,query) || (h.spaceId!==undefined && (h.spaceId!==m.spaceId || h.memoryType!==m.memoryType)))continue;
           const entry=merged.get(m.id)??{node:h.node,spaceId:m.spaceId,memoryType:m.memoryType,strengths:new Map(),matches:new Map()};
@@ -4850,13 +5128,35 @@ export class GraphMemory {
         }
       }
     }
+    // Broadly related terms add candidates. Only a literal factor match can
+    // promote one over stronger or tied full-text evidence.
+    const confirmedFactors=new Set(auxiliary.filter(h=>h.exactFactor).map(h=>h.node.id));
+    const specificity=new Map(exact.map(h=>[h.node.id,Math.min(1,h.score)]));
     const results=[...merged.values()].map(e=>{
-      const strongest=Math.max(...e.strengths.values());
-      const body=['body-vector','body-text','body-zh'].reduce((s,k)=>s+(e.strengths.get(k)??0),0);
+      // A project name matching every document ties them at literal rank 1.
+      // Preserve the ordering from independent body and anchor evidence.
+      const strongest=Math.max(0,...[...e.strengths].filter(([k])=>k!=='literal'&&k!=='time'&&k!=='factor').map(([,s])=>s));
+      const body=Math.max(e.strengths.get('body-vector')??0,e.strengths.get('body-window')??0)
+        +(e.strengths.get('body-text')??0)+(e.strengths.get('body-zh')??0);
+      const factor=e.strengths.get('factor')??0;
       const anchor=Math.max(0,...[...e.strengths].filter(([k])=>k.startsWith('anchor-')).map(([,s])=>s));
-      return {node:e.node,spaceId:e.spaceId,memoryType:e.memoryType,score:.7*strongest+.3*(body+anchor)/4,matchedAnchors:[...e.matches.values()]};
+      const routes=[...new Set([...e.strengths.keys()].map(k=>k.startsWith('anchor-')?'anchor':k))];
+      // Keep the most selective literal even when many other records also
+      // match a common identifier and every generic word in the query.
+      if(e.strengths.has('literal')&&exact[0]?.node.id===e.node.id&&exact[0].score> (exact.at(-1)?.score??0))routes.push('rare');
+      const literal=e.strengths.get('literal')??0,dated=e.strengths.get('time')??0;
+      const basis=strongest ? .7*strongest+.3*(body+anchor)/4 : Math.max(.55*literal,.41*dated,.48*factor);
+      const score=Math.min(1,basis+(strongest&&confirmedFactors.has(e.node.id) ? .055*factor : 0)+.12*literal*(specificity.get(e.node.id)??0)+.04*dated);
+      return {node:e.node,spaceId:e.spaceId,memoryType:e.memoryType,score,routes,matchedAnchors:[...e.matches.values()]};
     }).sort((a,b)=>b.score-a.score || a.node.content.localeCompare(b.node.content) || a.node.id.localeCompare(b.node.id));
-    const ids=new Set([...new Set(results.map(h=>h.node.id))].slice(0,limit));
+    const ids=new Set<string>(results.slice(0,1).map(h=>h.node.id));
+    const rare=results.find(h=>h.routes.includes('rare'));
+    if(rare&&ids.size<limit)ids.add(rare.node.id);
+    for(const channel of channels.keys()){
+      const top=results.find(h=>h.routes.includes(channel.startsWith('anchor-')?'anchor':channel));
+      if(top&&ids.size<limit)ids.add(top.node.id);
+    }
+    for(const h of results){if(ids.size>=limit)break;ids.add(h.node.id);}
     return results.filter(h=>ids.has(h.node.id));
   }
 
@@ -4878,7 +5178,7 @@ export class GraphMemory {
     const latest=hits.anchors.length ? await this.anchors.candidates() : [];
     const byId=new Map(latest.filter(row=>eligible.has(row.memory_id)&&this.matchesMembershipScope({active:true,spaceId:row.space_id,memoryType:row.memory_type} as MemoryMembership,query)).map(row=>[row.id,row]));
     for(const hit of hits.anchors){const row=byId.get(hit.ownerId);if(row&&row.content_hash===hit.version)anchors.push({memoryId:row.memory_id,spaceId:row.space_id,memoryType:row.memory_type,match:{id:row.id,text:row.text,channel:'anchor-profile',similarity:hit.score}});}
-    return {body,anchors,algorithm:hits.algorithm,runtime:hits.runtime};
+    return {body,anchors,queryVector:hits.queryVector,algorithm:hits.algorithm,runtime:hits.runtime};
   }
 
   /**
@@ -4988,6 +5288,44 @@ export class GraphMemory {
    * use escaped multi-token LIKE. Keyset pages score the complete matching
    * set and retain the best bounded candidates, without a collection cutoff.
    */
+  /** One bounded shortlist per literal. Count document frequency only inside
+   * the readable scope and only for terms actually present in this request. */
+  private async literalSearch(terms:string[],query:MemoryQuery,limit:number){
+    const scope=this.seedScope(query),freq=terms.map(()=>0);
+    const best=terms.map(()=>[] as {node:MemoryNode;matched:string[]}[]);
+    const trigram=this.textIndexReady?trigramExpression(terms):undefined;
+    const filter=trigram?'n.rowid IN (SELECT rowid FROM memory_text WHERE memory_text MATCH ?)':
+      terms.map(()=>"(instr(lower(n.content),?)>0 OR instr(lower(n.tags),?)>0)").join(' OR ');
+    const params=trigram?[trigram]:terms.flatMap(t=>[t,t]);
+    let cursor=0;
+    for(;;){
+      const rows=await this.db!.all<(NodeRow&{rid:number})[]>(`SELECT n.rowid rid,${NODE_COLUMNS_NO_EMBEDDING_N}
+        FROM nodes n WHERE n.rowid>? AND (${filter}) AND ${scope.where} ORDER BY n.rowid LIMIT 256`,[cursor,...params,...scope.params]);
+      if(!rows.length)break;
+      cursor=rows.at(-1)!.rid;
+      for(const row of rows){
+        const node=this.rowToNode(row);
+        if(!this.matchesNodeScope(node,query))continue;
+        const matched=literalMatches(node.content+' '+node.tags.join(' '),terms);
+        for(const term of matched){
+          const i=terms.indexOf(term);
+          freq[i]++;
+          best[i].push({node,matched});
+        }
+      }
+      for(const list of best){
+        list.sort((a,b)=>b.matched.length-a.matched.length||b.node.updatedAt-a.node.updatedAt||a.node.id.localeCompare(b.node.id));
+        list.splice(Math.min(40,limit));
+      }
+    }
+    const scores=new Map<string,{node:MemoryNode;score:number}>();
+    for(const {node,matched} of best.flat()){
+      const score=matched.reduce((sum,t)=>sum+1/Math.sqrt(freq[terms.indexOf(t)]),0);
+      scores.set(node.id,{node,score});
+    }
+    return [...scores.values()].sort((a,b)=>b.score-a.score).slice(0,limit);
+  }
+
   private async ngramSearch(
     queryText: string,
     query: MemoryQuery,
@@ -4998,12 +5336,31 @@ export class GraphMemory {
     const queryTokens = this.tokenize(queryText);
     if (queryTokens.length === 0) return [];
 
-    // Build a multi-token OR pre-filter using the top discriminative tokens
-    // (bigrams/trigrams, max 6) to reduce scan scope while staying inclusive.
-    const discriminative = queryTokens
-      .filter(t => t.length >= 2)
-      .sort((a, b) => b.length - a.length)
-      .slice(0, 6);
+    // Keep technical identifiers intact but also accept the spelling used in
+    // prose (office_wait / office-wait / office wait). Count a group only once.
+    const codes = new Set(Array.from(queryText.matchAll(/\b[A-Z][A-Z0-9]{4,}\b/g), match=>match[0].toLowerCase()));
+    const identifiers = new Set<string>(codes);
+    const aliases = new Map<string, string[]>();
+    for (const token of queryTokens) {
+      const parts = token.split('_').filter(Boolean);
+      if (parts.length > 1) aliases.set(token, [parts.join(' '), parts.join('-')]);
+      if (parts.length > 1 || (/[a-z]/.test(token) && /[0-9]/.test(token))) identifiers.add(token);
+    }
+    // Do not let the first six long words hide a key detail at the end.
+    // Bound SQL size and sample across the query for exceptionally long input.
+    const terms = queryTokens.filter(t => t.length >= 2).sort((a,b)=>b.length-a.length);
+    const sampled = terms.length <= 32 ? terms : [
+      ...terms.filter(t=>identifiers.has(t)).slice(0,8),
+      ...terms.slice(0, 8),
+      ...Array.from({length:16}, (_,i)=>terms[8+Math.round((terms.length-9)*i/15)]),
+    ];
+    const discriminative = [...new Set(sampled)].flatMap(t=>[t, ...(aliases.get(t)??[])]);
+
+    // Honour explicit score thresholds and retain the original spelling
+    // aliases for identifier queries. Single terms need no proximity ranking.
+    const sparse = query.minScore === undefined && sampled.length >= 2 && !aliases.size
+      ? new SparseRecall(sampled) : undefined;
+    const pool = sparse ? Math.max(40,limit) : limit;
 
     // Keyset pages bound working memory, not recall coverage. Rank the whole
     // eligible match set rather than an arbitrary first 5000 SQL rows.
@@ -5011,6 +5368,7 @@ export class GraphMemory {
     const escapeLike = (text: string) => text.replace(/[\\%_]/g, c => '\\' + c);
     const params = discriminative.flatMap(t => [`%${escapeLike(t)}%`, `%${escapeLike(t)}%`]);
     const expression=this.textIndexReady?trigramExpression(discriminative):undefined;
+    const strongTerms=new Set(queryTokens.filter(t=>/^[a-z0-9_]{5,}$/.test(t) || /^[\u3400-\u9fff]{3}$/.test(t)));
     const scored: { node: MemoryNode; score: number }[] = [];
     const scope = this.seedScope(query);
     const textFilter = expression ? 'AND n.rowid IN (SELECT rowid FROM memory_text WHERE memory_text MATCH ?)'
@@ -5030,9 +5388,11 @@ export class GraphMemory {
         const tags = (row.tags || '[]').toLowerCase();
         const searchable = content + ' ' + tags;
 
-        let hitScore = 0;
+        let hitScore = 0, matchedWords = 0, identifier = false;
         for (const token of queryTokens) {
-          if (searchable.includes(token)) {
+          if (searchable.includes(token) || aliases.get(token)?.some(form=>searchable.includes(form))) {
+            if (strongTerms.has(token)) matchedWords++;
+            if (identifiers.has(token) && token.length>=3) identifier=true;
             // Longer tokens are more discriminative;
             // unigrams (single CJK chars) are very common and add little signal
             hitScore += tokenWeight(token);
@@ -5052,16 +5412,26 @@ export class GraphMemory {
           // Length, punctuation and author role do not establish knowledge value.
           // Rich procedures and useful open questions deserve the same entrances.
           const score = normalizedScore * importanceBoost;
-          if (score >= (query.minScore ?? this.DEFAULT_MIN_SCORE)) scored.push({ node, score });
+          // A literal diagnostic code or multiple substantial terms can survive
+          // a verbose question. Keep their original rank below stronger hits,
+          // and never relax a caller-specified threshold.
+          const partial = query.minScore === undefined && (identifier || matchedWords >= 2);
+          const accepted = partial || score >= (query.minScore ?? this.DEFAULT_MIN_SCORE);
+          sparse?.add(node.id,searchable,accepted);
+          if (accepted) scored.push({ node, score });
         }
       }
 
       // Keep only the best candidates between pages; no complete bodies are
       // retained for discarded hits, regardless of the collection's size.
       scored.sort((a, b) => b.score - a.score || a.node.id.localeCompare(b.node.id));
-      scored.splice(limit);
+      scored.splice(pool);
     }
-    scored.sort((a, b) => b.score - a.score);
+    if (sparse) return sparse.rank(scored,limit,async ids=>{
+      const rows=await this.db!.all<NodeRow[]>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n
+        WHERE n.id IN (SELECT value FROM json_each(?)) AND ${scope.where}`,[JSON.stringify(ids),...scope.params]);
+      return rows.map(row=>this.rowToNode(row)).filter(node=>this.matchesNodeScope(node,query));
+    });
     return scored.slice(0, limit);
   }
 
@@ -5234,7 +5604,7 @@ export class GraphMemory {
    *  otherwise L0 raw records drown the structured graph (43% of rpbot's nodes). */
   /** Operator visualization uses the SAME semantic edges as ripple. Provenance
    * is available separately/on demand and never masquerades as co-recall. */
-  async getFullGraph(limit=200,layer?:MemoryLayer,options:{spaceId?:string;memoryType?:string;includeEvents?:boolean;context?:DomainReadContext;humanOnly?:boolean;associationsOnly?:boolean}={}) {
+  async getFullGraph(limit=200,layer?:MemoryLayer,options:{spaceId?:string;memoryType?:string;includeEvents?:boolean;context?:DomainReadContext;humanOnly?:boolean;associationsOnly?:boolean;keyword?:string;semanticLayout?:boolean}={}) {
     const where=["n.superseded_by IS NULL","EXISTS(SELECT 1 FROM memory_memberships m WHERE m.memory_id=n.id AND m.active=1"+(options.spaceId?' AND m.space_id=?':'')+(options.memoryType?' AND m.memory_type=?':'')+")"];
     const args:unknown[]=[...(options.spaceId?[options.spaceId]:[]),...(options.memoryType?[options.memoryType]:[])];
     if (options.humanOnly) where.push(GraphMemory.HUMAN_OWNED_NODE_SQL);
@@ -5246,11 +5616,37 @@ export class GraphMemory {
     }
     if(!options.includeEvents)where.push("n.dimension!='event' AND n.layer!='L0'");
     if(layer){where.push('n.layer=?');args.push(layer);}
-    let rows=await this.db!.all<any[]>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n WHERE ${where.join(' AND ')} ORDER BY n.created_at DESC LIMIT ?`,[...args,limit]);
+    // Keyword browsing is read-only. Never emit agent recall events for
+    // operator searches. Match literal terms, including "%" and "_".
+    const terms = options.keyword?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+    if (terms.length > 12 || (options.keyword?.length ?? 0) > 256)
+      throw new MindPondError('invalid_input','搜索最多支持 12 个关键词，共 256 个字符。');
+    const match = terms.map(()=> " AND instr(lower(n.content || ' ' || COALESCE(n.tags,'')),?)>0").join('');
+    let rows=await this.db!.all<any[]>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n WHERE ${where.join(' AND ')}${match} ORDER BY n.created_at DESC,n.id LIMIT ?`,[...args,...terms,limit]);
+    const matchIds = terms.length ? rows.map(row=>row.id as string) : undefined;
+    const activeEvidence = `(NOT EXISTS(SELECT 1 FROM association_evidence e WHERE e.association_id=a.id)
+      OR EXISTS(SELECT 1 FROM association_evidence e WHERE e.association_id=a.id AND COALESCE(json_extract(e.payload,'$.review.decision'),'')!='retire'))`;
+    if (matchIds?.length && rows.length < limit) {
+      // Fill only unused slots with direct, in-scope neighbors. Re-apply
+      // every node and edge predicate, even for the all-owners view.
+      const adjacent = await this.db!.all<any[]>(`
+        WITH hits(id) AS (SELECT value FROM json_each(?))
+        SELECT ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n
+        JOIN memory_memberships t ON t.memory_id=n.id
+        JOIN memory_associations a ON a.member_a_id=t.id OR a.member_b_id=t.id
+        JOIN memory_memberships m ON m.id=CASE WHEN a.member_a_id=t.id THEN a.member_b_id ELSE a.member_a_id END
+        JOIN nodes other ON other.id=m.memory_id AND n.domain_kind=other.domain_kind AND n.domain_id=other.domain_id
+        WHERE m.memory_id IN hits AND n.id NOT IN hits AND m.active=1 AND t.active=1
+          AND ${where.join(' AND ')} AND ${activeEvidence}
+          ${options.spaceId?' AND a.space_id=?':''} ${options.memoryType?' AND a.memory_type=?':''}
+        GROUP BY n.id ORDER BY MAX(a.weight) DESC,n.id LIMIT ?`,
+        [JSON.stringify(matchIds),...args,...(options.spaceId?[options.spaceId]:[]),...(options.memoryType?[options.memoryType]:[]),limit-rows.length]);
+      rows.push(...adjacent);
+    }
     // A recent-only slice can erase an entire rare dimension from the graph.
     // Reserve one readable representative of every identity present in scope;
     // a multi-dimension memory counts for each identity it actually carries.
-    if(limit>=1) {
+    if(!matchIds && limit>=1) {
       const hasDimension=(row:any,dimension:string)=>{
         const parsed=safeParse(row.dimensions,[]);
         return Array.isArray(parsed)&&parsed.length?parsed.includes(dimension):row.dimension===dimension;
@@ -5273,14 +5669,19 @@ export class GraphMemory {
       JOIN nodes ax ON ax.id=m.memory_id JOIN nodes bx ON bx.id=t.memory_id
       WHERE ax.domain_kind=bx.domain_kind AND ax.domain_id=bx.domain_id AND m.active=1 AND t.active=1 AND m.memory_id IN (SELECT value FROM json_each(?)) AND t.memory_id IN (SELECT value FROM json_each(?))
       ${options.spaceId?' AND a.space_id=?':''} ${options.memoryType?' AND a.memory_type=?':''}
-      AND (NOT EXISTS(SELECT 1 FROM association_evidence e WHERE e.association_id=a.id) OR EXISTS(SELECT 1 FROM association_evidence e WHERE e.association_id=a.id AND COALESCE(json_extract(e.payload,'$.review.decision'),'')!='retire'))
+      AND ${activeEvidence}
       ORDER BY a.weight DESC LIMIT ?`,[ids,ids,...(options.spaceId?[options.spaceId]:[]),...(options.memoryType?[options.memoryType]:[]),limit*4]);
     const references=options.associationsOnly ? [] : await this.db!.all<any[]>(`SELECT r.*,m.memory_id from_id,t.memory_id to_id,m.space_id FROM memory_team_references r
       JOIN memory_memberships m ON m.id=r.source_member_id JOIN memory_memberships t ON t.id=r.target_member_id
       WHERE m.active=1 AND t.active=1 AND m.memory_id IN (SELECT value FROM json_each(?)) AND t.memory_id IN (SELECT value FROM json_each(?))
       ${options.spaceId?' AND m.space_id=?':''} ${options.memoryType?' AND m.memory_type=?':''} LIMIT ?`,[ids,ids,...(options.spaceId?[options.spaceId]:[]),...(options.memoryType?[options.memoryType]:[]),limit]);
-    return {nodes:rows.map(r=>this.rowToNode(r)),edges:[...edges.map(r=>({...this.rowToEdge({...r,label:r.memory_type}),kind:'semantic' as const,spaceId:r.space_id})),...references.map(r=>({...this.rowToEdge({...r,label:'team-reference'}),kind:'semantic' as const,directed:true,spaceId:r.space_id}))],
-      edgeSource:'memory_associations',window:{limit,returned:rows.length,neighborsOnDemand:true}};
+    const nodes=rows.map(r=>this.rowToNode(r));
+    const similarity=options.semanticLayout ? await this.profileRetrieval.layoutHints(nodes).catch(error=>{
+      logger.debug('Layout vectors unavailable',getErrorMessage(error));
+      return undefined;
+    }) : undefined;
+    return {nodes,...(similarity?{similarity}:{}),edges:[...edges.map(r=>({...this.rowToEdge({...r,label:r.memory_type}),kind:'semantic' as const,spaceId:r.space_id})),...references.map(r=>({...this.rowToEdge({...r,label:'team-reference'}),kind:'semantic' as const,directed:true,spaceId:r.space_id}))],
+      edgeSource:'memory_associations',...(matchIds ? {matchIds} : {}),window:{limit,returned:rows.length,neighborsOnDemand:true}};
   }
 
   async graphNeighborhood(nodeId:string,context?:DomainReadContext,limit=60,scope:{spaceId?:string;memoryType?:string;associationsOnly?:boolean}={}) {
@@ -5393,6 +5794,20 @@ export class GraphMemory {
 
   async pondIdentity(): Promise<string> {
     return (await this.getMeta('pond_instance_id'))!;
+  }
+
+  /** Receipts contain only offsets. Resolve against the same authorized version. */
+  async recallExcerpts(recallId:string,authorized:ReadonlyMap<string,MemoryNode>){
+    const row=await this.db!.get<{result_ids:string}>('SELECT result_ids FROM memory_recalls WHERE id=?',[recallId]);
+    if(!row)throw new MindPondError('not_found','Recall unavailable. Repeat the search or omit recallId.');
+    const seen=new Map<string,string[]>();
+    for(const entry of JSON.parse(row.result_ids) as Array<{id:string;contentHash:string;shown?:[number,number][]}>){
+      if(!entry.shown?.length)continue;
+      const node=authorized.get(entry.id);
+      if(node&&digest(node.content)===entry.contentHash)
+        seen.set(entry.id,entry.shown.filter(([p])=>p>=0).map(([p,n])=>node.content.slice(p,p+n)));
+    }
+    return seen;
   }
 
   private async authorizeRecall(recallId:string, context?:DomainReadContext): Promise<void> {

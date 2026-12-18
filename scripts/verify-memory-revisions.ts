@@ -24,7 +24,7 @@ try {
   await g.init();
   const original='Proxy binds to loopback. Production remains unverified.';
   const n=await g.saveMemory(original,{dimension:'fact',dimensions:['fact'],memberships:[scope],
-    sourceRefs:[{uri:'repo:proxy.ts',context:'main',revision:'r1'}],anchors:[{...scope,text:'loopback proxy',basis:'Proxy binds to loopback.'}]});
+    sourceRefs:[{uri:'repo:proxy.ts',context:'main',revision:'r1'}],anchors:[{...scope,text:'loopback proxy',summary:'Loopback only.',details:[{topic:'Deployment',basis:'Production remains unverified.'}],basis:'Proxy binds to loopback.'}]});
   const first=await g.editMemory(n.id,{content:'Development proxy listens on port 7903. Production remains unverified.',dimensions:['fact','lesson'],
     anchors:[{...scope,text:'development proxy port',basis:'Development proxy listens on port 7903.'}],sourceRefs:[{uri:'repo:proxy.ts',context:'main',revision:'r2'}],expectedUpdatedAt:(await get(n.id)).updatedAt,reason:'port evidence'});
   await assert.rejects(g.memoryEditHistory(n.id,{domains:[]}),/outside the readable domains/,'explicit empty grants cannot read personal history');
@@ -45,7 +45,7 @@ try {
   assert((await semantic(vector)).some(hit=>hit.node.id===n.id && hit.node.content===original));
   assert(!(await semantic(editedVector)).some(hit=>hit.node.id===n.id),'undo must remove the edited vector');
   const restored=await get(n.id);assert.equal(restored.content,original);assert.deepEqual(restored.dimensions,['fact']);assert.equal(restored.sourceRefs![0].revision,'r1');
-  assert.equal(restored.anchors![0].text,'loopback proxy');assert.equal(restored.anchors![0].status,'active');
+  assert.equal(restored.anchors![0].summary,'Loopback only.');assert.equal(restored.anchors![0].details?.[0].topic,'Deployment');assert.equal(restored.anchors![0].text,'loopback proxy');assert.equal(restored.anchors![0].status,'active');
   assert((await (g as any).db.get('SELECT length(embedding) n FROM memory_anchors WHERE memory_id=?',[n.id])).n>0,'restored anchors keep their vector channel');
   assert.deepEqual((await g.getMemberships(n.id,{activeOnly:true})).map(m=>m.memoryType),['fact']);
   assert.equal((await g.memoryEditHistory(n.id,personal))[0].restoresRevisionId,first.revisionId);

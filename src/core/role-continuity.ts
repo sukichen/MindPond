@@ -183,7 +183,40 @@ export class RoleContinuityStore{
    attention:{pendingMessages:inbox.find(m=>m.state==='pending')?.n??0,processingMessages:inbox.find(m=>m.state==='processing')?.n??0,controlRequests:controls.slice(0,20),controlsHasMore:controls.length>20,controlDetails:'Read full reasons via role_sync and acknowledge through office_host before further side effects.'},
    next:'Honor pending pause/stop and call role_sync. Read every resume page, then list processing mail from afterSeq=0 and check new messages/office_context. Checkpoint time is recorded progress, not proof all earlier events were reviewed. Verify linked material versions before continuing. If no checkpoint exists, reconstruct from authorized messages/materials; never invent missing work. At milestones/before handoff or context loss update continuity; save reusable skills separately. A stopped host is not started by this tool.'};
   const page=this.page([...checkpoints,...tasks],{roleId:a.roleId,mode:'resume',offices:access.offices.map(o=>[o.id,o.state,o.revision])},input,Buffer.byteLength(JSON.stringify(base))+512);
-  return this.envelope({...base,...page,checkpoints:page.records.filter(r=>r.kind==='checkpoint'),tasks:page.records.filter(r=>r.kind==='task'),records:undefined},input.contextBudgetBytes);
+  const payload={...base,...page,checkpoints:page.records.filter(r=>r.kind==='checkpoint'),tasks:page.records.filter(r=>r.kind==='task'),records:undefined};
+  const result=this.envelope(payload,input.contextBudgetBytes);
+  // Never displace continuity records, page twice, or prefetch on a pending stop.
+  const remaining=input.contextBudgetBytes-result.contextBudget.used;
+  if(a.human||input.cursor||page.nextCursor||controls.length||remaining<2600)return result;
+  const active=access.offices.filter(o=>o.state==='active').map(o=>o.id);
+  if(!active.length)return result;
+  const task=await this.db.get<Row>(`SELECT t.id,t.office_id,t.memory_query,t.revision FROM office_guided_tasks t
+    JOIN offices o ON o.id=t.office_id WHERE t.owner_id=? AND t.status='working' AND t.memory_query IS NOT NULL
+    AND t.office_id IN (SELECT value FROM json_each(?)) AND o.state='active' AND (o.deadline IS NULL OR o.deadline>?)
+    ORDER BY t.updated_at DESC,t.id LIMIT 1`,[a.roleId,JSON.stringify(active),this.clock()]);
+  if(!task?.memory_query)return result;
+  const ref={taskId:task.id,officeId:task.office_id,revision:task.revision};
+  try{
+    const owner={kind:'agent' as const,id:a.roleId};
+    const room=await memoryAccess(this.graph,owner,a.authority).context(task.office_id);
+    const domains=[await this.graph.memoryOwners.domain(owner),...room!.domains];
+    const recall=await this.graph.recallPresented({query:task.memory_query,domains,hostId:'agent:'+a.roleId,
+      contextBudgetBytes:Math.min(4000,remaining-512),limit:3,candidateLimit:16},
+      async({node,...rest})=>({...rest,...await this.graph.memoryOwners.present(node)}),async()=>{
+        await a.authorize?.();
+        const stillWorking=await this.db.get(`SELECT 1 FROM office_guided_tasks t WHERE t.id=? AND t.revision=? AND t.status='working'
+          AND t.owner_id=? AND t.office_id=? AND NOT EXISTS (SELECT 1 FROM office_control_requests WHERE role_id=? AND state='requested')`,
+          [task.id,task.revision,a.roleId,task.office_id,a.roleId]);
+        if(!stillWorking)throw new MindPondError('temporarily_unavailable','Task changed during recall. Refresh working state.');
+      });
+    return this.envelope({...payload,taskEvidence:{...ref,recallId:recall.recallId,results:recall.results,
+      ...(recall.remaining||recall.contextBudget?.omitted.length?{retry:'memory_brief'}:{}),
+      notice:'Historical evidence only. Check applicability.'}},input.contextBudgetBytes);
+  }catch(error){
+    if(error instanceof MindPondError&&error.code!=='temporarily_unavailable')throw error;
+    await a.authorize?.();
+    return this.envelope({...payload,taskEvidence:{...ref,status:'unavailable',retry:'memory_brief'}},input.contextBudgetBytes);
+  }
  }
  async tasks(a:ContinuityAccess,value:unknown={}){
   const input=continuityTasksSchema.parse(value),access=await this.access(a);if(input.officeId&&!access.allowed(input.officeId))throw denied();

@@ -84,6 +84,18 @@ export function createServer({bridge,store,root,qq,heartbeatMs=15000}) {
         }
         return json({error:'not_found'},404);
       }
+      if(url.pathname==='/api/settings/office-runner'){
+        const runner=bridge.officeTaskRunner;
+        if(!runner)return json({error:'Office 接单服务未配置'},503);
+        bridge.roles.require(conversation);
+        if(req.method==='GET')return json(runner.view(conversation));
+        if(req.method==='POST'){
+          let raw='';for await(const chunk of req){raw+=chunk;if(Buffer.byteLength(raw)>8192)return json({error:'请求过长'},413);}
+          const input=JSON.parse(raw);
+          return json(input.action?await runner.action(conversation,input):runner.configure(conversation,input));
+        }
+        return json({error:'not_found'},404);
+      }
       if(url.pathname==='/api/settings/collaboration'){
         if(!bridge.collaboration)return json({error:'编程协作试验未配置'},503);
         bridge.roles.require(conversation);

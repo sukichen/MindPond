@@ -17,13 +17,17 @@ export const taskRiskSchema=z.object({
   workType:text(80).optional(), level:z.enum(['normal','high']).default('normal'),
   targetVersion:text(160).optional(), requiredChecks:z.array(id).max(MAX_REVIEW_CHECKS).optional()
 }).strict().refine(i=>!i.requiredChecks||new Set(i.requiredChecks).size===i.requiredChecks.length,'Required check IDs must be distinct.');
+export const DELIVERY_CHECK_TEXT_LIMITS={
+  criterion:400, evidence:800, expected:200, observed:240, evidenceVersion:160, receipt:160
+} as const;
 export const evidenceFields={
-  checkId:id.optional(), expected:text(200).optional(), observed:text(240).optional(),
-  evidenceVersion:text(160).optional(), receipt:text(160).optional(), attention:z.boolean().optional(),
+  checkId:id.optional(), expected:text(DELIVERY_CHECK_TEXT_LIMITS.expected).optional(), observed:text(DELIVERY_CHECK_TEXT_LIMITS.observed).optional(),
+  evidenceVersion:text(DELIVERY_CHECK_TEXT_LIMITS.evidenceVersion).optional(), receipt:text(DELIVERY_CHECK_TEXT_LIMITS.receipt).optional(), attention:z.boolean().optional(),
+  activity:z.enum(['inspection','execution']).optional(),
   conclusion:z.enum(['pass','fail','unknown']).optional()
 };
 export const checkSchema=z.object({
-  criterion:text(400),status:z.enum(['verified','not_verified']),evidence:text(800).optional(),
+  criterion:text(DELIVERY_CHECK_TEXT_LIMITS.criterion),status:z.enum(['verified','not_verified']),evidence:text(DELIVERY_CHECK_TEXT_LIMITS.evidence).optional(),
   materialId:id.optional(),artifactId:z.string().uuid().optional(),...evidenceFields
 }).strict();
 export const auditSchema=z.object({
@@ -32,7 +36,7 @@ export const auditSchema=z.object({
     index:z.number().int().min(0).max(MAX_REVIEW_CHECKS-1),
     outcome:z.enum(['confirmed','discrepancy','inconclusive']),
     observed:text(400), method:z.enum(['manual','script']), source:text(240),
-    evidenceVersion:text(160).optional(),materialId:id.optional(),artifactId:z.string().uuid().optional()
+    evidenceVersion:text(160).optional(),materialId:id.optional(),artifactId:z.string().uuid().optional(),activity:evidenceFields.activity
   }).strict()).min(1).max(MAX_REVIEW_CHECKS)
 }).strict().refine(i=>new Set(i.entries.map(e=>e.index)).size===i.entries.length,'Audit check indexes must be distinct.');
 
@@ -168,7 +172,7 @@ export class OfficeRiskReview {
       if(broadened)reasons.push('expanded_after_discrepancy');
       const recent=audits.flatMap(a=>a.entries.filter(e=>e.index===index).map(e=>({by:a.actor,at:a.at,...e}))).at(-1);
       return {index,checkId:check.checkId,criterion:check.criterion.slice(0,120),status:check.status,conclusion:check.conclusion,
-        expected:check.expected,observed:check.observed,receipt:check.receipt,evidenceVersion:check.evidenceVersion,
+        expected:check.expected,observed:check.observed,receipt:check.receipt,evidenceVersion:check.evidenceVersion,activity:check.activity,
         materialId:check.materialId&&references.materials.has(check.materialId)?check.materialId:undefined,
         artifactId:check.artifactId&&references.artifacts.has(check.artifactId)?check.artifactId:undefined,
         evidenceStatus:finding==='confirmed'?'independently_verified':check.materialId&&references.materials.has(check.materialId)||

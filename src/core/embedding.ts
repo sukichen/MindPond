@@ -13,6 +13,7 @@
  * 注意：绝不能返回零向量——它 length>0 会骗过检查入库，污染向量索引。
  */
 
+import {documentWindows} from './semantic-factors.js';
 import {loadLocalTransformers,localInferenceStatus} from './local-inference.js';
 import path from 'node:path';
 import { defaultModelDirectory } from './runtime-paths.js';
@@ -143,9 +144,12 @@ export class EmbeddingService {
     }
   }
 
-  /**
-   * 批量生成向量（不可用的条目返回 null）
-   */
+  async windows(text:string) {
+    if(!(await this.ensureLoaded()))throw Error('embedding_unavailable');
+    return documentWindows(text,(await getPipeline(this.modelName)).tokenizer);
+  }
+
+  /** 批量生成向量（不可用的条目返回 null） */
   async generateBatch(texts: string[]): Promise<(number[] | null)[]> {
     if (texts.length === 0) return [];
 

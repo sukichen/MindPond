@@ -166,5 +166,5 @@ export class Bridge {
       this.store.finish(id,status,active.text,error,first,timings.totalMs);emit({type:'error',id,status,text:error,...(e.desktopNotSent?{notSent:true}:{})});
     }finally{clearTimeout(timer);this.active.delete(conversation);if(!existingTask)this.tasks.end(conversation,taskToken);}
   }
-  async close(){for(const a of this.active.values())a.controller.abort();await this.dependencies?.close();await this.collaboration?.close();await this.hostAdmin?.jobs.close();this.settings?.close();this.attachments?.close();await this.providers?.close();this.roleTools?.close();this.desktop?.close();for(const engine of Object.values(this.engines))engine.close?.();this.memory?.close?.();}
+  async close(){for(const a of this.active.values())a.controller.abort();await this.officeTaskRunner?.close();await this.dependencies?.close();await this.collaboration?.close();await this.hostAdmin?.jobs.close();this.settings?.close();this.attachments?.close();await this.providers?.close();this.roleTools?.close();this.desktop?.close();for(const engine of Object.values(this.engines))engine.close?.();this.memory?.close?.();}
 }

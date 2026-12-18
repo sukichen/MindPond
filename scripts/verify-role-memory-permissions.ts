@@ -53,7 +53,7 @@ try{
  const humanExport=await call('memory_role_action',{targetRoleId:b.roleId,tool:'memory_export',arguments:{limit:50}},'unbound-human');assert.deepEqual(new Set(humanExport.result.memories.map((m:any)=>m.id)),new Set([bMemory.id,bOther.id]));
  for(const node of [aMemory,cMemory,humanMemory,foreignMemory,ownOffice,targetOffice])await rejectTarget(b.roleId,'memory_get',{nodeId:node.id});
  await denied('memory_get',{nodeId:bMemory.id});assert.equal((await call('memory_get',{nodeId:ownOffice.id})).id,ownOffice.id,'default office access is retained');
- for(const tool of ['memory_update','memory_save','memory_delete','memory_organization_claim'])await rejectTarget(b.roleId,tool,{},'scope_denied');
+ for(const tool of ['memory_update','memory_save','memory_delete','memory_organization_claim','memory_organization_review'])await rejectTarget(b.roleId,tool,{},'scope_denied');
  await rejectTarget(b.roleId,'memory_seach',{},'invalid_input');
  for(const tool of ['memory_role_action','memory_action','memory_continuity_task'])await rejectTarget(b.roleId,tool,{},'scope_denied');
  await rejectTarget(foreign.roleId,'memory_get',{nodeId:foreignMemory.id});await rejectTarget(b.roleId,'memory_search',{query:'Sharedtoken',officeId:'target-office'},'invalid_input');
@@ -75,6 +75,11 @@ try{
  const batch={stageId:'shared-stage-key',operations:[{id:'new',kind:'save',input:{content:'A target-owned batch lesson'}},{id:'edit',kind:'update',nodeId:created.id,input:{content:'Revised delegated technique',expectedUpdatedAt:(await target(b.roleId,'memory_get',{nodeId:created.id})).updatedAt,reason:'Synthetic revision'}}]};
  const finished=await target(b.roleId,'memory_finish',batch),finishedRetry=await target(b.roleId,'memory_finish',batch);assert.equal(finished.status,'completed');assert.equal(finishedRetry.status,'completed');assert.deepEqual(finishedRetry.receipts,finished.receipts);
  const orgA=await save('b','organization-a'),orgB=await save('b','organization-b');
+ await rejectTarget(b.roleId,'memory_organization_review',{membershipId:cMembership.id});
+ const review=await target(b.roleId,'memory_organization_review',{membershipId:orgA.memberships[0].id});
+ assert.equal(review.job.focus.mode,'incremental');
+ for(const m of review.job.members)assert.equal((await target(b.roleId,'memory_get',{nodeId:m.memory.id})).owner.id,b.roleId);
+ await target(b.roleId,'memory_organization_release',{jobId:review.job.id});
  const job=await target(b.roleId,'memory_organization_claim',{membershipIds:[orgA.memberships[0].id,orgB.memberships[0].id]});
  const plan={operations:[{kind:'consolidate',membershipIds:job.job.members.map((m:any)=>m.membership.id),content:'Both synthetic organization examples share the same verified procedure.',reason:'Preserve the supported technique'}]};
  assert.equal((await target(b.roleId,'memory_organization_validate',{jobId:job.job.id,plan})).valid,true);

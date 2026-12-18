@@ -1,11 +1,12 @@
 /** Generic source evidence and non-destructive profile support. No model or host filesystem access. */
+import {sourceDates,type SourceDates} from './evidence-context.js';
 import type { Database } from 'sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { domainKey } from './domain.js';
 import type { MemoryDomainRef } from './domain.js';
 import { MindPondError } from './errors.js';
 
-export interface SourceReference {
+export interface SourceReference extends SourceDates {
   uri: string;
   context: string;
   revision: string;
@@ -61,6 +62,7 @@ export function normalizeSources(input: unknown): SourceReference[] {
   if (input === undefined) return [];
   if (!Array.isArray(input) || input.length > 64) throw new Error('sourceRefs must contain at most 64 references');
   const result = input.map(r => ({
+    ...sourceDates(r),
     uri: textField(r?.uri, 'source uri'), context: textField(r?.context, 'source context', 256),
     revision: textField(r?.revision, 'source revision', 256),
     ...(r?.fingerprint !== undefined ? {fingerprint: textField(r.fingerprint,'fingerprint',256)} : {}),
@@ -76,7 +78,7 @@ export function normalizeSources(input: unknown): SourceReference[] {
     if (!prior) { byLocator.set(locator, ref); continue; }
     if (stableJSON(prior) === stableJSON(ref)) continue;
     throw new MindPondError('source_revision_conflict',
-      `sourceRefs[${index}] reuses ${ref.uri} (context=${ref.context}${ref.locator ? `, locator=${ref.locator}` : ''}) with a different revision/fingerprint`,
+      `sourceRefs[${index}] reuses ${ref.uri} (context=${ref.context}${ref.locator ? `, locator=${ref.locator}` : ''}) with conflicting revision, fingerprint or dates`,
       { field: `sourceRefs[${index}]`, retryable: false,
         nextAction: '同一 locator 只能携带一个版本：去除重复项，或作为显式修订提交并说明来源变更' });
   }

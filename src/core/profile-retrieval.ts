@@ -1,6 +1,10 @@
 /** Additive, versioned vector spaces. Legacy vectors remain a rollback target. */
 import {localInferenceStatus,loadOnnxRuntime} from './local-inference.js';
+import type {SemanticModel} from './semantic-index.js';
 import type { Database } from 'sqlite';
+import {GraphSimilarity} from './graph-similarity.js';
+import type {MemoryNode} from './graph-memory.js';
+import {getEmbeddingService} from './embedding.js';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -117,6 +121,22 @@ export class ProfileRetrieval {
     const value=rows.find(row=>row.key==='active_embedding_space')?.value;
     return value?{value,id:rows.find(row=>row.key==='active_embedding_profile')?.value}:undefined;
   }
+  private activeEntry(active:{value:string;id?:string}){
+    const named=active.id?this.configured.get(active.id):undefined;
+    if(named?.spaceKey===active.value)return named;
+    return [...this.configured.values()].find(e=>e.spaceKey===active.value);
+  }
+  private layout?:GraphSimilarity;
+  async layoutHints(nodes:MemoryNode[]){
+    // Read already indexed bodies even during a partial build. Never encode
+    // during a view request or silently mix matching-width model spaces.
+    const active=await this.activeState();
+    const entry=active ? this.activeEntry(active) : this.configured.get(this.config.defaultProfile);
+    this.layout??=new GraphSimilarity(this.db);
+    if(entry?.spaceKey)return this.layout.forWindow(nodes,{profile:entry.profile.id,key:entry.spaceKey,dimensions:entry.profile.dimensions});
+    if((active?.value??this.config.defaultProfile)!=='legacy')return undefined;
+    return this.layout.forWindow(nodes,{profile:'legacy',dimensions:getEmbeddingService().getDimensions()});
+  }
   async catalog(){
     const active=await this.activeState();
     const profiles=[];
@@ -215,14 +235,15 @@ export class ProfileRetrieval {
   async select(explicit?:string){
     if(explicit==='legacy')return {id:'legacy',fallback:false};
     const active=await this.activeState();
-    const id=explicit??(active?.value&&active.value!=='legacy'?([...this.configured.values()].find(e=>e.profile.id===active.id&&e.spaceKey===active.value)??[...this.configured.values()].find(e=>e.spaceKey===active.value))?.profile.id:this.config.defaultProfile);
-    if(!id||id==='legacy')return {id:'legacy',fallback:!!active?.value&&active.value!=='legacy',reason:active?.value&&active.value!=='legacy'?'active_profile_not_configured':undefined};
+    const id=explicit??(active?.value&&active.value!=='legacy'?this.activeEntry(active)?.profile.id:this.config.defaultProfile);
+    if(!id||id==='legacy')return {id:'legacy',fallback:!!active?.value&&active.value!=='legacy',
+      reason:active?.value&&active.value!=='legacy'?'active_profile_not_configured':undefined,requested:active?.id??id};
     const entry=this.entry(id),unavailable=this.inferenceUnavailable();
-    if(unavailable){if(explicit)this.requireInference();return {id:'legacy',fallback:true,reason:unavailable};}
+    if(unavailable){if(explicit)this.requireInference();return {id:'legacy',fallback:true,reason:unavailable,requested:id};}
     const coverage=await this.coverage(entry);
     if(!entry.spaceKey||!coverage.complete){
       if(explicit)throw new MindPondError('temporarily_unavailable','Selected profile is unavailable or has pending vectors',{retryable:true,field:'retrievalProfile',nextAction:'Select legacy or wait for the operator builder',details:{remaining:coverage.remaining}});
-      return {id:'legacy',fallback:true,reason:'profile_build_pending'};
+      return {id:'legacy',fallback:true,reason:'profile_build_pending',requested:id};
     }
     return {id,fallback:false};
   }
@@ -245,8 +266,22 @@ export class ProfileRetrieval {
     if(vectors.length!==1||vectors[0].length!==entry.profile.dimensions||vectors[0].some(x=>!Number.isFinite(x))||!vectors[0].some(x=>x!==0))throw new Error('invalid_query_vector');
     // Algorithm selection never changes the embedding-space identity.
     const indexes=await this.index(entry,algorithm);
-    return {body:indexes.body.search(vectors[0],eligible,limit*4,0.3),anchors:indexes.anchor.search(vectors[0],anchorIds,limit*4,0.3),
+    return {queryVector:vectors[0],body:indexes.body.search(vectors[0],eligible,limit*4,0.3),anchors:indexes.anchor.search(vectors[0],anchorIds,limit*4,0.3),
       algorithm:indexes.body.status(),runtime:this.encoder(entry).status()};
+  }
+  // Reuse the active profile's worker and its document space. Body windows
+  // already live in memory_profile_vectors and must not be duplicated.
+  factorModel(id:string):SemanticModel|undefined{
+    if(id==='legacy')return;
+    const entry=this.entry(id);
+    if(!entry.spaceKey)return;
+    return {space:'profile1:'+entry.spaceKey,dimensions:entry.profile.dimensions,chinese:false,
+      service:{generateEmbedding:async text=>(await this.encode(entry,text,'document')).vectors[0]}};
+  }
+  async activeFactorModel(){
+    // While a configured profile is incomplete the live query path uses
+    // legacy vectors. Keep its full-text windows available during fallback.
+    return this.factorModel((await this.select()).id);
   }
   async ownerIds(id:string){
     const entry=this.entry(id);
@@ -287,10 +322,18 @@ export class ProfileRetrieval {
     if(this.inferenceUnavailable())return [];
     const active=await this.activeState();
     const entries=this.config.buildOnStartup?[...this.configured.values()]:[];
-    const selected=active?.value&&active.value!=='legacy'?([...this.configured.values()].find(e=>e.profile.id===active.id&&e.spaceKey===active.value)??[...this.configured.values()].find(e=>e.spaceKey===active.value)):undefined;
+    const selected=active?.value&&active.value!=='legacy'?this.activeEntry(active):undefined;
     if(selected)entries.unshift(selected);
     const spaces=new Set<string>();
     return entries.filter(entry=>{const key=entry.spaceKey??entry.profile.id;if(spaces.has(key))return false;spaces.add(key);return true;}).map(entry=>entry.profile.id);
   }
-  async close(){this.stopped=true;await this.reranker?.encoder.close();this.reranker=undefined;await Promise.all([...this.configured.values()].map(e=>e.encoder?.close()));await Promise.allSettled([...this.builds.values(),this.inferenceTail]);this.indexes.clear();}
+  async close(){
+    this.stopped=true;
+    // Do not terminate the native worker while a background vector is in flight.
+    await Promise.allSettled([...this.builds.values(),this.inferenceTail]);
+    await this.reranker?.encoder.close();
+    this.reranker=undefined;
+    await Promise.all([...this.configured.values()].map(e=>e.encoder?.close()));
+    this.indexes.clear();
+  }
 }

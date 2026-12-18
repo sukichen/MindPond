@@ -110,3 +110,10 @@ test('permission or identity failure clears cached personal evidence instead of 
   memory.transport.call=(name,args)=>{if(name==='memory_brief')throw Object.assign(Error('scope denied'),{code:'scope_denied'});return call(name,args);};
   const result=await memory.prepare('qq:c2c:owner','我之前的项目约定是什么');assert.equal(result.status,'not_authorized');assert.equal(JSON.parse(result.context).records.length,0);assert.equal(memory.profile,null);
 });
+
+test('a memory excerpt stays explicitly partial when included in agent evidence',()=>{
+  const e=memoryEvidence(null,{results:[{id:'a',partial:true,excerpt:'EQUEUE731',basis:'literal',read:{tool:'memory_get',arguments:{nodeId:'a'}}}]},'recalled');
+  const [record]=JSON.parse(e.context).records;
+  assert.equal(record.partial,true);assert.equal(record.content,undefined);
+  assert.equal(record.excerpt,'EQUEUE731');assert.equal(record.read.arguments.nodeId,'a');
+});

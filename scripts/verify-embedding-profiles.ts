@@ -81,6 +81,34 @@ try{
  const incompatible=new GraphMemory('.',{dbPath:path.join(dir,'fixture.db'),retrieval:{profiles:[{profile}]},retrievalDependencies:{artifactDigest:async()=> 'different-installed-artifact',encoder}});
  await incompatible.init();try{await assert.rejects(incompatible.search({query:'Public',retrievalProfile:'fixture'}),/pending vectors/);const fallback=await incompatible.search({query:'Public',sessionId:'scope-a'});assert.equal(fallback.retrieval?.profile?.selected,'legacy');assert.equal(fallback.retrieval?.profile?.fallbackReason,'active_profile_not_configured');}finally{await incompatible.close();}
  console.log('PASS shared DB activation survives another process; different artifact cannot reuse the same-width index');
+ const sibling=await graph.saveMemory('Public related constraint',{sessionId:'scope-a',memberships:[{spaceId:'project',memoryType:'fact'}]});
+ await graph.buildRetrievalProfile('same-model-gpu',64);
+ const beforeLayout=roles.length;
+ const window=()=>graph.getFullGraph(50,undefined,{spaceId:'project',semanticLayout:true,associationsOnly:true});
+ const withVectors=await window();
+ const direct=await graph.getFullGraph(50,undefined,{spaceId:'project',associationsOnly:true});
+ assert.equal(roles.length,beforeLayout,'layout never calls the encoder');
+ assert.equal(direct.similarity,undefined);
+ assert.deepEqual(withVectors.edges,direct.edges,'similarity does not create durable associations');
+ assert.equal(withVectors.similarity?.profile,'same-model-gpu');
+ assert.equal(withVectors.similarity?.vectorCount,4);
+ assert.equal(withVectors.similarity?.pairs.length,1,'exclude foreign session and orthogonal vectors');
+ const [i,j,score]=withVectors.similarity!.pairs[0];
+ assert.deepEqual(new Set([withVectors.nodes[i].id,withVectors.nodes[j].id]),new Set([a.id,sibling.id]));
+ assert.equal(score,1);
+ assert(!withVectors.nodes.some(node=>node.embedding.length));
+ const key=(await graph.retrievalProfiles()).profiles.find((p:any)=>p.id==='fixture')!.spaceKey;
+ await db.run("UPDATE memory_profile_vectors SET version='stale' WHERE space_key=? AND owner_id=?",[key,sibling.id]);
+ assert.equal((await window()).similarity?.vectorCount,3,'stale chunk invalidates the cached result');
+ await db.run("UPDATE memory_profile_vectors SET version='0',embedding=? WHERE space_key=? AND owner_id=?",[Buffer.alloc(12),key,sibling.id]);
+ assert.equal((await window()).similarity?.pairs.length,0,'zero vectors do not position nodes');
+ await db.run("UPDATE memory_profile_vectors SET embedding=? WHERE space_key=? AND owner_id=?",[Buffer.from(new Float32Array([1,0,0]).buffer),key,sibling.id]);
+ await db.run("INSERT INTO memory_profile_vectors VALUES (?,'body',?,?,1,'0',?)",[key,sibling.id,sibling.id,Buffer.from(new Float32Array([0,1,0]).buffer)]);
+ const chunked=await window();
+ assert.equal(chunked.similarity?.pairs.length,2);
+ assert(chunked.similarity?.pairs.every(([, ,s])=>s===.7071),'normalize the mean across document chunks');
+ assert.equal((await graph.getFullGraph(50,undefined,{keyword:'related constraint',semanticLayout:true})).similarity?.pairs.length,0,'out-of-window memories cannot influence the layout');
+ console.log('PASS graph vectors: version, profile, chunking, no encoding, scoped positions and no new edges');
  const aliasHits=await graph.search({query:'Public',sessionId:'scope-a'});assert.equal(aliasHits.retrieval?.profile?.selected,'same-model-gpu');
  await graph.activateRetrievalProfile('legacy');assert.equal((await graph.retrievalProfiles()).activeProfile,'legacy');
  const plain=await graph.recall({query:'Public',sessionId:'scope-a',reranker:'fixture-rank',limit:20,maxDepth:0,contextBudgetBytes:20000});
@@ -93,6 +121,23 @@ try{
  console.log('PASS optional reranking preserves candidate IDs, original ripple scores and domain boundaries with byte-budget assembly');
  assert(await graph.getNodeById(a.id,{trackAccess:false}));
  console.log('PASS model-space identity, bounded build/activation, anchor recall, session boundary, dirty-default fallback, edit CAS and legacy rollback');
+ // Simulate shutdown while the background index has submitted a native call.
+ const lifecycle:string[]=[];
+ const service=(graph as any).profileRetrieval;
+ const current=service.factorModel('fixture');
+ let ready!:()=>void,finish!:()=>void;
+ const pending=new Promise<void>(resolve=>ready=resolve);
+ const gate=new Promise<void>(resolve=>finish=resolve);
+ const instance=service.encoder(service.entry('fixture'));
+ instance.encode=async()=>{ready();await gate;lifecycle.push('finished');return {vectors:[[1,0,0]]};};
+ instance.close=async()=>{lifecycle.push('closed');};
+ const inference=current.service.generateEmbedding('pending factor');
+ await pending;
+ const closing=service.close();
+ await new Promise(resolve=>setImmediate(resolve));
+ finish();await Promise.all([closing,inference]);
+ assert.deepEqual(lifecycle,['finished','closed']);
+ console.log('PASS shutdown drains in-flight background profile inference before worker termination');
 }finally{release?.();await graph.close();legacy.generateEmbedding=original;}
 
 const vectors=Array.from({length:200},(_,id)=>({id:String(id),ownerId:id<100?'allowed-'+id:'foreign-'+id,vector:[Math.sin(id+1),Math.cos(id+1),id/200]}));

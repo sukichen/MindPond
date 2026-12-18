@@ -11,6 +11,11 @@ for(const [id,value] of Object.entries({query:'first query',searchLimit:'10',sea
 const requests=[],state={selected:new Map()};let exported,apiCalls=0;
 const context=vm.createContext({$:element,state,assignmentSelection:new Map(),memoryOffices:[{id:"room",title:"Room"}],memoryRoles:[{id:'role-a',name:'Role A',state:'active'},{id:'role-b',name:'Role B',state:'active'}],performance:{now:()=>1},api:()=>new Promise((resolve,reject)=>requests.push({resolve,reject})),empty:(title,note)=>({title,note}),text:()=>({append(){}}),button:()=>({}),document:{querySelectorAll:()=>[]},console});
 vm.runInContext(source.slice(source.indexOf('function memoryRoleName('),source.indexOf('function memoryConnectionStatus(')),context);
+vm.runInContext(source.slice(source.indexOf('const relationLabels ='),source.indexOf('function evidenceView(')),context);
+assert.equal(context.relationLabel({relation:'supersedes',direction:'incoming'}),'对方替代了本条');
+assert.equal(context.relationLabel({relation:'supersedes',direction:'incoming'},true),'本条替代了对方');
+assert.equal(context.relationLabel({relation:'contradicts',direction:'mutual'},true),'两条记忆存在冲突');
+assert.match(context.sourceLabel({context:'repo',revision:'1',observedAt:'2024-01-01',effectiveFrom:'2024-01-03'}),/观察于 2024-01-01.*自 2024-01-03 生效/);
 const originalRoles=context.memoryRoles;
 context.memoryRoles=[{id:'12345678-a',name:'张三',connectorName:'Codex',memoryCount:2},{id:'12345678-b',name:'张三',memoryCount:0},{id:'unique',name:'李四'}];
 const duplicateLabels=context.memoryRoles.slice(0,2).map(r=>context.memoryRoleName(r));
@@ -25,6 +30,26 @@ const response={results:[],recallId:'fixture'};requests[1].resolve(response);awa
 requests[0].resolve(response);await first;assert.equal(element('searchSummary').textContent,applied,'late first result must not overwrite current scope');assert.equal(state.search.request.ownerRoleId,'role-b');
 const clear=source.slice(source.indexOf('function clearAssignmentSelection()'),source.indexOf("on('assignSelected'"));vm.runInContext(clear,context);
 element('query').value='obsolete';const pending=context.invoke();element('searchOwner').value='role-a';element('searchOwner').onchange();requests[2].reject(Error('old request failed'));await pending;assert.equal(state.search,null);assert.match(element('searchSummary').textContent,/尚未搜索/);
+{
+  const originalApi=context.api;
+  const calls=[];
+  context.button=(label,action)=>({label,action});
+  context.document.createElement=()=>({append(){}});
+  context.card=()=>({append(){}});
+  context.api=async(url,body)=>{
+    calls.push(body);
+    return {results:[{id:String(calls.length),depth:0,content:'full '+calls.length,score:1}],nextCursor:body.cursor?null:'opaque',remaining:body.cursor?0:1};
+  };
+  await context.invoke();
+  const more=element('searchResults').children.at(-1);
+  assert.match(more.label,/加载更多完整记忆/);
+  await more.action();
+  assert.equal(calls[1].cursor,'opaque');
+  assert.equal(calls[0].ownerRoleId,calls[1].ownerRoleId);
+  assert.equal(element('searchResults').children.length,2);
+  assert.equal(state.search.continuations[0].results[0].content,'full 2');
+  context.api=originalApi;
+}
 context.URLSearchParams=URLSearchParams;context.scope=()=>({});context.selectionChanged=()=>{};state.page=0;
 const library=source.slice(source.indexOf('async function loadLibrary()'),source.indexOf('\nasync function openMemory('));vm.runInContext('let libraryRevision=0;'+library+'\nglobalThis.library=loadLibrary;',context);
 const queries=[];context.api=url=>new Promise(resolve=>queries.push({url,resolve}));element('libraryOwner').value='role-a';const listA=context.library();element('libraryOwner').value='role-b';const listB=context.library();queries[1].resolve({nodes:[],total:0});await listB;queries[0].resolve({nodes:[],total:0});await listA;assert.match(element('librarySummary').textContent,/Role B/);assert.equal(new URL('http://fixture/'+queries[1].url).searchParams.get('ownerRoleId'),'role-b');assert.equal(new URL('http://fixture/'+queries[1].url).searchParams.get('domains'),null,'Browser sends the selected owner; only the server resolves its namespace');
@@ -100,3 +125,18 @@ context.scope=()=>({spaceId:'fixture',memoryType:'fact'});context.notice=()=>{};
 context.api=()=>new Promise(resolve=>completeClaim=resolve);const claiming=context.claim();assert(state.claiming);assert(element('orgOwner').disabled);
 await assert.rejects(context.claim(),/当前领取/);completeClaim({job:null});await claiming;assert(!state.claiming);assert(!element('orgOwner').disabled);
 console.log('PASS organization owner changes/deletion fence delayed lists and details; pending claims cannot overlap or change owner');
+
+{
+  const select={value:'',add(){},replaceChildren(){}};
+  const fields={opKind:{value:'associate'},orgRelation:select,orgWeight:{value:'0.7'},orgReason:{value:'updated'},orgContext:{value:'v2'},profileTarget:{value:''}};
+  const task={job:{members:['a','b','c'].map(id=>({membership:{id}}))}};
+  const local=vm.createContext({$:id=>fields[id],state:{task},chosen:()=>['a','c']});
+  vm.runInContext(source.slice(source.indexOf('const relationLabels ='),source.indexOf('function relationLabel(')),local);
+  vm.runInContext(source.slice(source.indexOf('function sourceRelation('),source.indexOf('async function showProfile(')),local);
+  select.value='updates:reverse';
+  const op=local.humanPlan().operations[0];
+  assert.equal(op.relation,'updates');
+  assert.equal(op.membershipIds.join(','),'c,a');
+  assert.equal(local.sourceRelation(task,op.membershipIds,op.relation),'来源 3 更新了 来源 1');
+  console.log('PASS organization relation direction agrees with the preview and the proposal.');
+}

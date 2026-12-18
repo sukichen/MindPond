@@ -167,7 +167,7 @@
     body.replaceChildren();
     if (dialog.open) dialog.close();
   }
-  function showConnectionConfig({text,filename}, place, hasCredential) {
+  function showConnectionConfig({text,filename,diagnostic=false}, place, hasCredential) {
     clearConnectionConfig();
     const epoch = state.authEpoch;
     const dialog = el('officeConnectionConfig');
@@ -177,28 +177,29 @@
     field.readOnly = true;
     field.rows = 12;
     field.spellcheck = false;
-    field.setAttribute('aria-label', 'MCP 配置内容');
+    field.setAttribute('aria-label', diagnostic?'聊天诊断指令':'MCP 配置内容');
     const status = make('p');
     status.setAttribute('role', 'status');
-    const copy = button('复制配置', async () => {
+    const copy = button(diagnostic?'复制指令':'复制配置', async () => {
       if (!state.logged || state.authEpoch !== epoch || !dialog.open || !field.isConnected) return;
       try {
         await navigator.clipboard.writeText(field.value);
-        if (field.isConnected) status.textContent = '已复制配置。';
+        if (field.isConnected) status.textContent = diagnostic?'已复制指令。':'已复制配置。';
       } catch {
         if (!field.isConnected) return;
         field.focus();
         field.select();
-        status.textContent = '已选中配置，请按 Ctrl+C 或 ⌘C 复制。';
+        status.textContent = '已选中内容，请按 Ctrl+C 或 ⌘C 复制。';
       }
     });
     const actions = make('div');
     actions.className = 'office-dialog-actions';
-    actions.append(copy,button('下载配置', () => {
+    actions.append(copy,button(diagnostic?'下载指令':'下载配置', () => {
       if (state.logged && state.authEpoch === epoch && dialog.open && field.isConnected) download(field.value,filename);
     }));
-    el('officeConnectionConfigTitle').textContent = hasCredential ? '完整 MCP 配置' : 'MCP 配置模板';
-    body.append(
+    el('officeConnectionConfigTitle').textContent = diagnostic?'聊天诊断指令':hasCredential?'完整 MCP 配置':'MCP 配置模板';
+    if(diagnostic)body.append(make('p','复制到 '+place+'，然后在连接诊断查看回执。指令有效 15 分钟。'),field,actions,status);
+    else body.append(
       make('p','将 Office 和 Memory 两项合并到 '+place+'，然后重新连接宿主。'),
       make('p',hasCredential
         ? '此配置含访问凭据，仅在本次签发后显示。请私下保管。'
@@ -251,6 +252,24 @@
       if (details.dataset.configurationStale || mode.value !== selectedMode) throw Error('请先读取当前配置。');
       showConnectionConfig({text:cfg.text,filename:configFilename}, cfg.place, false);
     }));
+    if(agent.host==='codex'){
+      const presets=make('details'),profile=make('select');
+      for(const [value,title] of [['inspection','仅查看任务与身份'],['reviewer','只读工作区审查 · 可领取、发布证据和交付'],['supervisor','任务主管 · 可派单与验收']]){
+        const option=make('option',title);option.value=value;profile.append(option);
+      }
+      const preview=button('预览逐工具审批配置',()=>run(async()=>{
+        const epoch=state.authEpoch,selectedProfile=profile.value;
+        if(issuingConnectionConfig||el('officeConnectionConfig').open||details.dataset.configurationStale||mode.value!==selectedMode)return;
+        const template=await api('connection-template',{agentId:agent.id,identityMode:selectedMode,approvalProfile:selectedProfile});
+        if(epoch!==state.authEpoch||!state.logged||!details.isConnected||issuingConnectionConfig||el('officeConnectionConfig').open||
+          details.dataset.configurationStale||mode.value!==selectedMode||profile.value!==selectedProfile)return;
+        showConnectionConfig({text:template.text,filename:configFilename},cfg.place,false);
+      },preview));
+      presets.append(make('summary','Codex 非交互用法'),label('工具范围',profile),
+        make('p','模板预授权明确列出的 MCP 工具。文件系统权限由 Codex 沙箱控制。领取、提交、派单和验收仍须符合角色权限。'),
+        preview);
+      details.append(presets);
+    }
     const advanced=make('details');advanced.append(make('summary','高级：环境变量模板与访问范围'),make('p','连接编号：'+agent.id+' · 账户：'+agent.principal),make('p',cfg.place),make('pre',cfg.text),make('p','上面的模板使用环境变量 '+cfg.env+'；完整配置下载会直接包含凭据。请私下保存配置，不要发给模型或提交仓库。'));
     for(const warning of cfg.warnings)advanced.append(make('p',warning));
     for(const filename of Object.keys(cfg.files??{}))advanced.append(make('p','逐聊天模式：将上方下载的插件保存到项目 '+filename+'，或用户配置目录 plugins/。'));
@@ -455,7 +474,7 @@
   }
   function renderDiagnostics(){
     const box=el('officeDiagnostics');box.replaceChildren(make('h3','连接诊断'));
-    box.append(make('p','这里只展示服务端观测证据。宿主正在运行、实际调用期限和跨机器可达性，需要在对应宿主验证。'));
+    box.append(make('p','选择实际处理任务的角色，在绑定的聊天运行诊断。分别检查 Office、Memory、交付预检和任务更新工具。'));
     if(!state.data.settings.mcpUrl)box.append(make('p','尚未保存中心 MCP 地址。'));
     for(const agent of state.data.agents){
       const roleList=(state.data.characters?.roles??[]).filter(r=>r.connection?.connectorId===agent.id);
@@ -464,6 +483,46 @@
       row.append(make('strong',agent.name),make('p',`接入：${states[agent.state]??agent.state} · 当前绑定角色 ${agent.roleCount??roleList.length} 个`),make('p',agent.last_seen?'最近握手：'+new Date(agent.last_seen).toLocaleString():'尚未观察到握手'),make('p',agent.discovered_at?'工具发现：'+new Date(agent.discovered_at).toLocaleString():'尚未观察到协作工具发现'));
       row.append(make('p',policy?.ambiguous?'此宿主有多份独立凭据，各自保留身份与权限；快捷签发已停用。':policy?`协作连接策略已读取；办公室限制：${policy.assignmentIds===null?'未额外限制':policy.assignmentIds.length+' 个工位'}。角色记忆通过独立 Memory 连接访问。`:state.data.credentialPolicyError?'凭据策略读取失败，请检查私有配置权限。':'此 Web 进程未发现对应凭据策略；不据此推断 MCP 进程未配置。'));
       for(const report of (state.data.hostReports??[]).filter(h=>roleList.some(r=>r.id===h.role_id&&r.binding_id===h.binding_id))){const p=JSON.parse(report.payload);row.append(make('p',`宿主自检：${p.client} · 角色 ${roleList.find(r=>r.id===report.role_id)?.name??report.role_id} · 服务端实等 ${(p.measuredWaitMs/1000).toFixed(1)} 秒 · ${p.clientReceived?'宿主已确认收到结果':'尚未确认收到结果'} · ${Date.now()-report.observed_at>120000?'当前运行未知':'最近有通信证据'}`));}
+      const roles=roleList.filter(role=>role.connection?.bindingId&&role.state==='active');
+      const stages=[['office','Office 身份'],['memory','Memory 身份'],['tasks','任务读取 / 交付预检'],['task_updates','任务更新工具（领取、提交）']];
+      const reports={approval_blocked:'宿主报告 · 审批阻拦',tool_missing:'宿主报告 · 工具不可用',call_failed:'宿主报告 · 调用失败'};
+      for(const role of roles){
+        const check=(state.data.modelChecks??[]).find(entry=>entry.roleId===role.id&&entry.bindingId===role.connection.bindingId);
+        const line=make('div');line.className='office-item';
+        line.append(make('strong',role.name));
+        if(check){
+          for(const [stage,label] of stages){
+            const result=check.checks[stage];
+            const outcome=result?.outcome==='observed'
+              ?'已收到回执'+(result.taskStatus?' · '+({queued:'待领取',working:'进行中',review:'待验收',blocked:'遇到阻塞',done:'已完成',cancelled:'已取消'}[result.taskStatus]??result.taskStatus):
+                result.queuedCount!=null?' · 本页 '+result.queuedCount+' 项待领取':'')
+              :reports[result?.outcome]??(['tasks','task_updates'].includes(stage)&&!check.officeId?'角色暂无可选办公室':check.expired?'诊断已到期':'等待回执');
+            line.append(make('p',label+' · '+outcome));
+            if(stage==='memory'&&result?.retrieval){const r=result.retrieval;line.append(make('small',
+              '检索配置 '+r.requestedProfile+' · '+(r.fallbackReason??r.vector)+' · 文本检索可用'));}
+          }
+        }
+        const offices=(state.data.offices??[]).filter(office=>office.state==='active');
+        const scope=make('select');scope.setAttribute('aria-label',role.name+'的诊断办公室');
+        const automatic=make('option','自动选择角色的办公室');automatic.value='';scope.append(automatic);
+        for(const office of offices){const item=make('option',office.title);item.value=office.id;scope.append(item);}
+        const actions=make('div');actions.className='office-toolbar';
+        actions.append(scope,button(check?'重新生成聊天诊断':'生成聊天诊断',async()=>{
+          const epoch=state.authEpoch;
+          const {diagnosticId,officeId}=await api('model-check',{roleId:role.id,...(scope.value?{officeId:scope.value}:{})});
+          if(epoch!==state.authEpoch||!state.logged)return;
+          const text=[
+            '请从当前角色聊天逐项调用。任务工具均用 list，只检查这个聊天的工具是否可调用，不领取、不提交。',
+            '1. Office role_sync '+JSON.stringify({includeGuidance:false,diagnosticId}),
+            '2. Memory memory_identity '+JSON.stringify({diagnosticId})+'；核对两边的 pondId、roleId、bindingId 和聊天 ID。',
+            officeId?'3. Office office_guided_task_read '+JSON.stringify({action:'list',officeId,diagnosticId,limit:1})+'（交付预检使用同一工具）':'3. 本次无指定办公室，跳过任务工具检查。',
+            ...(officeId?['4. Office office_guided_task '+JSON.stringify({action:'list',officeId,diagnosticId,limit:1})+'（领取、提交使用同一工具）']:[]),
+            '遇到审批阻拦、工具不可用或调用失败时，用 office_model_check 上报 {diagnosticId,stage,outcome}，stage 填 office、memory、tasks 或 task_updates，outcome 填 approval_blocked、tool_missing 或 call_failed。无法调用上报工具时直接告诉用户。'
+          ].join('\n');
+          showConnectionConfig({text,filename:'mindpond-model-check.txt',diagnostic:true},role.name+'绑定的聊天',false);
+        }));
+        line.append(actions);row.append(line);
+      }
       row.append(button('下载宿主自检指引',()=>download('在需要验证的聊天中调用 office_host action=probe，waitMs=300000。收到 probeId 后调用 action=confirm、probeId 和 clientRoundTripMs。或在该宿主环境使用 mindpond-office-doctor --url <MCP地址> --token-env <秘密环境变量名> --session <原会话标识> --long-wait。不要把凭据发到聊天。不同客户端须分别实测。',agent.id+'-doctor.txt')));
       for(const warning of state.data.connectionTemplates?.[agent.id]?.warnings??[])row.append(make('p',warning));
       box.append(row);
@@ -622,9 +681,9 @@
     const dialog=el('officeRoleConnection'),body=el('officeRoleConnectionBody');body.replaceChildren(make('p','读取可用聊天…'));
     dialog.showModal();
     try{
-      const data=await api('role/state',{directoryThrough:state.directoryThrough});
+      const [data,role]=await Promise.all([api('role/state',{directoryThrough:state.directoryThrough}),api('role/profile',{roleId:record.id})]);
       if(generation!==roleConnectionGeneration||epoch!==state.authEpoch||!state.logged||!dialog.open)return;
-      const role=data.roles.find(r=>r.id===record.id&&r.state==='active');if(!role)throw Error('角色已变化，请刷新角色目录。');
+      if(role.state!=='active')throw Error('角色已变化，请刷新角色目录。');
       body.replaceChildren(make('h3',role.name),make('p','当前连接：'+roleConnectionLabel(role)),make('p','当前账户：'+role.principal+'。'+(role.cloneState==='active'?'分身可以选择其他账户下的聊天。':'目标宿主连接须登记在同一账户下。')),make('p','先在目标连接调用 role_sync，再核对宿主名称及身份范围。逐聊天模式还需核对真实聊天 ID。'));
       const select=document.createElement('select'),targetInfo=make('div');select.append(new Option('请选择目标连接或聊天',''));
       const requests=[...(data.chats??[]).map(r=>({...r,targetId:r.runtime_id})),...(data.connections??[]).filter(r=>!(data.chats??[]).some(c=>c.runtime_id===r.runtime_id)).map(r=>({...r,targetId:r.id,requestId:r.id}))].filter(r=>role.cloneState==='active'||r.principal===role.principal);
@@ -1832,7 +1891,8 @@
           if (changedRooms) renderRoomChoices();
           if(JSON.stringify(data.projects)!==JSON.stringify(owner?.projects)||JSON.stringify(data.directory?.projects)!==JSON.stringify(owner?.directory?.projects)||JSON.stringify(data.choices?.agents)!==JSON.stringify(owner?.choices?.agents))renderProjects();
           await updateOffice();
-          if(state.appView==='officeSetup')renderDiagnostics();
+          if(state.appView==='officeSetup'&&(changed||changedRooms||['hostReports','modelChecks','settings','agents'].some(key=>
+            JSON.stringify(data[key])!==JSON.stringify(owner?.[key]))))renderDiagnostics();
           if (state.pollFailed) {
             notice('观察连接已恢复。历史记录已继续同步。');
             state.pollFailed = false;state.pollFailures=0;
@@ -1973,7 +2033,11 @@
   window.addEventListener('pageshow', event => {if(event.persisted && state.logged){startObserver();schedule(0);}});
   if(window.MindPondOfficeCollaboration?.mount){const mounted=window.MindPondOfficeCollaboration.mount({getState:()=>state,api,run,showDetail,showMaterial,setRoomTab,notice,confirmAction,download,fitScene});Object.assign(window.MindPondOfficeCollaboration,mounted);}
   if(window.MindPondOfficeRules?.mount)Object.assign(window.MindPondOfficeRules,window.MindPondOfficeRules.mount({getState:()=>state,api,notice,confirmAction}));
-  if(window.MindPondOfficeGuidedTasks?.mount)Object.assign(window.MindPondOfficeGuidedTasks,window.MindPondOfficeGuidedTasks.mount({getState:()=>state,api,run,setRoomTab,notice,memberForSeat:characterForSeat,confirmAction,showMaterial,showSeatArchive,showRecord}));
+  if(window.MindPondOfficeGuidedTasks?.mount)Object.assign(window.MindPondOfficeGuidedTasks,window.MindPondOfficeGuidedTasks.mount({getState:()=>state,api,run,setRoomTab,notice,memberForSeat:characterForSeat,confirmAction,showMaterial,showSeatArchive,showRecord,download,openRole:async id=>{
+    const epoch=state.authEpoch,generation=state.generation;
+    const role=await api('role/profile',{roleId:id});
+    if(state.logged&&epoch===state.authEpoch&&generation===state.generation)return openRoleInspector(role);
+  }}));
   if(window.MindPondOfficeResources?.mount)Object.assign(window.MindPondOfficeResources,window.MindPondOfficeResources.mount({getState:()=>state,api,run,setRoomTab,notice,confirmAction,download}));
   if(window.MindPondOfficeOperations?.mount)Object.assign(window.MindPondOfficeOperations,window.MindPondOfficeOperations.mount({getState:()=>state,api,run,showDetail,notice,confirmAction,download,openOffice,refreshOffice:()=>loadMail({refresh:true})}));
   syncAppRoute();
