@@ -8,6 +8,11 @@ import { reservePrivateBackup } from './sqlite-files.js';
 
 const logger = createModuleLogger('graph-memory');
 
+async function columns(db: Database, table: 'nodes' | 'nodes_zh' | 'organization_jobs' | 'edges' | 'memory_action_log') {
+  const rows = await db.all<{name: string}[]>(`PRAGMA table_info(${table})`);
+  return new Set(rows.map(row => row.name));
+}
+
 /** Ordered migrations. The caller holds the connection's writer lock.
  * Install the domain backup before any legacy data is rewritten. */
 export async function initializeGraphSchema(
@@ -29,6 +34,7 @@ export async function initializeGraphSchema(
       layer TEXT NOT NULL DEFAULT 'L1' CHECK(layer IN ('L0','L1','L2','L3')),
       content TEXT NOT NULL,
       embedding BLOB,
+      embedding_profile TEXT,
       importance INTEGER NOT NULL DEFAULT 5,
       tags TEXT NOT NULL DEFAULT '[]',
       verified INTEGER DEFAULT 0,
@@ -64,7 +70,13 @@ export async function initializeGraphSchema(
       to_id TEXT,
       label TEXT,
       weight REAL,
-      reason TEXT
+      reason TEXT,
+      domain_kind TEXT,
+      domain_id TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS nodes_zh (
+      id TEXT PRIMARY KEY, embedding BLOB NOT NULL, embedding_profile TEXT
     );
 
     -- G5: host adoption feedback. Results are deliberately stored as ids and
@@ -298,73 +310,6 @@ export async function initializeGraphSchema(
     );
   `);
 
-  // Ensure memory_action_log exists for pre-existing databases (idempotent migration)
-  try {
-    await db.exec(`CREATE TABLE IF NOT EXISTS memory_action_log (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      ts INTEGER NOT NULL,
-      action TEXT NOT NULL,
-      node_id TEXT,
-      edge_id TEXT,
-      from_id TEXT,
-      to_id TEXT,
-      label TEXT,
-      weight REAL,
-      reason TEXT
-    );`);
-  } catch { /* table already exists */ }
-
-  // O04/T17: action-log scope isolation — record which domain each entry
-  // belongs to so bounded readers can never see other scopes' content or
-  // reasons. Legacy rows (NULL domain) stay operator-only.
-  try {
-    const logCols = await db.all(`PRAGMA table_info(memory_action_log)`) as Array<{ name: string }>;
-    if (!logCols.some(c => c.name === 'domain_kind')) await db.exec('ALTER TABLE memory_action_log ADD COLUMN domain_kind TEXT');
-    if (!logCols.some(c => c.name === 'domain_id')) await db.exec('ALTER TABLE memory_action_log ADD COLUMN domain_id TEXT');
-  } catch (e) {
-    logger.warn('[GraphMemory] action-log domain migration failed', { error: getErrorMessage(e) });
-  }
-  await db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_action_log_ts ON memory_action_log(ts DESC);
-    CREATE INDEX IF NOT EXISTS idx_action_log_node_id ON memory_action_log(node_id,id DESC);
-    CREATE INDEX IF NOT EXISTS idx_action_log_action_id ON memory_action_log(action,id DESC);
-    CREATE TRIGGER IF NOT EXISTS attribute_memory_action AFTER INSERT ON memory_action_log
-    WHEN NEW.domain_kind IS NULL AND COALESCE(NEW.node_id,NEW.from_id,NEW.to_id) IS NOT NULL
-    BEGIN
-      UPDATE memory_action_log SET
-        domain_kind=(SELECT domain_kind FROM nodes WHERE id=COALESCE(NEW.node_id,NEW.from_id,NEW.to_id)),
-        domain_id=(SELECT domain_id FROM nodes WHERE id=COALESCE(NEW.node_id,NEW.from_id,NEW.to_id))
-      WHERE id=NEW.id;
-    END;
-  `);
-
-  // Migration: add layer column if missing (pre-v3 databases).
-  // MUST run before the indexes below — idx_nodes_layer references the
-  // layer column, and on pre-v3 databases CREATE INDEX would fail with
-  // SQLITE_ERROR "no such column: layer" and kill init().
-  let hasLayer = false;
-  try {
-    const cols = await db.all(`PRAGMA table_info(nodes)`);
-    hasLayer = (cols as Array<{ name: string }>).some(c => c.name === 'layer');
-    if (!hasLayer) {
-      await db.exec(`ALTER TABLE nodes ADD COLUMN layer TEXT NOT NULL DEFAULT 'L1' CHECK(layer IN ('L0','L1','L2','L3'))`);
-      hasLayer = true;
-      logger.info('[GraphMemory] migrated: added layer column');
-    }
-  } catch (e) {
-    logger.warn('[GraphMemory] layer migration check failed', { error: getErrorMessage(e) });
-  }
-
-  // Add supersession metadata to existing ponds without rewriting data.
-  try {
-    const cols = await db.all(`PRAGMA table_info(nodes)`);
-    if (!(cols as Array<{ name: string }>).some(c => c.name === 'superseded_by')) {
-      await db.exec(`ALTER TABLE nodes ADD COLUMN superseded_by TEXT`);
-    }
-  } catch (e) {
-    logger.warn('[GraphMemory] superseded_by migration failed', { error: getErrorMessage(e) });
-  }
-
   // Domain migration v5 — strictly one-time, transactional, and restorable
   // (roadmap M01; drift reproduced in B02.c).  The legacy backfill used to
   // re-run on every init() and rewrote explicit personal/default rows that
@@ -377,9 +322,8 @@ export async function initializeGraphSchema(
   try {
     const versionRow = await db.get<{ user_version: number }>('PRAGMA user_version');
     if ((versionRow?.user_version ?? 0) < DOMAIN_SCHEMA_VERSION) {
-      const preCols = await db.all(`PRAGMA table_info(nodes)`);
-      const needsLegacyUpgrade = !(preCols as Array<{ name: string }>).some(c => c.name === 'domain_kind')
-        || !(preCols as Array<{ name: string }>).some(c => c.name === 'domain_id');
+      const preCols = await columns(db, 'nodes');
+      const needsLegacyUpgrade = !preCols.has('domain_kind') || !preCols.has('domain_id');
       if (needsLegacyUpgrade) {
         // Restorable snapshot BEFORE any DDL.  Restore procedure: stop all
         // processes sharing the file, copy this backup over the database
@@ -395,8 +339,7 @@ export async function initializeGraphSchema(
       try {
         // Re-read inside the write lock: a concurrent first instance may
         // have committed the migration between our version check and here.
-        const cols = await db.all(`PRAGMA table_info(nodes)`);
-        const names = new Set((cols as Array<{ name: string }>).map(c => c.name));
+        const names = await columns(db, 'nodes');
         const addedDomainKind = !names.has('domain_kind');
         const addedDomainId = !names.has('domain_id');
         if (addedDomainKind) await db.exec("ALTER TABLE nodes ADD COLUMN domain_kind TEXT NOT NULL DEFAULT 'personal'");
@@ -408,8 +351,7 @@ export async function initializeGraphSchema(
         if (addedDomainKind || addedDomainId) {
           await db.run("UPDATE nodes SET domain_kind='session', domain_id=session_id WHERE session_id IS NOT NULL AND domain_kind='personal' AND domain_id='default'");
         }
-        const jobCols = await db.all(`PRAGMA table_info(organization_jobs)`);
-        const jobNames = new Set((jobCols as Array<{ name: string }>).map(c => c.name));
+        const jobNames = await columns(db, 'organization_jobs');
         if (!jobNames.has('domain_kind')) await db.exec("ALTER TABLE organization_jobs ADD COLUMN domain_kind TEXT NOT NULL DEFAULT 'personal'");
         if (!jobNames.has('domain_id')) await db.exec("ALTER TABLE organization_jobs ADD COLUMN domain_id TEXT NOT NULL DEFAULT 'default'");
         if (!jobNames.has('cancelled_at')) await db.exec('ALTER TABLE organization_jobs ADD COLUMN cancelled_at INTEGER');
@@ -428,15 +370,42 @@ export async function initializeGraphSchema(
     throw new Error(`[GraphMemory] domain schema migration failed (restore ${backupPath} by copying it over the database after stopping all processes, if needed): ${getErrorMessage(e)}`);
   }
 
+  // Read column sets under the writer lock so simultaneous Web/MCP
+  // startup cannot race two ALTERs on an existing database.
+  await db.exec('BEGIN IMMEDIATE');
+  try {
+    const node = await columns(db, 'nodes');
+    if (!node.has('layer')) await db.exec("ALTER TABLE nodes ADD COLUMN layer TEXT NOT NULL DEFAULT 'L1' CHECK(layer IN ('L0','L1','L2','L3'))");
+    if (!node.has('superseded_by')) await db.exec('ALTER TABLE nodes ADD COLUMN superseded_by TEXT');
+    if (!node.has('embedding_profile')) await db.exec('ALTER TABLE nodes ADD COLUMN embedding_profile TEXT');
+    if (!(await columns(db, 'nodes_zh')).has('embedding_profile')) await db.exec('ALTER TABLE nodes_zh ADD COLUMN embedding_profile TEXT');
+    const log = await columns(db, 'memory_action_log');
+    if (!log.has('domain_kind')) await db.exec('ALTER TABLE memory_action_log ADD COLUMN domain_kind TEXT');
+    if (!log.has('domain_id')) await db.exec('ALTER TABLE memory_action_log ADD COLUMN domain_id TEXT');
+    // All writers invalidate derived vectors, including hosts with ZH search disabled.
+    if (!await db.get("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='drop_zh_on_delete'"))
+      await db.run('DELETE FROM nodes_zh WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE id=nodes_zh.id)');
+    await db.exec(`
+      CREATE TRIGGER IF NOT EXISTS drop_zh_on_delete AFTER DELETE ON nodes
+      BEGIN DELETE FROM nodes_zh WHERE id=OLD.id; END;
+      CREATE TRIGGER IF NOT EXISTS drop_zh_on_edit AFTER UPDATE OF content ON nodes
+      WHEN NEW.content IS NOT OLD.content
+      BEGIN DELETE FROM nodes_zh WHERE id=OLD.id; END;
+    `);
+    await db.exec('COMMIT');
+  } catch (error) {
+    await db.exec('ROLLBACK');
+    throw error;
+  }
+
   // Migration: remove legacy temporal columns (valid_at/invalid_at) from pre-v4
   // databases. Design rule (user mandate): deletion is deletion — no tombstones;
   // memory_action_log is the audit trail. Previously-invalidated edges are
   // physically deleted, then the columns are dropped (best-effort: old SQLite
   // versions keep the unused columns, which is harmless).
   try {
-    const edgeCols = await db.all(`PRAGMA table_info(edges)`);
-    const colNames = (edgeCols as Array<{ name: string }>).map(c => c.name);
-    if (colNames.includes('invalid_at')) {
+    const colNames = await columns(db, 'edges');
+    if (colNames.has('invalid_at')) {
       const stale = await db.all<any>(`SELECT id, from_id, to_id, label, weight FROM edges WHERE invalid_at IS NOT NULL`);
       for (const e of stale as Array<{ id: string; from_id: string; to_id: string; label: string; weight: number }>) {
         await db.run(`DELETE FROM edges WHERE id = ?`, [e.id]);
@@ -457,6 +426,18 @@ export async function initializeGraphSchema(
   }
 
   await db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_action_log_ts ON memory_action_log(ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_action_log_node_id ON memory_action_log(node_id,id DESC);
+    CREATE INDEX IF NOT EXISTS idx_action_log_action_id ON memory_action_log(action,id DESC);
+    CREATE TRIGGER IF NOT EXISTS attribute_memory_action AFTER INSERT ON memory_action_log
+    WHEN NEW.domain_kind IS NULL AND COALESCE(NEW.node_id,NEW.from_id,NEW.to_id) IS NOT NULL
+    BEGIN
+      UPDATE memory_action_log SET
+        domain_kind=(SELECT domain_kind FROM nodes WHERE id=COALESCE(NEW.node_id,NEW.from_id,NEW.to_id)),
+        domain_id=(SELECT domain_id FROM nodes WHERE id=COALESCE(NEW.node_id,NEW.from_id,NEW.to_id))
+      WHERE id=NEW.id;
+    END;
+    CREATE INDEX IF NOT EXISTS idx_nodes_layer ON nodes(layer);
     CREATE INDEX IF NOT EXISTS idx_nodes_dimension ON nodes(dimension);
     CREATE INDEX IF NOT EXISTS idx_nodes_session ON nodes(session_id);
     CREATE INDEX IF NOT EXISTS idx_nodes_domain ON nodes(domain_kind,domain_id);
@@ -502,10 +483,6 @@ export async function initializeGraphSchema(
         AND a.domain_kind=b.domain_kind AND a.domain_id=b.domain_id`,
     [...associationLabels]
   );
-  if (hasLayer) {
-    await db.exec(`CREATE INDEX IF NOT EXISTS idx_nodes_layer ON nodes(layer)`);
-  }
-
   await db.exec(`
     CREATE TABLE IF NOT EXISTS organization_payloads (
       job_id TEXT PRIMARY KEY REFERENCES organization_jobs(id) ON DELETE CASCADE,

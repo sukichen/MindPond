@@ -493,25 +493,12 @@ export class GraphMemory {
     }
 
     // Load existing nodes into vector index
-    const vectorColumns=await this.db.all<Array<{name:string}>>('PRAGMA table_info(nodes)');
-    if(!vectorColumns.some(c=>c.name==='embedding_profile'))await this.db.exec('ALTER TABLE nodes ADD COLUMN embedding_profile TEXT');
     this.textIndexReady=await initializeTextIndex(this.db!);
     await this.loadIndex();
 
-    // ZH side-channel (opt-in via EMBEDDING_ZH_ENABLED): table + index + backfill.
-    // Purely additive — when the flag is off, none of this runs and behavior
-    // is byte-identical to before.
-    if (zhEnabled()) {
-      await this.db.exec(`
-        CREATE TABLE IF NOT EXISTS nodes_zh (
-          id TEXT PRIMARY KEY,
-          embedding BLOB NOT NULL, embedding_profile TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_nodes_zh_created ON nodes(created_at DESC);
-      `);
-      const zhColumns=await this.db.all<Array<{name:string}>>('PRAGMA table_info(nodes_zh)');
-      if(!zhColumns.some(c=>c.name==='embedding_profile'))await this.db.exec('ALTER TABLE nodes_zh ADD COLUMN embedding_profile TEXT');
-      this.zhVectorIndex = new VectorIndex();
+    this.zhVectorIndex = zhEnabled() ? new VectorIndex() : null;
+    if (this.zhVectorIndex) {
+      await this.db.exec('CREATE INDEX IF NOT EXISTS idx_nodes_zh_created ON nodes(created_at DESC)');
       await this.loadZhIndex();
       this.later(() => this.backfillZhEmbeddings(), 15000);
     }
@@ -694,8 +681,7 @@ export class GraphMemory {
   /**
    * Backfill ZH embeddings for Chinese-dominant nodes missing from nodes_zh.
    * Batched (50/batch, 200ms gap), capped per run — remaining nodes are
-   * picked up on the next startup. Also repairs rows deleted from nodes
-   * (orphan cleanup keeps nodes_zh in sync with the main table).
+   * picked up on the next startup.
    */
   private async backfillZhEmbeddings(): Promise<void> {
     if (!this.db || !this.zhVectorIndex) return;
@@ -712,9 +698,6 @@ export class GraphMemory {
        ORDER BY n.rowid LIMIT 500`,[legacyZhEmbeddingIdentity(),Number(acceptsUnlabelledZhVectors()),zhDims()*4]
     );
     if (missing.length === 0) { logger.info('[GraphMemory] ZH backfill: nothing to do'); return; }
-
-    // Orphan cleanup: rows in nodes_zh whose main node is gone
-    await this.db.run(`DELETE FROM nodes_zh WHERE id NOT IN (SELECT id FROM nodes)`);
 
     logger.info(`[GraphMemory] ZH backfill: processing ${missing.length} nodes...`);
     const BATCH = 50;
@@ -1929,10 +1912,7 @@ export class GraphMemory {
         }
         if (embedding) {
           await this.db!.run('UPDATE nodes SET embedding = ?,embedding_profile=? WHERE id = ?', [embedding.length ? Buffer.from(new Float32Array(embedding).buffer) : null,legacyEmbeddingIdentity(),nodeId]);
-          if (this.zhVectorIndex) {
-            await this.db!.run('DELETE FROM nodes_zh WHERE id = ?', [nodeId]);
-            if(zhEmbedding.length)await this.db!.run('INSERT INTO nodes_zh(id,embedding,embedding_profile) VALUES (?,?,?)',[nodeId,Buffer.from(new Float32Array(zhEmbedding).buffer),legacyZhEmbeddingIdentity()]);
-          }
+          if(zhEmbedding.length)await this.db!.run('INSERT OR REPLACE INTO nodes_zh(id,embedding,embedding_profile) VALUES (?,?,?)',[nodeId,Buffer.from(new Float32Array(zhEmbedding).buffer),legacyZhEmbeddingIdentity()]);
         }
         await this.db!.run('INSERT INTO memory_action_log (ts, action, node_id, reason) VALUES (?, ?, ?, ?)',
           [after.updatedAt, 'node_updated', nodeId, JSON.stringify({ before: { content: before.content, tags: before.tags, importance: before.importance }, after: { content: after.content, tags: after.tags, importance: after.importance },reason:patch.reason??'memory edit' })]);
@@ -1945,8 +1925,8 @@ export class GraphMemory {
         if (embedding) {
           this.vectorIndex.remove(nodeId);
           if(embedding.length)this.vectorIndex.add({id:nodeId,vector:embedding,metadata:this.indexMetadata(after)});
-          this.zhVectorIndex?.remove(nodeId);
           if(zhEmbedding.length)this.zhVectorIndex?.add({id:nodeId,vector:zhEmbedding});
+          else if (before.content !== after.content) this.zhVectorIndex?.remove(nodeId);
           if(!embedding.length)this.scheduleEmbeddingBackfill();
           if(this.zhVectorIndex && patch.content && isChineseText(patch.content) && !zhEmbedding.length)
             this.later(() => this.backfillZhEmbeddings(), 5000);
@@ -2389,7 +2369,6 @@ export class GraphMemory {
             if (target) {
               await this.db!.run('UPDATE nodes SET content=?,embedding=NULL,tags=?,importance=?,updated_at=? WHERE id=?',
                 [op.content.trim(),JSON.stringify(op.tags ?? target.memory.tags),op.importance ?? target.memory.importance,Math.max(now,target.memory.updatedAt+1),memoryId]);
-              if (this.zhVectorIndex) await this.db!.run('DELETE FROM nodes_zh WHERE id=?',[memoryId]);
               updatedMemoryIds.push(memoryId);
             } else {
               await this.db!.run("INSERT INTO nodes(id,dimension,layer,content,importance,tags,source,domain_kind,domain_id,session_id,created_at,updated_at) VALUES (?,?,'L1',?,?,?,'synthesis',?,?,?,?,?)",
@@ -3103,10 +3082,7 @@ export class GraphMemory {
     }
     await this.db.run(`DELETE FROM nodes WHERE id = ?`, [nodeId]);
     this.vectorIndex.remove(nodeId);
-    if (this.zhVectorIndex) {
-      this.zhVectorIndex.remove(nodeId);
-      await this.db.run(`DELETE FROM nodes_zh WHERE id = ?`, [nodeId]);
-    }
+    this.zhVectorIndex?.remove(nodeId);
     await this.logAction({ action: 'node_deleted', nodeId, domain:node?.domain, reason });
     await this.bumpIndexGeneration();
     });
@@ -3471,21 +3447,17 @@ export class GraphMemory {
     return this.growthWrite(async()=>{
     if (!this.db) throw new Error('Database not initialized');
     if (sessionId) {
-      const nodes = await this.db.all<any>(`SELECT id FROM nodes WHERE session_id = ?`, [sessionId]);
-      for (const n of nodes) this.vectorIndex.remove(n.id);
-      if (this.zhVectorIndex) {
-        for (const n of nodes) this.zhVectorIndex.remove(n.id);
-        await this.db.run(`DELETE FROM nodes_zh WHERE id IN (SELECT id FROM nodes WHERE session_id = ?)`, [sessionId]);
+      const nodes = await this.db.all<{id:string}[]>('SELECT id FROM nodes WHERE session_id = ?', [sessionId]);
+      for (const {id} of nodes) {
+        this.vectorIndex.remove(id);
+        this.zhVectorIndex?.remove(id);
       }
       const result = await this.db.run(`DELETE FROM nodes WHERE session_id = ?`, [sessionId]);
       await this.bumpIndexGeneration();
       return result.changes || 0;
     }
     this.vectorIndex.clear();
-    if (this.zhVectorIndex) {
-      this.zhVectorIndex.clear();
-      await this.db.exec(`DELETE FROM nodes_zh;`);
-    }
+    this.zhVectorIndex?.clear();
     await this.db.exec(`DELETE FROM nodes; DELETE FROM edges;`);
     await this.bumpIndexGeneration();
     return 0; // exec doesn't return changes easily

@@ -22,6 +22,7 @@ const personal={domains:[{kind:'personal' as const,id:'default'}]};
 const get=async(id:string)=>(await g.getNodeById(id,{trackAccess:false}))!;
 try {
   await g.init();
+  const db=g['db']!;
   const original='Proxy binds to loopback. Production remains unverified.';
   const n=await g.saveMemory(original,{dimension:'fact',dimensions:['fact'],memberships:[scope],
     sourceRefs:[{uri:'repo:proxy.ts',context:'main',revision:'r1'}],anchors:[{...scope,text:'loopback proxy',summary:'Loopback only.',details:[{topic:'Deployment',basis:'Production remains unverified.'}],basis:'Proxy binds to loopback.'}]});
@@ -46,7 +47,7 @@ try {
   assert(!(await semantic(editedVector)).some(hit=>hit.node.id===n.id),'undo must remove the edited vector');
   const restored=await get(n.id);assert.equal(restored.content,original);assert.deepEqual(restored.dimensions,['fact']);assert.equal(restored.sourceRefs![0].revision,'r1');
   assert.equal(restored.anchors![0].summary,'Loopback only.');assert.equal(restored.anchors![0].details?.[0].topic,'Deployment');assert.equal(restored.anchors![0].text,'loopback proxy');assert.equal(restored.anchors![0].status,'active');
-  assert((await (g as any).db.get('SELECT length(embedding) n FROM memory_anchors WHERE memory_id=?',[n.id])).n>0,'restored anchors keep their vector channel');
+  assert((await db.get('SELECT length(embedding) n FROM memory_anchors WHERE memory_id=?',[n.id])).n>0,'restored anchors keep their vector channel');
   assert.deepEqual((await g.getMemberships(n.id,{activeOnly:true})).map(m=>m.memoryType),['fact']);
   assert.equal((await g.memoryEditHistory(n.id,personal))[0].restoresRevisionId,first.revisionId);
   assert(restored.updatedAt>changed.updatedAt);assert.notEqual(undo.revisionId,first.revisionId);
@@ -76,22 +77,31 @@ try {
   assert(both.some(hit=>hit.node.id===s.id) && both.some(hit=>hit.node.id===another.id));
   assert(!both.find(hit=>hit.node.id===another.id)?.nearDuplicates?.some(dup=>dup.id===s.id),
     'a jointly readable session copy cannot be suggested for a cross-domain merge');
-  const sr=await g.editMemory(s.id,{content:'PRIVATE-REVISION-UPDATED',expectedUpdatedAt:s.updatedAt});
+  // A writer without the optional Chinese model still invalidates an earlier writer's cache.
+  const seedZh=()=>db.run('INSERT INTO nodes_zh(id,embedding) VALUES (?,?)',[s.id,Buffer.from('cached')]);
+  const cached=async()=>!!await db.get('SELECT 1 FROM nodes_zh WHERE id=?',[s.id]);
+  await seedZh();
+  await g.editMemory(s.id,{tags:['metadata only'],expectedUpdatedAt:s.updatedAt});
+  assert(await cached());
+  const sr=await g.editMemory(s.id,{content:'PRIVATE-REVISION-UPDATED',expectedUpdatedAt:(await get(s.id)).updatedAt});
+  assert(!await cached());
+  await seedZh();
   await assert.rejects(g.memoryEditHistory(s.id,personal));
   await assert.rejects(g.restoreMemoryEdit(s.id,{revisionId:sr.revisionId,expectedUpdatedAt:(await get(s.id)).updatedAt,reason:'foreign',context:personal}));
   await g.setSessionState('private-session','closed');
   await assert.rejects(g.restoreMemoryEdit(s.id,{revisionId:sr.revisionId,expectedUpdatedAt:(await get(s.id)).updatedAt,reason:'closed'}),/closed/);
   await g.purgeClosedSession('private-session');
-  assert.equal((await (g as any).db.get('SELECT COUNT(*) n FROM memory_edit_revisions WHERE memory_id=?',[s.id])).n,0);
+  assert(!await cached());
+  assert.equal((await db.get('SELECT COUNT(*) n FROM memory_edit_revisions WHERE memory_id=?',[s.id])).n,0);
   console.log('PASS scoped history/restore, closed-session refusal and purge cascade');
 
   const dimensionsOnly=await g.createNode({dimension:'fact',dimensions:['fact'],content:'An internal review produced a reusable lesson.',memberships:[scope],embedding:vector});
   await g.editMemory(dimensionsOnly.id,{dimensions:['lesson'],expectedUpdatedAt:dimensionsOnly.updatedAt,reason:'reclassified after review'});
-  const storedDimension=await (g as any).db.get('SELECT dimension,dimensions FROM nodes WHERE id=?',[dimensionsOnly.id]);
+  const storedDimension=await db.get('SELECT dimension,dimensions FROM nodes WHERE id=?',[dimensionsOnly.id]);
   assert.equal(storedDimension.dimension,'lesson','edited primary dimension must persist, not rely on read-time repair');
   assert.deepEqual(JSON.parse(storedDimension.dimensions),['lesson']);
   assert.deepEqual((await get(dimensionsOnly.id)).dimensions,['lesson']);
-  await (g as any).db.run('UPDATE nodes SET embedding=NULL WHERE id=?',[dimensionsOnly.id]);
+  await db.run('UPDATE nodes SET embedding=NULL WHERE id=?',[dimensionsOnly.id]);
   (g as any).vectorIndex.remove(dimensionsOnly.id);
   await (g as any).backfillEmbeddings();
   assert((await g.search({query:'internal review reusable lesson',memoryType:'lesson'})).some(hit=>hit.node.id===dimensionsOnly.id),'The next scoped recall must pick up the committed backfill');

@@ -81,11 +81,10 @@ export async function captureKnowledge(db:Database,roleId:string,memoryIds?:stri
  await reserve(`SELECT sum(length(embedding)+256) bytes FROM memory_profile_vectors WHERE memory_id IN (${selected})`,[ids]);
  await reserve(`SELECT sum(length(CAST(label AS BLOB))+256) bytes FROM edges WHERE from_id IN (${selected}) AND to_id IN (${selected})`,[ids,ids]);
  const evidence=await db.all<Row[]>(`SELECT * FROM association_evidence WHERE association_id IN (${selected}) ORDER BY association_id,id`,[JSON.stringify(associations.map(a=>a.id))]);
- const hasZh=await db.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_zh'");
- if(hasZh)await reserve(`SELECT sum(length(embedding)+256) bytes FROM nodes_zh WHERE id IN (${selected})`,[ids]);
+ await reserve(`SELECT sum(length(embedding)+256) bytes FROM nodes_zh WHERE id IN (${selected})`,[ids]);
  const bundle={nodes,members,profiles,supports,associations,evidence,scripts,
   ...(inheritedSupports.length?{inheritedSupports}:{}),
-  zhVectors:hasZh?await db.all<Row[]>(`SELECT * FROM nodes_zh WHERE id IN (${selected}) ORDER BY id`,[ids]):[],
+  zhVectors:await db.all<Row[]>(`SELECT * FROM nodes_zh WHERE id IN (${selected}) ORDER BY id`,[ids]),
   profileVectors:await db.all<Row[]>(`SELECT * FROM memory_profile_vectors WHERE memory_id IN (${selected}) ORDER BY space_key,kind,owner_id,chunk`,[ids]),
   bodyVersions:await db.all<Row[]>(`SELECT * FROM memory_profile_body_versions WHERE memory_id IN (${selected}) ORDER BY memory_id`,[ids]),
   anchors:await db.all<Row[]>(`SELECT a.*,s.summary,d.entries FROM memory_anchors a LEFT JOIN memory_anchor_details d ON d.anchor_id=a.id LEFT JOIN memory_anchor_summaries s ON s.anchor_id=a.id WHERE memory_id IN (${selected}) ORDER BY id`,[ids]),
