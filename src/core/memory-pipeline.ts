@@ -56,7 +56,7 @@ export class MemoryPipelineManager {
   private graphMemory: GraphMemory;
   private llmClient?: LLMClient;
   private config: PipelineConfig;
-  private consolidation: MemoryConsolidation;
+  private consolidation?: MemoryConsolidation;
 
   private conversationCount = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -67,32 +67,28 @@ export class MemoryPipelineManager {
    * host closes the SQLite connection. */
   private backgroundTasks = new Set<Promise<unknown>>();
 
-  constructor(graphMemory: GraphMemory, llmClient?: LLMClient, config?: Partial<PipelineConfig>, consolidationConfig?: Partial<ConsolidationConfig>) {
+  constructor(graphMemory: GraphMemory, llmClient?: LLMClient, config?: Partial<PipelineConfig>, private readonly consolidationConfig?: Partial<ConsolidationConfig>) {
     this.graphMemory = graphMemory;
     this.llmClient = llmClient;
     this.config = { ...DEFAULT_CONFIG, ...config };
-    this.consolidation = new MemoryConsolidation(graphMemory, llmClient, consolidationConfig);
   }
 
-  /**
-   * Schedule nightly maintenance at 03:00 local time, then repeat every 24h.
-   * In-process hosts (mcp.ts) call this at bootstrap; server.ts intentionally
-   * does NOT — service mode lets the host decide when maintenance runs.
-   */
+  /** Opt-in for embedded hosts. The public services never start this timer. */
   scheduleNightlyMaintenance(): void {
+    if(this.nightlyTimer)return;
+    const job=this.consolidation??=new MemoryConsolidation(this.graphMemory,this.llmClient,this.consolidationConfig);
     const now = new Date();
     const next = new Date(now);
     next.setHours(3, 0, 0, 0);
     if (next <= now) next.setDate(next.getDate() + 1);
     const delayMs = next.getTime() - now.getTime();
 
-    this.nightlyTimer = setTimeout(() => {
-      this.trackBackground(this.consolidation.runMaintenance());
-      // Re-schedule every 24h after first run
-      this.nightlyTimer = setInterval(() => {
-        this.trackBackground(this.consolidation.runMaintenance());
-      }, 24 * 60 * 60 * 1000);
-    }, delayMs);
+    const run=()=>{
+      this.nightlyTimer=setTimeout(run,24*60*60*1000);
+      this.nightlyTimer.unref?.();
+      this.trackBackground(job.runMaintenance());
+    };
+    this.nightlyTimer=setTimeout(run,delayMs);
     this.nightlyTimer.unref?.();
     logger.info(`Nightly maintenance scheduled in ${Math.round(delayMs / 60000)} min (03:00 local)`);
   }
@@ -100,7 +96,7 @@ export class MemoryPipelineManager {
   /** Graceful shutdown: clear all timers */
   stop(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    if (this.nightlyTimer) { clearTimeout(this.nightlyTimer); clearInterval(this.nightlyTimer); }
+    if (this.nightlyTimer) clearTimeout(this.nightlyTimer);
     this.idleTimer = null;
     this.nightlyTimer = null;
   }

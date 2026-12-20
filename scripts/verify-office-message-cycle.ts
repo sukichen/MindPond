@@ -29,8 +29,8 @@ try{
   assert.equal((await graph.building.snapshot('room',admin)).activity.find((x:any)=>x.roleId===b.roleId).processing,0,'view and wait never claim');
   await assert.rejects(graph.building.message({action:'finish',messageId:message.messageId,result:'Not claimed',key:'invalid'},b),/Take the message/);
   await assert.rejects(graph.building.message({action:'take',messageId:message.messageId,key:'wrong-recipient'},a),/Only recipient/);
-  const receive=buildingOperations(graph).find(o=>o.name==='office_receive')!;
-  const taken:any=await receive.run(receive.schema.parse({key:'take-one',limit:1}),b);
+  const receive=buildingOperations.find(o=>o.name==='office_receive')!;
+  const taken:any=await receive.run(graph,receive.schema.parse({key:'take-one',limit:1}),b);
   assert.equal(taken.messages[0].state,'processing','public receive defaults to take');
   assert.equal((await graph.building.receive({action:'take',key:'take-two'},b)).messages.length,0,'another key cannot retake processing mail');
   assert.equal((await other.roles.sync(b)).processing[0].messageId,message.messageId,'another DB connection restores unfinished messages');
@@ -41,7 +41,7 @@ try{
   const done=await graph.building.message(finish,b);assert.equal(done.state,'archived');assert(done.feedbackMessageId);
   assert.equal((await graph.building.message(finish,b)).feedbackMessageId,done.feedbackMessageId,'retry creates one feedback message');
   await assert.rejects(graph.building.message({...finish,key:'different-completion'},b),/cannot be completed twice/);
-  const replay:any=await receive.run(receive.schema.parse({key:'take-one',limit:1}),b);
+  const replay:any=await receive.run(graph,receive.schema.parse({key:'take-one',limit:1}),b);
   assert.equal(replay.messages[0].state,'archived','retry never presents completed work as processing');
   assert.match(replay.nextAction,/already archived/,'replayed receipts must not tell the LLM to process finished work');
   assert(!('result' in replay.messages[0]),'a replay must not present the old pending result as current completion feedback');

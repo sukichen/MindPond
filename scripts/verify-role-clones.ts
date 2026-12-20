@@ -396,6 +396,6 @@ try{
    await gateway.close(listener);
   }
  });
- const tools=buildingOperations(graph);assert(tools.some(t=>t.name==='office_clone'));assert(!tools.some(t=>t.name==='memory_clone'));assert((await client.listTools()).tools.some(t=>t.name==='memory_clone'));assert(!(await client.listTools()).tools.some(t=>t.name==='office_clone'));
+ const tools=buildingOperations;assert(tools.some(t=>t.name==='office_clone'));assert(!tools.some(t=>t.name==='memory_clone'));assert((await client.listTools()).tools.some(t=>t.name==='memory_clone'));assert(!(await client.listTools()).tools.some(t=>t.name==='office_clone'));
  console.log('PASS '+passed+' clone lifecycle scenarios; Memory/Office separation, SQLite integrity and no new dependencies');
 }finally{embedding.generateEmbedding=original;await client?.close();await service?.close();if(http)await new Promise<void>(r=>http.close(()=>r()));await peer.close();await graph.close();await fs.rm(dir,{recursive:true,force:true});}

@@ -109,7 +109,7 @@ try {
     assert.equal((await request('office/delete',{...roomRequest,expectedRevision:0})).status,400);
     await assert.rejects(graph.roles.deleteRole({roleId:a.roleId!,expectedRevision:1},a));
     await assert.rejects(graph.roles.deleteOffice(roomRequest,a));
-    assert(!roleOperations(graph).some(op=>op.name.includes('delete')),'agents cannot discover admin deletion tools');
+    assert(!roleOperations.some(op=>op.name.includes('delete')),'agents cannot discover admin deletion tools');
     console.log('PASS deletion requires current user management, same origin and an exact revision');
 
     // Closed rooms remain readable and deletable without reopening them or enabling agent writes.
