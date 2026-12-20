@@ -1,3 +1,4 @@
+import type { Database } from 'sqlite';
 import { type MemoryDomainRef } from './domain.js';
 import { type Dimension, type MemoryEdge, type MemoryLayer, type MemoryMembership, type MemoryNode } from './graph-types.js';
 import { normalizeDimensions, type KnowledgeDimension } from './knowledge.js';
@@ -54,6 +55,20 @@ export function bufferToVector(value: Buffer | Uint8Array): number[] {
   if (bytes.byteLength % Float32Array.BYTES_PER_ELEMENT !== 0) return [];
   const result=Array.from({length:bytes.byteLength/4},(_,i)=>bytes.readFloatLE(i*4));
   return result.every(Number.isFinite)?result:[];
+}
+
+// Pass only ids already selected in the caller's scope. Keep inactive history
+// for management lists and refetch active placements for each retrieval phase.
+export async function readMemberships(db:Database, ids:Iterable<string>, activeOnly:boolean) {
+  const grouped=new Map<string,MemoryMembership[]>();
+  for(const id of ids)if(!grouped.has(id))grouped.set(id,[]);
+  if(!grouped.size)return grouped;
+  const rows=await db.all<Array<{memory_id:string}>>(
+    `SELECT * FROM memory_memberships WHERE ${activeOnly?'active=1 AND ':''}
+     memory_id IN (SELECT value FROM json_each(?))
+     ORDER BY memory_id,created_at,rowid`,[JSON.stringify([...grouped.keys()])]);
+  for(const row of rows)grouped.get(row.memory_id)!.push(rowToMembership(row));
+  return grouped;
 }
 
 export function rowToMembership(row: any): MemoryMembership {

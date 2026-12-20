@@ -1,5 +1,7 @@
 /** Layered ownership: human, private role and shared office knowledge.
  * Storage domains are internal; existing unassigned knowledge remains human-owned. */
+import { readMemberships } from './graph-records.js';
+import { sameDomain } from './domain.js';
 import type { Database } from 'sqlite';
 import type { GraphMemory, MemoryNode } from './graph-memory.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -12,6 +14,7 @@ export type MemoryOwner = {
     kind: 'agent';
     id: string;
 } | { kind:'office'; id:string };
+type OfficePolicy={locked:number; revision:number; updatedAt:number|null};
 export class MemoryOwners {
     constructor(private db: Database, private graph: GraphMemory, private write: <T>(fn: () => Promise<T>) => Promise<T>) { }
     async init() {
@@ -105,24 +108,41 @@ export class MemoryOwners {
         }
         return {domains:[await this.domain(owner,false)]};
     }
-    async owner(node:Pick<MemoryNode,"domain">):Promise<MemoryOwner> {
-        if(node.domain.kind==='personal'){
-            const office=await this.db.get('SELECT office_id FROM memory_office_namespaces WHERE domain_id=?',[node.domain.id]);
-            if(office)return {kind:'office',id:office.office_id};
-            const role=await this.db.get('SELECT role_id FROM memory_role_namespaces WHERE domain_id=?',[node.domain.id]);
-            if(role)return {kind:'agent',id:role.role_id};
-        }
-        return {kind:'user',id:'default'};
+    async owner(node:Pick<MemoryNode,'domain'>):Promise<MemoryOwner> {
+        return (await this.labelGraphNodes([{domain:node.domain}]))[0].owner;
     }
     async labelGraphNodes<T extends Pick<MemoryNode,'domain'>>(nodes:T[]) {
-        const owners = new Map<string,Promise<MemoryOwner>>();
-        return Promise.all(nodes.map(async node => {
-            const key = JSON.stringify(node.domain);
-            if (!owners.has(key)) owners.set(key, this.owner(node));
-            return { ...node, owner: await owners.get(key)! };
-        }));
+        const ids=new Set(nodes.filter(n=>n.domain.kind==='personal').map(n=>n.domain.id));
+        const owners=new Map<string,MemoryOwner>();
+        if(ids.size) {
+            const rows=await this.db.all(`SELECT d.value AS id, o.office_id, r.role_id FROM json_each(?) d
+                LEFT JOIN memory_office_namespaces o ON o.domain_id=d.value
+                LEFT JOIN memory_role_namespaces r ON r.domain_id=d.value`,[JSON.stringify([...ids])]);
+            for(const r of rows) {
+                if(r.office_id)owners.set(r.id,{kind:'office',id:r.office_id});
+                else if(r.role_id)owners.set(r.id,{kind:'agent',id:r.role_id});
+            }
+        }
+        return nodes.map(node=>{
+            const owner=node.domain.kind==='personal'?owners.get(node.domain.id):undefined;
+            return {...node,owner:owner??{kind:'user',id:'default'} as const};
+        });
     }
-    async policy(memoryId:string){return await this.db.get('SELECT locked,revision,updated_at updatedAt FROM memory_office_policy WHERE memory_id=?',[memoryId])??{locked:0,revision:0,updatedAt:null};}
+    private async policies(ids:string[]) {
+        const map=new Map<string,OfficePolicy>(ids.map(id=>[id,{locked:0,revision:0,updatedAt:null}]));
+        if(!ids.length)return map;
+        const rows=await this.db.all(`SELECT memory_id,locked,revision,updated_at FROM memory_office_policy
+            WHERE memory_id IN (SELECT value FROM json_each(?))`,[JSON.stringify(ids)]);
+        for(const r of rows)map.set(r.memory_id,{locked:r.locked,revision:r.revision,updatedAt:r.updated_at});
+        return map;
+    }
+    async policy(memoryId:string){return (await this.policies([memoryId])).get(memoryId)!;}
+    async directory(nodes:MemoryNode[], includeMemberships:boolean) {
+        const labeled=await this.labelGraphNodes(nodes);
+        const policies=await this.policies(labeled.filter(n=>n.owner.kind==='office').map(n=>n.id));
+        const memberships=includeMemberships?await readMemberships(this.db,nodes.map(n=>n.id),false):undefined;
+        return labeled.map(n=>({...n,officePolicy:policies.get(n.id),memberships:memberships?.get(n.id)}));
+    }
     async setPolicy(memoryId:string,locked:boolean,expectedRevision:number){return this.write(async()=>{
         const n=await this.graph.getNodeById(memoryId,{trackAccess:false});if(!n)throw new MindPondError('not_found','Memory no longer exists');
         const owner=await this.owner(n);if(owner.kind!=='office')throw new MindPondError('invalid_input','Read-only policy applies to office memories');
@@ -172,33 +192,30 @@ export class MemoryOwners {
                 throw new MindPondError('invalid_input', 'Assign knowledge memories; summarize raw conversation evidence first');
             sources.set(id, n);
         }
-        return (async () => {
-            const domain = await this.domain({ kind: 'agent', id: roleId }), copies = [];
-            for (const id of [...new Set(memoryIds)]) {
-                const n = sources.get(id)!;
-                if ((await this.owner(n)).kind === 'agent' && (await this.owner(n)).id === roleId) {
-                    copies.push({ sourceId: id, copyId: id, existing: true });
-                    continue;
-                }
-                const old = await this.db.get('SELECT * FROM memory_allocations WHERE source_id=? AND role_id=?', [id, roleId]);
-                const priorCopy=old?await this.graph.getNodeById(old.copy_id,{trackAccess:false}):null;
-                // A human may have moved the copy during a role split/merge.
-                // An allocation receipt never grants access to its new owner.
-                if (old && priorCopy?.domain?.kind===domain.kind && priorCopy.domain.id===domain.id) {
-                    copies.push({ sourceId: id, copyId: old.copy_id, sourceRevision: old.source_revision, existing: true });
-                    continue;
-                }
-                const digest = createHash('sha256').update(n.content).digest('hex');
-                const originalRefs=n.sourceRefs??[];
-                const sourceRefs=originalRefs.length<64?[...originalRefs,{uri:'mindpond:memory/'+id,revision:String(n.updatedAt),fingerprint:'sha256:'+digest,context:'Human-assigned independent copy; later edits do not modify the source.'}]:originalRefs;
-                const saved = await this.graph.saveMemory(n.content, { domain, dimensions: n.dimensions, importance: n.importance, tags: n.tags, source: 'external', anchors: (n.anchors ?? []).filter(a => a.status === 'active' && n.content.includes(a.basis)).slice(0, 6).map(a => ({ text: a.text, basis: a.basis, summary:a.summary, details:a.details, spaceId: 'memory', memoryType: (n.dimensions ?? [n.dimension]).includes(a.memoryType) ? a.memoryType : n.dimension })), memberships: (n.dimensions ?? [n.dimension]).filter(d => d !== 'event').map(memoryType => ({ spaceId: 'memory', memoryType })), sourceRefs, idempotencyKey: 'allocation:' + roleId + ':' + id + ':after:' + (old?.copy_id ?? 'initial') },{
-                    authorize:async()=>{await this.role(roleId);},
-                    saved:async copyId=>{await this.db.run('INSERT OR REPLACE INTO memory_allocations VALUES(?,?,?,?,?,?,?)',[randomUUID(),id,n.updatedAt,digest,roleId,copyId,Date.now()]);}
-                });
-                copies.push({ sourceId: id, copyId: saved.id, sourceRevision: n.updatedAt });
+        const domain = await this.domain({ kind: 'agent', id: roleId }), copies = [];
+        for (const [id,n] of sources) {
+            if (sameDomain(n.domain,domain)) {
+                copies.push({ sourceId: id, copyId: id, existing: true });
+                continue;
             }
-            return { roleId, copies, independentCopies: true };
-        })();
+            const old = await this.db.get('SELECT * FROM memory_allocations WHERE source_id=? AND role_id=?', [id, roleId]);
+            const priorCopy=old?await this.graph.getNodeById(old.copy_id,{trackAccess:false}):null;
+            // A human may have moved the copy during a role split/merge.
+            // An allocation receipt never grants access to its new owner.
+            if (old && priorCopy?.domain?.kind===domain.kind && priorCopy.domain.id===domain.id) {
+                copies.push({ sourceId: id, copyId: old.copy_id, sourceRevision: old.source_revision, existing: true });
+                continue;
+            }
+            const digest = createHash('sha256').update(n.content).digest('hex');
+            const originalRefs=n.sourceRefs??[];
+            const sourceRefs=originalRefs.length<64?[...originalRefs,{uri:'mindpond:memory/'+id,revision:String(n.updatedAt),fingerprint:'sha256:'+digest,context:'Human-assigned independent copy; later edits do not modify the source.'}]:originalRefs;
+            const saved = await this.graph.saveMemory(n.content, { domain, dimensions: n.dimensions, importance: n.importance, tags: n.tags, source: 'external', anchors: (n.anchors ?? []).filter(a => a.status === 'active' && n.content.includes(a.basis)).slice(0, 6).map(a => ({ text: a.text, basis: a.basis, summary:a.summary, details:a.details, spaceId: 'memory', memoryType: (n.dimensions ?? [n.dimension]).includes(a.memoryType) ? a.memoryType : n.dimension })), memberships: (n.dimensions ?? [n.dimension]).filter(d => d !== 'event').map(memoryType => ({ spaceId: 'memory', memoryType })), sourceRefs, idempotencyKey: 'allocation:' + roleId + ':' + id + ':after:' + (old?.copy_id ?? 'initial') },{
+                authorize:async()=>{await this.role(roleId);},
+                saved:async copyId=>{await this.db.run('INSERT OR REPLACE INTO memory_allocations VALUES(?,?,?,?,?,?,?)',[randomUUID(),id,n.updatedAt,digest,roleId,copyId,Date.now()]);}
+            });
+            copies.push({ sourceId: id, copyId: saved.id, sourceRevision: n.updatedAt });
+        }
+        return { roleId, copies, independentCopies: true };
     }
     async issue(roleId: string, allowRotation=false) { return this.write(async () => { const role=await this.role(roleId); if(!await this.roleBinding(roleId)||!role.connector_id||!await this.graph.offices.agentAuthority({v:1,principal:role.principal,agentId:role.connector_id,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER}))throw new MindPondError('invalid_input','请先在办公室将角色连接到可用聊天，再生成专用配置。'); if(!allowRotation&&await this.db.get("SELECT 1 FROM memory_role_credentials WHERE role_id=? AND state='active'",[roleId]))throw new MindPondError('stale_version','该角色已有专用连接配置。请明确确认替换；替换后当前配置立即失效。'); await this.db.run("UPDATE memory_role_credentials SET state='revoked' WHERE role_id=?", [roleId]); const token = 'mpr_' + randomBytes(32).toString('base64url'), id = randomUUID(); await this.db.run("INSERT INTO memory_role_credentials VALUES(?,?,?,'active',?)", [id, roleId, createHash('sha256').update(token).digest('hex'), Date.now()]); return { id, roleId, token, connection:{connectorId:role.connector_id,name:role.connector_name,host:role.host}, notice: 'Store in the host secret configuration, never in chat. Rotation revokes the previous role memory credential.' }; }); }
     async credential(token: string) { const r = await this.db.get("SELECT id,role_id FROM memory_role_credentials WHERE token_hash=? AND state='active'", [createHash('sha256').update(token).digest('hex')]); if (!r)

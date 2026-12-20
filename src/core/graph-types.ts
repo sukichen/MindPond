@@ -322,4 +322,3 @@ export interface ExtractionJob {
   createdAt: number;
   l0Messages: Array<{ id: string; content: string }>;
 }
-

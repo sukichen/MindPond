@@ -272,7 +272,12 @@ export function createOwnerMemoryServer(graph: GraphMemory, options: {
     });
     tool('memory_directory','List current authorized previews: all as human, own/current office as role, or one explicit delegated target. officeId only narrows ordinary calls.',{...officeScope,offset:z.number().int().min(0).optional(),limit:z.number().int().min(1).max(50).optional()},async(a,o)=>{
         const r=await graph.listNodes({...a,limit:a.limit??10,...await context(o,a.officeId),...(delegation.operatorAll(o)&&!a.officeId?{operatorAll:true}:{}),activeOnly:true});
-        return {owner:o,total:r.total,nextOffset:(a.offset??0)+r.nodes.length<r.total?(a.offset??0)+r.nodes.length:null,memories:await Promise.all(r.nodes.map(async n=>({id:n.id,owner:await graph.memoryOwners.owner(n),preview:n.content.slice(0,240),bodyAvailable:n.content.length>240,updatedAt:n.updatedAt,dimensions:n.dimensions,importance:n.importance,...((await graph.memoryOwners.owner(n)).kind==='office'?{officePolicy:await graph.memoryOwners.policy(n.id)}:{})})))};
+        const labeled=await graph.memoryOwners.directory(r.nodes,false);
+        const memories=labeled.map(({id,owner,content,updatedAt,dimensions,importance,officePolicy})=>({
+            id,owner,preview:content.slice(0,240),bodyAvailable:content.length>240,updatedAt,dimensions,importance,officePolicy,
+        }));
+        const next=(a.offset??0)+memories.length;
+        return {owner:o,total:r.total,nextOffset:next<r.total?next:null,memories};
     });
     registerContinuityMemoryTools(graph,tool,options.trusted);
     tool('memory_prompt_hints','OpenCode plugin only. Probe then select preapproved short reminders. Never use for general search.',{

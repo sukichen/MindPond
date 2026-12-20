@@ -646,10 +646,10 @@ app.get('/api/memory/list', async (req, res) => {
       limit: Number(req.query.limit) || 50,
       offset: Number(req.query.offset) || 0,
     });
-    const labeled = await graphMemory.memoryOwners.labelGraphNodes(nodes);
     // A bounded display excerpt for the home page. The same owner filters
     // and authorization apply. Search, full reads and stored bodies are unchanged.
     if (req.query.projection === 'preview') {
+      const labeled = await graphMemory.memoryOwners.labelGraphNodes(nodes);
       ok(res, {
         total,
         nodes: labeled.map(n => ({
@@ -659,15 +659,15 @@ app.get('/api/memory/list', async (req, res) => {
       });
       return;
     }
+    const labeled = await graphMemory.memoryOwners.directory(nodes,true);
     ok(res, {
       total,
-      nodes: await Promise.all(labeled.map(async n => ({
+      nodes: labeled.map(n => ({
         id: n.id, dimension: n.dimension, dimensions:n.dimensions, layer: n.layer, content: n.content,
-        importance: n.importance, tags: n.tags, domain:n.domain, sessionId: n.sessionId,owner:n.owner,
+        importance: n.importance, tags: n.tags, domain:n.domain, sessionId:n.sessionId, owner:n.owner,
         createdAt: n.createdAt, updatedAt: n.updatedAt, accessCount: n.accessCount,
-        sourceRefs:n.sourceRefs, profiles:n.profiles,...(n.owner.kind==='office'?{officePolicy:await graphMemory.memoryOwners.policy(n.id)}:{}),
-        memberships: await graphMemory.getMemberships(n.id),
-      }))),
+        sourceRefs:n.sourceRefs, profiles:n.profiles, officePolicy:n.officePolicy, memberships:n.memberships,
+      })),
     });
   } catch (err) {
     failErr(res, err);

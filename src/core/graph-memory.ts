@@ -1804,9 +1804,10 @@ export class GraphMemory {
       if(!current)throw new Error('Memory not found');
       const dims=patch.dimensions===undefined?(current.dimensions??[]):normalizeDimensions(patch.dimensions,current.dimension);
       await this.assertDimensions(dims,current.dimensions);
-      const placements=dimensionPlacements(await this.getMemberships(nodeId,{activeOnly:true}),dims,current.dimension,current.dimensions);
-      for(const m of await this.getMemberships(nodeId,{activeOnly:true}))if(patch.replaceMembershipIds?.includes(m.id))for(const memoryType of dims)placements.push({spaceId:m.spaceId,memoryType});
-      if(patch.anchors!==undefined)prepared=await this.anchors.prepare(normalizeAnchors(patch.anchors,patch.content ?? current.content,placements));
+      if(patch.anchors!==undefined){
+        const placements=dimensionPlacements(await this.getMemberships(nodeId,{activeOnly:true}),dims,current.dimension,current.dimensions,patch.replaceMembershipIds);
+        prepared=await this.anchors.prepare(normalizeAnchors(patch.anchors,patch.content ?? current.content,placements));
+      }
     }
     if(patch.replaceMembershipIds!==undefined && (patch.dimensions===undefined||patch.expectedUpdatedAt===undefined||!patch.reason?.trim()||!Array.isArray(patch.replaceMembershipIds)||new Set(patch.replaceMembershipIds).size!==patch.replaceMembershipIds.length||patch.replaceMembershipIds.some(id=>typeof id!=='string'||!id)))throw new Error('Explicit membership reclassification requires dimensions, version, reason and distinct membership IDs');
     if(patch.reason!==undefined)textField(patch.reason,'reason',2000);
@@ -1847,19 +1848,16 @@ export class GraphMemory {
           await this.assertDimensions(after.dimensions,before.dimensions);
           after.dimension=after.dimensions.includes(before.dimension as KnowledgeDimension)?before.dimension:after.dimensions[0];
           await this.db!.run('UPDATE nodes SET dimension=?,dimensions=?,primary_dimension=? WHERE id=?',[legacyDimension(after.dimension),JSON.stringify(after.dimensions),after.dimension,nodeId]);
-          let placements=dimensionPlacements(await this.getMemberships(nodeId,{activeOnly:true}),after.dimensions,before.dimension,before.dimensions);
-          const replacementMembers=(await this.getMemberships(nodeId,{activeOnly:true})).filter(m=>patch.replaceMembershipIds?.includes(m.id));
-          if(patch.replaceMembershipIds && replacementMembers.length!==patch.replaceMembershipIds.length)throw new Error('Membership reclassification includes inactive or foreign members');
-          const nextDimensions=after.dimensions;
-          placements=placements.filter(p=>nextDimensions.includes(p.memoryType)||!replacementMembers.some(m=>m.spaceId===p.spaceId&&m.memoryType===p.memoryType));
-          for(const m of replacementMembers){
+          const active=await this.getMemberships(nodeId,{activeOnly:true});
+          const placements=dimensionPlacements(active,after.dimensions,before.dimension,before.dimensions,patch.replaceMembershipIds);
+          const replacements=active.filter(m=>patch.replaceMembershipIds?.includes(m.id));
+          if(patch.replaceMembershipIds && replacements.length!==patch.replaceMembershipIds.length)throw new Error('Membership reclassification includes inactive or foreign members');
+          for(const m of replacements){
             const profile=await this.db!.get('SELECT 1 FROM profile_records WHERE membership_id=? UNION SELECT 1 FROM profile_supports WHERE source_id=? LIMIT 1',[m.id,m.id]);
             if(profile)throw new Error('Profile memberships require organization, not direct reclassification');
-            for(const memoryType of after.dimensions)placements.push({spaceId:m.spaceId,memoryType});
-            if(!after.dimensions.includes(m.memoryType))await this.db!.run('UPDATE memory_memberships SET active=0,version=version+1,updated_at=? WHERE id=?',[after.updatedAt,m.id]);
           }
-          for(const m of await this.getMemberships(nodeId,{activeOnly:true})) {
-            if(before.dimensions?.includes(m.memoryType as KnowledgeDimension) && !after.dimensions.includes(m.memoryType as KnowledgeDimension))
+          for(const m of active) {
+            if((before.dimensions?.includes(m.memoryType)||replacements.includes(m))&&!after.dimensions.includes(m.memoryType))
               await this.db!.run('UPDATE memory_memberships SET active=0,version=version+1,updated_at=? WHERE id=?',[after.updatedAt,m.id]);
           }
           for(const p of placements) {
@@ -3781,6 +3779,3 @@ export class GraphMemory {
     });
   }
 }
-
-// Singleton
-export const graphMemory = new GraphMemory();

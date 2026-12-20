@@ -8,7 +8,7 @@ import { getZhEmbeddingService, isChineseText } from './embedding-zh.js';
 import { getEmbeddingService } from './embedding.js';
 import { getErrorMessage, MindPondError } from './errors.js';
 import type { GraphMemory } from './graph-memory.js';
-import { NODE_COLUMNS_NO_EMBEDDING, NODE_COLUMNS_NO_EMBEDDING_N, rowToMembership, rowToNode, type NodeRow } from './graph-records.js';
+import { NODE_COLUMNS_NO_EMBEDDING, NODE_COLUMNS_NO_EMBEDDING_N, readMemberships, rowToMembership, rowToNode, type NodeRow } from './graph-records.js';
 import { type MemoryAssociation, type MemoryMembership, type MemoryNode, type MemoryQuery, type RetrievalDiagnostics, type SearchResult, type SearchResults } from './graph-types.js';
 import { GrowthStore } from './growth.js';
 import { type KnowledgeDimension } from './knowledge.js';
@@ -51,20 +51,6 @@ export class GraphRetrieval {
     // validated against query.sessionId, so no caller can widen into another
     // session by listing it.
     return resolveReadDomains({ domains: query.domains, sessionId: query.sessionId });
-  }
-
-  // Batch within each phase. Recheck active placements after channel fusion,
-  // since another writer can move a memory while a query is in flight.
-  private async activePlacements(ids:Iterable<string>) {
-    const grouped=new Map<string,MemoryMembership[]>();
-    for(const id of ids)if(!grouped.has(id))grouped.set(id,[]);
-    if(!grouped.size)return grouped;
-    const rows=await this.db.all<Array<{memory_id:string}>>(
-      `SELECT * FROM memory_memberships WHERE active=1
-       AND memory_id IN (SELECT value FROM json_each(?))
-       ORDER BY memory_id,created_at,rowid`,[JSON.stringify([...grouped.keys()])]);
-    for(const row of rows)grouped.get(row.memory_id)!.push(rowToMembership(row));
-    return grouped;
   }
 
   async search(query: MemoryQuery): Promise<SearchResults> {
@@ -135,7 +121,8 @@ export class GraphRetrieval {
     const bestByMembership = new Map<string, number>();
     const stateKey = (memberId:string, depth:number) => `${memberId}:${depth}`;
 
-    const seedPlacements=await this.activePlacements(routes.keys());
+    // Recheck after fusion in case another writer moved a memory.
+    const seedPlacements=await readMemberships(this.db,routes.keys(),true);
     for (const seed of seeds) {
       const memberships = seedPlacements.get(seed.node.id)!;
       for (const membership of memberships) {
@@ -313,7 +300,7 @@ export class GraphRetrieval {
     return status?.status === 'active' || status?.status === 'paused';
   }
 
-  private matchesMembershipScope(membership: MemoryMembership, query: MemoryQuery): boolean {
+  private matchesMembershipScope(membership: Pick<MemoryMembership,'active'|'spaceId'|'memoryType'>, query: MemoryQuery): boolean {
     if (!membership.active) return false;
     if (query.spaceId) {
       const spaces = Array.isArray(query.spaceId) ? query.spaceId : [query.spaceId];
@@ -324,6 +311,12 @@ export class GraphRetrieval {
       if (!types.includes(membership.memoryType)) return false;
     }
     return true;
+  }
+
+  private scopedAnchors(rows:Awaited<ReturnType<AnchorStore['candidates']>>,eligible:Set<string>,query:MemoryQuery){
+    return rows.filter(row=>eligible.has(row.memory_id)&&this.matchesMembershipScope({
+      active:true,spaceId:row.space_id,memoryType:row.memory_type,
+    },query));
   }
 
   /** Eligibility shared by every ranked seed channel. SQL refers to the canonical node as n. */
@@ -468,7 +461,7 @@ export class GraphRetrieval {
     const hits=await run('anchors',query.useAnchors!==false,()=>false,async()=>{
       const rows=await this.source.anchors.candidates();
       const eligible=await this.eligibleNodeIds([...new Set(rows.map(r=>r.memory_id))],query);
-      const scoped=rows.filter(r=>eligible.has(r.memory_id) && this.matchesMembershipScope({active:true,spaceId:r.space_id,memoryType:r.memory_type} as MemoryMembership,query));
+      const scoped=this.scopedAnchors(rows,eligible,query);
       return [...await this.source.anchors.search(queryText,scoped,0.3,selection.id==='legacy',true),...(profileHits?.anchors??[])];
     });
     diagnostic.channels.push(...states);
@@ -500,7 +493,7 @@ export class GraphRetrieval {
       channels.set(channel,candidates);
     }
     const merged=new Map<string,{node:MemoryNode;spaceId:string;memoryType:string;strengths:Map<string,number>;matches:Map<string,AnchorMatch>}>();
-    const placements=await this.activePlacements([...channels.values()].flatMap(list=>list.map(hit=>hit.node.id)));
+    const placements=await readMemberships(this.db,[...channels.values()].flatMap(list=>list.map(hit=>hit.node.id)),true);
     for(const [channel,list] of channels) {
       const best=new Map<string,number>();for(const h of list)best.set(h.node.id,Math.max(best.get(h.node.id)??-1,h.score));
       const ranked=[...best].sort((a,b)=>b[1]-a[1]);
@@ -553,11 +546,12 @@ export class GraphRetrieval {
   private async profileSearch(profileId:string,text:string,query:MemoryQuery,limit:number){
     const eligible=await this.eligibleNodeIds(await this.source.profileRetrieval.ownerIds(profileId),query);
     const rows=query.useAnchors===false ? [] : await this.source.anchors.candidates();
-    const scoped=rows.filter(row=>eligible.has(row.memory_id)&&this.matchesMembershipScope({active:true,spaceId:row.space_id,memoryType:row.memory_type} as MemoryMembership,query));
+    const scoped=this.scopedAnchors(rows,eligible,query);
     const hits=await this.source.profileRetrieval.search(profileId,text,eligible,new Set(scoped.map(row=>row.id)),limit,query.vectorAlgorithm);
-    const best=new Map<string,{score:number;version:string|undefined}>();
-    for(const hit of hits.body)if(hit.score>(best.get(hit.ownerId)?.score??-1))best.set(hit.ownerId,{score:hit.score,version:hit.version});
-    const ids=[...best].sort((a,b)=>b[1].score-a[1].score).slice(0,limit).map(([id])=>id);
+    // The index already ranks the best chunk per owner. Revalidate stored
+    // versions and permissions below after the asynchronous search.
+    const best=new Map(hits.body.slice(0,limit).map(hit=>[hit.ownerId,hit]));
+    const ids=[...best.keys()];
     const body:Array<{node:MemoryNode;score:number}>=[];
     if(ids.length){
       const nodes=await this.db.all<Array<NodeRow & {profile_version:number}>>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING},COALESCE((SELECT version FROM memory_profile_body_versions v WHERE v.memory_id=n.id),0) profile_version FROM nodes n WHERE n.id IN (${ids.map(()=>'?').join(',')})`,ids);
@@ -566,7 +560,7 @@ export class GraphRetrieval {
     }
     const anchors:Array<{memoryId:string;spaceId:string;memoryType:string;match:AnchorMatch}>=[];
     const latest=hits.anchors.length ? await this.source.anchors.candidates() : [];
-    const byId=new Map(latest.filter(row=>eligible.has(row.memory_id)&&this.matchesMembershipScope({active:true,spaceId:row.space_id,memoryType:row.memory_type} as MemoryMembership,query)).map(row=>[row.id,row]));
+    const byId=new Map(this.scopedAnchors(latest,eligible,query).map(row=>[row.id,row]));
     for(const hit of hits.anchors){const row=byId.get(hit.ownerId);if(row&&row.content_hash===hit.version)anchors.push({memoryId:row.memory_id,spaceId:row.space_id,memoryType:row.memory_type,match:{id:row.id,text:row.text,channel:'anchor-profile',similarity:hit.score}});}
     return {body,anchors,queryVector:hits.queryVector,algorithm:hits.algorithm,runtime:hits.runtime};
   }
