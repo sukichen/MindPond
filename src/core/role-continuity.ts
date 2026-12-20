@@ -292,9 +292,13 @@ export class RoleContinuityStore{
   for(const record of records.slice(offset)){const size=Buffer.byteLength(stableJSON(record))+1;if(bytes+size>input.contextBudgetBytes){if(!page.length)throw new MindPondError('material_over_budget','First complete working record exceeds the page budget',{details:{requiredBytes:bytes+size},nextAction:'Raise contextBudgetBytes. Working records are never truncated.'});break;}page.push(record);bytes+=size;}
   return {records:page,total:records.length,nextCursor:offset+page.length<records.length?Buffer.from(JSON.stringify({signature,offset:offset+page.length})).toString('base64url'):null,contextBudget:{unit:'utf8_bytes',limit:input.contextBudgetBytes,used:bytes,appliesTo:'complete working records plus reserved envelope'}};
  }
- private envelope(data:Row,budget:number){
+ private envelope<T extends Row>(data:T,budget:number){
   const result={...data,contextBudget:{unit:'utf8_bytes',limit:budget,used:0,appliesTo:'whole response'}};
-  for(let i=0;i<4;i++)result.contextBudget.used=Buffer.byteLength(JSON.stringify(result));
+  // Measure the payload once. Only the decimal width of "used" can still change.
+  const fixed=Buffer.byteLength(JSON.stringify(result))-1;
+  let width=1;
+  while(String(fixed+width).length>width)width++;
+  result.contextBudget.used=fixed+width;
   if(result.contextBudget.used>budget)throw new MindPondError('material_over_budget','Complete working-state response exceeds the budget',{details:{requiredBytes:result.contextBudget.used},nextAction:'Raise contextBudgetBytes. No record is truncated.'});
   return result;
  }

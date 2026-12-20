@@ -27,6 +27,12 @@ export const ROLE_BINDING_CHAT_POLICY = `(NOT EXISTS (
     AND chat.principal=b.principal AND chat.source IN ('codex','opencode')
 ))`;
 
+interface DirectoryRole {
+  id:string; principal:string; name:string; introduction:string; state:string; revision:number; primary_seat:string|null; created_at:number;
+  binding_id:string|null; epoch:number|null; last_seen:number|null; connector_id:string|null; runtime_id:string|null;
+  connector_name:string|null; host:string|null; host_state:string|null; chat_source:string|null; native_chat_id:string|null;
+  hasMemoryCredential:number; cloneParentId:string|null; cloneParentName:string|null; cloneRevision:number|null; cloneState:string|null;
+}
 const roleSelect = `SELECT r.*,b.id binding_id,b.epoch,b.last_seen,r.id directory_key,b.connector_id,b.runtime_id,a.name connector_name,a.host,a.state host_state,c.source chat_source,c.native_chat_id,
       EXISTS(SELECT 1 FROM memory_role_credentials c WHERE c.role_id=r.id AND c.state='active') hasMemoryCredential,
       cl.parent_id cloneParentId,cl.parent_name cloneParentName,cl.revision cloneRevision,
@@ -35,7 +41,7 @@ const roleSelect = `SELECT r.*,b.id binding_id,b.epoch,b.last_seen,r.id director
         AND ${ROLE_BINDING_CHAT_POLICY}
       LEFT JOIN role_clones cl ON cl.role_id=r.id LEFT JOIN role_clone_returns f ON f.role_id=r.id
       LEFT JOIN office_agents a ON a.id=b.connector_id LEFT JOIN role_chat_sessions c ON c.runtime_id=b.runtime_id AND c.connector_id=b.connector_id AND c.principal=b.principal`;
-function projectDirectoryRole({connector_id,connector_name,runtime_id,host,host_state,chat_source,native_chat_id,...role}:Row){
+function projectDirectoryRole({connector_id,connector_name,runtime_id,host,host_state,chat_source,native_chat_id,...role}:DirectoryRole){
   return {...role,connection:role.binding_id?{
     connectorId:connector_id,name:connector_name??connector_id,host,hostState:host_state,chat:native_chat_id?{source:chat_source,id:native_chat_id}:null,
     chatRef:runtime_id,bindingId:role.binding_id,lastSeen:role.last_seen
@@ -494,7 +500,7 @@ export class RoleStore {
   }
   async profile(id:string,a?:TrustedCallContext){
     this.admin(a);
-    const row=await this.db.get<Row>(`${roleSelect} WHERE r.id=? AND r.state<>'merged'
+    const row=await this.db.get<DirectoryRole>(`${roleSelect} WHERE r.id=? AND r.state<>'merged'
       AND (cl.role_id IS NULL OR cl.state<>'purged' AND f.archived_at IS NULL)`,[id]);
     if(!row)return fail('Role profile unavailable','not_found');
     return projectDirectoryRole(row);
@@ -505,8 +511,8 @@ export class RoleStore {
     // A stale snapshot then leaves a newer revision to fetch on the next poll.
     const revision=(await this.db.get<Row>('SELECT COALESCE(MAX(seq),0) n FROM role_events'))!.n;
     const directoryRevision=await this.directoryRevision(windows);
-    const rolePage=await adminDirectory(this.db,roleSelect,"r.state<>'merged' AND cl.role_id IS NULL",[],windows.roles);
-    const clonePage=await adminDirectory(this.db,roleSelect,"r.state<>'merged' AND cl.state<>'purged' AND f.archived_at IS NULL",[],windows.clones);
+    const rolePage=await adminDirectory<DirectoryRole>(this.db,roleSelect,"r.state<>'merged' AND cl.role_id IS NULL",[],windows.roles);
+    const clonePage=await adminDirectory<DirectoryRole>(this.db,roleSelect,"r.state<>'merged' AND cl.state<>'purged' AND f.archived_at IS NULL",[],windows.clones);
     const roles=[...rolePage.rows,...clonePage.rows].map(projectDirectoryRole);
     const pending=await adminDirectory(this.db,"SELECT p.*,p.id directory_key,c.source chat_source,c.native_chat_id,a.name connector_name,a.host,a.state host_state FROM role_applications p JOIN office_agents a ON a.id=p.connector_id LEFT JOIN role_chat_sessions c ON c.runtime_id=p.runtime_id AND c.connector_id=p.connector_id AND c.principal=p.principal","p.state='pending'",[],windows.pending);
     const mappings = await this.db.all(`SELECT rs.*,s.office_id,o.title office_title,s.enabled=1 AND o.state NOT IN ('completed','cancelled') currentSeat
