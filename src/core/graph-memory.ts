@@ -1782,15 +1782,24 @@ export class GraphMemory {
       [afterId, Math.min(200, Math.max(1, limit))]);
   }
 
+  private async nodeAccess(id: string, context?: DomainReadContext) {
+    const row = await this.db!.get<Pick<NodeRow,'domain_kind'|'domain_id'|'session_id'|'superseded_by'>>(
+      'SELECT domain_kind,domain_id,session_id,superseded_by FROM nodes WHERE id=?',[id]);
+    if (!row) return null;
+    const domain = storedDomain(row);
+    if (context) await this.assertNodeInReadableDomains({id,domain}, context);
+    return {domain, supersededBy: row.superseded_by};
+  }
+
   async memoryEditHistory(nodeId:string,context?:DomainReadContext,limit=50) {
-    if(!await this.getNodeById(nodeId,{trackAccess:false,context}))throw new MindPondError('invalid_input','Memory not found');
+    if(!await this.nodeAccess(nodeId,context))throw new MindPondError('invalid_input','Memory not found');
     return this.revisions.history(nodeId,limit);
   }
 
   async restoreMemoryEdit(nodeId:string,options:{revisionId:string;expectedUpdatedAt:number;reason:string;teamAuthorization?:string;context?:DomainReadContext},authorize?:()=>Promise<void>) {
     textField(options.reason,'reason',2000);
     if(!Number.isInteger(options.expectedUpdatedAt))throw new MindPondError('invalid_input','expectedUpdatedAt is required');
-    if(!await this.getNodeById(nodeId,{trackAccess:false,context:options.context}))throw new MindPondError('invalid_input','Memory not found');
+    if(!await this.nodeAccess(nodeId,options.context))throw new MindPondError('invalid_input','Memory not found');
     const revision=await this.revisions.get(nodeId,options.revisionId),before=revision.before.node;
     return this.editMemoryImpl(nodeId,{content:before.content,importance:before.importance,tags:JSON.parse(before.tags??'[]'),verified:!!before.verified,
       expectedUpdatedAt:options.expectedUpdatedAt,reason:options.reason,teamAuthorization:options.teamAuthorization,context:options.context},options.revisionId,authorize);
@@ -1802,29 +1811,31 @@ export class GraphMemory {
     await authorize?.();
     const editKey=patch.idempotencyKey ? 'edit:'+nodeId+':'+textField(patch.idempotencyKey,'idempotencyKey',256) : undefined;
     const editHash=editKey ? digest({nodeId,...patch,idempotencyKey:undefined}) : undefined;
-    if(editKey) {
-      // A completed edit is replayed before re-preparing anchors against a
-      // potentially newer body. Authorization is still checked today.
-      const current=await this.getNodeById(nodeId,{trackAccess:false,context:patch.context});
-      if(!current)throw new MindPondError('scope_denied','Memory unavailable for edit receipt');
-      if(current.domain.kind==='session')await this.assertSessionWritable(current.domain.id);
-      await this.assertTeamWrite(current.domain,patch.teamAuthorization,'edit');
-      const prior=await this.db!.get<{request_hash:string;payload:string}>('SELECT request_hash,payload FROM memory_receipts WHERE key=?',[editKey]);
-      if(prior){
-        if(prior.request_hash!==editHash)throw new MindPondError('idempotency_conflict','edit key reused with different payload');
-        return JSON.parse(prior.payload);
-      }
-    }
+    // Repeat authorization and receipt lookup inside the transaction after any
+    // slow encoding. Reading the body needs neither vector nor profile hydration.
+    const target = async () => {
+      const row=await this.db!.get<NodeRow>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE id=?`,[nodeId]);
+      if(!row)throw new MindPondError('not_found',`node not found: ${nodeId}`,{field:'nodeId'});
+      const node=rowToNode(row);
+      if(patch.context)await this.assertNodeInReadableDomains(node,patch.context);
+      if(node.domain.kind==='session')await this.assertSessionWritable(node.domain.id);
+      await this.assertTeamWrite(node.domain,patch.teamAuthorization,'edit');
+      const prior=editKey?await this.db!.get<{request_hash:string;payload:string}>('SELECT request_hash,payload FROM memory_receipts WHERE key=?',[editKey]):undefined;
+      if(prior && prior.request_hash!==editHash)throw new MindPondError('idempotency_conflict','edit key reused with different payload');
+      return {node,prior};
+    };
     let prepared:Awaited<ReturnType<AnchorStore['prepare']>>|undefined;
-    if(patch.anchors!==undefined || patch.dimensions!==undefined) {
-      if(patch.expectedUpdatedAt===undefined)throw new Error('Anchor/dimension edits require expectedUpdatedAt');
-      const current=await this.getNodeById(nodeId,{trackAccess:false,context:patch.context});
-      if(!current)throw new Error('Memory not found');
-      const dims=patch.dimensions===undefined?(current.dimensions??[]):normalizeDimensions(patch.dimensions,current.dimension);
-      await this.assertDimensions(dims,current.dimensions);
-      if(patch.anchors!==undefined){
-        const placements=dimensionPlacements(await this.getMemberships(nodeId,{activeOnly:true}),dims,current.dimension,current.dimensions,patch.replaceMembershipIds);
-        prepared=await this.anchors.prepare(normalizeAnchors(patch.anchors,patch.content ?? current.content,placements));
+    if(editKey || patch.anchors!==undefined || patch.dimensions!==undefined || patch.content!==undefined) {
+      const {node:current,prior}=await target();
+      if(prior)return JSON.parse(prior.payload);
+      if(patch.anchors!==undefined || patch.dimensions!==undefined) {
+        if(patch.expectedUpdatedAt===undefined)throw new Error('Anchor/dimension edits require expectedUpdatedAt');
+        const dims=patch.dimensions===undefined?(current.dimensions??[]):normalizeDimensions(patch.dimensions,current.dimension);
+        await this.assertDimensions(dims,current.dimensions);
+        if(patch.anchors!==undefined){
+          const placements=dimensionPlacements(await this.getMemberships(nodeId,{activeOnly:true}),dims,current.dimension,current.dimensions,patch.replaceMembershipIds);
+          prepared=await this.anchors.prepare(normalizeAnchors(patch.anchors,patch.content ?? current.content,placements));
+        }
       }
     }
     if(patch.replaceMembershipIds!==undefined && (patch.dimensions===undefined||patch.expectedUpdatedAt===undefined||!patch.reason?.trim()||!Array.isArray(patch.replaceMembershipIds)||new Set(patch.replaceMembershipIds).size!==patch.replaceMembershipIds.length||patch.replaceMembershipIds.some(id=>typeof id!=='string'||!id)))throw new Error('Explicit membership reclassification requires dimensions, version, reason and distinct membership IDs');
@@ -1840,23 +1851,15 @@ export class GraphMemory {
       await this.db!.exec('BEGIN IMMEDIATE');
       try {
         await authorize?.();
-        const before = await this.getNodeById(nodeId, { trackAccess: false });
-        if (!before) throw new Error('Memory not found');
-        if (patch.context) await this.assertNodeInReadableDomains(before, patch.context);
-        if(before.domain.kind==='session')await this.assertSessionWritable(before.domain.id);
-        await this.assertTeamWrite(before.domain, patch.teamAuthorization, 'edit');
-        if(editKey) {
-          const prior=await this.db!.get<any>('SELECT request_hash,payload FROM memory_receipts WHERE key=?',[editKey]);
-          if(prior) {
-            if(prior.request_hash!==editHash)throw new MindPondError('idempotency_conflict','edit key reused with different payload');
-            await this.db!.exec('COMMIT');
-            return JSON.parse(prior.payload);
-          }
+        const {node:before,prior}=await target();
+        if(prior){
+          await this.db!.exec('COMMIT');
+          return JSON.parse(prior.payload);
         }
         if ((patch.expectedUpdatedAt !== undefined && patch.expectedUpdatedAt !== before.updatedAt) ||
           (patch.expectedContent !== undefined && patch.expectedContent !== before.content)) throw new Error('stale_snapshot: memory was edited; reload before saving');
-        const restoring=restoreRevisionId?await this.revisions.assertRestorable(nodeId,restoreRevisionId):undefined;
         const beforeSnapshot=await this.revisions.snapshot(nodeId);
+        const restoring=restoreRevisionId?await this.revisions.assertRestorable(nodeId,restoreRevisionId,beforeSnapshot):undefined;
         const after = { ...before, content: patch.content ?? before.content, importance: patch.importance ?? before.importance,
           tags: patch.tags ?? before.tags, verified: patch.verified ?? before.verified, updatedAt: Math.max(this.now(), before.updatedAt + 1) };
         await this.db!.run('UPDATE nodes SET content = ?, importance = ?, tags = ?, verified = ?, updated_at = ? WHERE id = ?',
@@ -1892,7 +1895,7 @@ export class GraphMemory {
         if(newSources) {
           await this.db!.run('DELETE FROM memory_sources WHERE memory_id=?',[nodeId]);
           if(newSources.length)await this.db!.run('INSERT INTO memory_sources(memory_id,payload) VALUES (?,?)',[nodeId,stableJSON(newSources)]);
-          await this.growth.audit('memory_sources_updated',{before:before.sourceRefs,after:newSources},nodeId);
+          await this.growth.audit('memory_sources_updated',{before:beforeSnapshot.sources,after:newSources},nodeId);
           await this.growth.bump();
         }
         if(restoring) {
@@ -2482,22 +2485,15 @@ export class GraphMemory {
   }): Promise<void> {
     if (!this.db) return;
     try {
-      // O04/T17: attribute the entry to the affected node's domain so
-      // scope-filtered actionLogPage readers can trust the isolation.
-      let domainKind: string | null = entry.domain?.kind ?? null;
-      let domainId: string | null = entry.domain?.id ?? null;
-      const refNode = entry.nodeId ?? entry.fromId ?? entry.toId;
-      if (refNode) {
-        const n = await this.db.get<any>('SELECT domain_kind, domain_id FROM nodes WHERE id = ?', [refNode]);
-        domainKind = n?.domain_kind ?? domainKind;
-        domainId = n?.domain_id ?? domainId;
-      }
+      // Resolve ownership at insert time. A deleted node uses its pre-delete domain.
       await this.db.run(
         `INSERT INTO memory_action_log (ts, action, node_id, edge_id, from_id, to_id, label, weight, reason, domain_kind, domain_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(n.domain_kind,?), COALESCE(n.domain_id,?)
+         FROM (SELECT 1) LEFT JOIN nodes n ON n.id=?`,
         [Date.now(), entry.action, entry.nodeId ?? null, entry.edgeId ?? null,
          entry.fromId ?? null, entry.toId ?? null, entry.label ?? null,
-         entry.weight ?? null, entry.reason ?? null, domainKind, domainId]
+         entry.weight ?? null, entry.reason ?? null, entry.domain?.kind ?? null, entry.domain?.id ?? null,
+         entry.nodeId ?? entry.fromId ?? entry.toId ?? null]
       );
     } catch (err: unknown) {
       this.auditWriteFailures++;
@@ -2972,9 +2968,9 @@ export class GraphMemory {
     if (!this.db) throw new Error('Database not initialized');
     const row = await this.db.get<any>(`SELECT from_id, to_id, label, weight FROM edges WHERE id = ?`, [edgeId]);
     if (!row) return false;
-    const source = await this.getNodeById(row.from_id, { trackAccess: false, context });
+    const source = await this.nodeAccess(row.from_id, context);
     if (!source) return false;
-    if (context) await this.getNodeById(row.to_id, { trackAccess: false, context });
+    if (context && !await this.nodeAccess(row.to_id, context)) return false;
     await this.assertTeamWrite(source.domain, teamAuthorization, 'association');
     await this.db.run(`DELETE FROM edges WHERE id = ?`, [edgeId]);
     await this.db.run(`DELETE FROM memory_associations WHERE id = ?`, [`legacy-assoc:${edgeId}`]);
@@ -3012,7 +3008,7 @@ export class GraphMemory {
     return this.growthWrite(async () => {
     if (!this.db) return false;
     if (oldNodeId === replacementNodeId) return false;
-    const old=await this.getNodeById(oldNodeId,{trackAccess:false}),replacement=await this.getNodeById(replacementNodeId,{trackAccess:false});
+    const old=await this.nodeAccess(oldNodeId),replacement=await this.nodeAccess(replacementNodeId);
     if(!old || !replacement)return false;
     if(!sameDomain(old.domain,replacement.domain))throw new MindPondError('scope_denied','Supersession cannot cross memory domains');
     if(replacement.supersededBy)throw new MindPondError('invalid_input','Replacement must be current; supersession cycles are forbidden');
@@ -3035,10 +3031,11 @@ export class GraphMemory {
     const row = await this.db.get<any>(`SELECT * FROM nodes WHERE id = ?`, [nodeId]);
     if (!row) return null;
 
-    const node:MemoryNode = { ...rowToNode(row, true), ...(this.growth ? await this.growth.metadata(nodeId) : {}) };
+    const node=rowToNode(row, true);
     // M02.b: bounded entries enforcing a host context reject before any
     // side effect (access tracking included).
     if (opts.context) await this.assertNodeInReadableDomains(node, opts.context);
+    if(this.growth)Object.assign(node,await this.growth.metadata(nodeId));
     node.anchors=await this.anchors.list(nodeId);
 
     // Access tracking defaults ON for direct lookups (preserves historical
@@ -3058,9 +3055,9 @@ export class GraphMemory {
     return this.growthWrite(async () => {
     await authorize?.();
     if (!this.db) throw new Error('Database not initialized');
-    const node = await this.getNodeById(nodeId, { trackAccess: false });
-    if (node && context) await this.assertNodeInReadableDomains(node, context);
-    if (node) await this.assertTeamWrite(node.domain, teamAuthorization, 'delete');
+    const node = await this.nodeAccess(nodeId, context);
+    if (!node) throw new MindPondError('not_found',`node not found: ${nodeId}`,{field:'nodeId'});
+    await this.assertTeamWrite(node.domain, teamAuthorization, 'delete');
     // ON DELETE SET NULL alone would resurrect obsolete facts. Preserve their
     // excluded state without inventing a replacement or retaining deleted text.
     const dependents=await this.db.all<Array<{id:string;domain_kind:string;domain_id:string}>>('SELECT id,domain_kind,domain_id FROM nodes WHERE superseded_by=? AND id!=?',[nodeId,nodeId]);
@@ -3083,7 +3080,7 @@ export class GraphMemory {
     await this.db.run(`DELETE FROM nodes WHERE id = ?`, [nodeId]);
     this.vectorIndex.remove(nodeId);
     this.zhVectorIndex?.remove(nodeId);
-    await this.logAction({ action: 'node_deleted', nodeId, domain:node?.domain, reason });
+    await this.logAction({ action: 'node_deleted', nodeId, domain:node.domain, reason });
     await this.bumpIndexGeneration();
     });
   }

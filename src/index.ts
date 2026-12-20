@@ -4,6 +4,7 @@ import { MemoryPipelineManager } from './core/memory-pipeline.js';
 import { MemoryConsolidation } from './core/memory-consolidation.js';
 import { LLMClient } from './core/llm.js';
 import type { MemoryDomainRef, DomainReadContext } from './core/domain.js';
+import { MindPondError } from './core/errors.js';
 import { defaultDatabasePath } from './core/runtime-paths.js';
 export { normalizeDomain, signTeamWriteGrant, verifyTeamWriteGrant } from './core/domain.js';
 export type { MemoryDomainRef, MemoryDomainKind, TeamOperation, TeamWriteGrant } from './core/domain.js';
@@ -11,6 +12,15 @@ export { EMBEDDING_PRESETS,embeddingProfileSchema,embeddingRuntimeSchema,reranke
 export type { EmbeddingProfile,EmbeddingRuntime,RetrievalConfig,RetrievalConfigInput,RerankerProfile } from './core/embedding-profiles.js';
 export type { ProfileEncoder,ProfileEmbeddingResult,EmbeddingRole } from './core/profile-embedding.js';
 export type { ProfileRetrievalDependencies } from './core/profile-retrieval.js';
+
+// Keep the SDK's boolean result while testing existence under the graph writer lock.
+async function changed(write: Promise<unknown>) {
+  try { await write; return true; }
+  catch (error) {
+    if (error instanceof MindPondError && error.code==='not_found' && error.field==='nodeId') return false;
+    throw error;
+  }
+}
 
 // ─── The one capability the host may supply ─────────────────────────────────
 
@@ -201,18 +211,12 @@ export class MindPond {
 
   /** Atomic edit; source changes require expectedUpdatedAt from a fresh read. */
   async update(nodeId: string, patch: Parameters<GraphMemory['editMemory']>[1]): Promise<boolean> {
-    const existing = await this.graph.getNodeById(nodeId, { trackAccess: false });
-    if (!existing) return false;
-    await this.graph.editMemory(nodeId, patch);
-    return true;
+    return changed(this.graph.editMemory(nodeId, patch));
   }
 
   /** Hard-delete a node (cascade edges, fully audited). 删除就是删除 — the action log is the history. */
   async remove(nodeId: string, reason = 'host-requested delete'): Promise<boolean> {
-    const existing = await this.graph.getNodeById(nodeId, { trackAccess: false });
-    if (!existing) return false;
-    await this.graph.deleteNode(nodeId, reason);
-    return true;
+    return changed(this.graph.deleteNode(nodeId, reason));
   }
 
   /** Hard-delete one edge by id (audited). */
@@ -317,7 +321,8 @@ export type { PipelineConfig } from './core/memory-pipeline.js';
 export { MemoryConsolidation } from './core/memory-consolidation.js';
 export type { ConsolidationConfig } from './core/memory-consolidation.js';
 export type { LLMClient, ChatMessage, ChatOptions, ChatResponse } from './core/llm.js';
-export { MindPondError, toStructuredError, httpStatus } from './core/errors.js';
+export { MindPondError };
+export { toStructuredError, httpStatus } from './core/errors.js';
 export type { MindPondErrorCode, ErrorShape } from './core/errors.js';
 export { WorkDriver, TransientModelError } from './core/work-driver.js';
 export type { ModelAdapter, ModelCallContext, WorkPond, WorkTurnContext, WorkTurnResult, WorkDriverOptions, WorkDriverResult, WorkFinishInput, WorkOutcome } from './core/work-driver.js';

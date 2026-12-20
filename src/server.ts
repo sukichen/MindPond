@@ -582,8 +582,6 @@ app.post('/api/memory/update', async (req, res) => {
     if (!nodeId || typeof nodeId !== 'string') return fail(res, 400, 'nodeId (string) required');
     const ctx = resolveContext(req, { sessionId, domains, scope }, res);
     if (ctx === null) return;
-    const existing = await graphMemory.getNodeById(nodeId, { trackAccess: false });
-    if (!existing) return fail(res, 404, `node not found: ${nodeId}`);
     ok(res, await graphMemory.editMemory(nodeId, { content, dimensions, replaceMembershipIds, anchors, importance, tags, verified, expectedUpdatedAt, expectedContent, sourceRefs, reason, teamAuthorization, context: coreContext(ctx) }));
   } catch (err) {
     failErr(res, err, 409);
@@ -596,8 +594,6 @@ app.post('/api/memory/delete', async (req, res) => {
     if (!nodeId || typeof nodeId !== 'string') return fail(res, 400, 'nodeId (string) required');
     const ctx = resolveContext(req, { sessionId, domains, scope }, res);
     if (ctx === null) return;
-    const existing = await graphMemory.getNodeById(nodeId, { trackAccess: false });
-    if (!existing) return fail(res, 404, `node not found: ${nodeId}`);
     await graphMemory.deleteNode(nodeId, typeof reason === 'string' ? reason : 'host-requested delete', teamAuthorization, coreContext(ctx));
     ok(res, { deleted: true });
   } catch (err) {

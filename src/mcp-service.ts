@@ -431,9 +431,7 @@ if (toolProfile !== 'office') {
       if(input.items)return expandBatch(graphMemory,input,context);
       const nodeId=input.nodeId!;
       const node = await graphMemory.getNodeById(nodeId, { trackAccess: true, context });
-      if (!node) {
-        return { error: `node not found: ${nodeId}` };
-      }
+      if (!node) throw new MindPondError('not_found','Memory not found in the readable scope',{field:'nodeId'});
       const {id,dimension,layer,content,importance,tags,createdAt}=node;
       return {id,dimension,layer,content,importance,tags,createdAt};
     },
@@ -555,8 +553,6 @@ if (toolProfile !== 'office') {
     },
     async ({ nodeId, reason, sessionId, domains, teamAuthorization }) => {
       const context = nodeContext(sessionId, domains);
-      const existing = await graphMemory.getNodeById(nodeId, { trackAccess: false, context });
-      if (!existing) return { error: `node not found: ${nodeId}` };
       await graphMemory.deleteNode(nodeId, reason ?? 'host-requested delete', teamAuthorization, context);
       return { deleted: true };
     },
@@ -572,7 +568,8 @@ if (toolProfile !== 'office') {
     },
     async ({ edgeId, reason, teamAuthorization }) => {
       const deleted = await graphMemory.deleteEdge(edgeId, reason ?? 'host-requested delete', teamAuthorization, callerContext());
-      return deleted ? { deleted: true } : { error: `edge not found: ${edgeId}` };
+      if (!deleted) throw new MindPondError('not_found','Edge not found in the readable scope',{field:'edgeId'});
+      return { deleted: true };
     },
   );
 

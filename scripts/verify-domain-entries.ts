@@ -266,6 +266,10 @@ async function main(): Promise<void> {
     ok(delNoCtx.status !== 200, `delete without context → reject (got ${delNoCtx.status})`);
     const delOwn = await http(port, 'POST', '/api/memory/delete', { nodeId: disposable.id, sessionId: 'S1' });
     ok(delOwn.status === 200, `delete disposable with sessionId=S1 → 200 (got ${delOwn.status})`);
+    for (const action of ['update','delete']) {
+      const missing = await http(port,'POST','/api/memory/'+action,{nodeId:disposable.id,sessionId:'S1',tags:['gone']});
+      ok(missing.status===404 && missing.body.code==='not_found',`HTTP ${action} reports a missing node`);
+    }
 
     console.log('--- HTTP: profile entries require context ---');
     const profNoCtx = await http(port, 'POST', '/api/memory/profile/get', { membershipId: 'missing-membership' });
@@ -300,6 +304,11 @@ async function main(): Promise<void> {
     // ================= MCP matrix =================
     console.log('--- MCP: memory_get / expand / connections / update require context ---');
     mcp = await McpClient.start(dir);
+    for (const name of ['memory_expand','memory_delete','memory_update','memory_edge_delete']) {
+      const args = name==='memory_edge_delete' ? {edgeId:'absent'} : {nodeId:disposable.id};
+      const missing = await mcp.call(name,{...args,sessionId:'S1'});
+      ok(missing.raw?.isError && missing.json?.error?.code==='not_found',`${name} returns a structured missing-record error`);
+    }
     const mcpNoCtx = await mcp.call('memory_get', { nodeId: s1.id });
     ok(mcpNoCtx.isError, `memory_get without context → error (got ${JSON.stringify(mcpNoCtx.raw).slice(0, 200)})`);
     const mcpWrong = await mcp.call('memory_get', { nodeId: s1.id, sessionId: 'S2' });

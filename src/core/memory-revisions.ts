@@ -3,6 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { digest, stableJSON } from './growth.js';
 import { MindPondError } from './errors.js';
 
+type RevisionSnapshot = Awaited<ReturnType<MemoryRevisions['snapshot']>>;
+
+function withoutVectors(snapshot: RevisionSnapshot) {
+  return {...snapshot, anchors:snapshot.anchors.map(({embedding,embeddingModel,zhEmbedding,zhModel,...anchor})=>anchor)};
+}
+
 /** Human edits are revisions, not database rollback points. Deleted nodes
  * cascade their history too; this store never resurrects purged material. */
 export class MemoryRevisions {
@@ -27,7 +33,7 @@ export class MemoryRevisions {
   }
   /** Include topology/evidence revisions; equal body text alone is not a
    * sufficient concurrency token after membership or relationship changes. */
-  async fingerprint(id:string,legacy=false) {
+  async fingerprint(id:string,legacy=false,current?:RevisionSnapshot) {
     const associations=await this.db.all<any[]>(`SELECT a.* FROM memory_associations a WHERE
       a.member_a_id IN (SELECT id FROM memory_memberships WHERE memory_id=?) OR
       a.member_b_id IN (SELECT id FROM memory_memberships WHERE memory_id=?) ORDER BY a.id`,[id,id]);
@@ -35,15 +41,17 @@ export class MemoryRevisions {
       a.member_a_id IN (SELECT id FROM memory_memberships WHERE memory_id=?) OR
       a.member_b_id IN (SELECT id FROM memory_memberships WHERE memory_id=?) ORDER BY e.id`,[id,id]);
     const edges=await this.db.all<any[]>('SELECT * FROM edges WHERE from_id=? OR to_id=? ORDER BY id',[id,id]);
-    const snapshot=await this.snapshot(id);
-    if(legacy)delete snapshot.node.primary_dimension;
-    const semantic={...snapshot,anchors:snapshot.anchors.map(({embedding,embeddingModel,zhEmbedding,zhModel,...a})=>a)};
+    const semantic=withoutVectors(current ?? await this.snapshot(id));
+    if (legacy) {
+      semantic.node = {...semantic.node};
+      delete semantic.node.primary_dimension;
+    }
     return digest(stableJSON({snapshot:semantic,associations,evidence,edges}));
   }
-  async record(id:string,before:Awaited<ReturnType<MemoryRevisions['snapshot']>>,reason:string,restoresRevisionId?:string) {
+  async record(id:string,before:RevisionSnapshot,reason:string,restoresRevisionId?:string) {
     const revisionId=randomUUID(),after=await this.snapshot(id);
     await this.db.run('INSERT INTO memory_edit_revisions(id,memory_id,created_at,before_snapshot,after_snapshot,after_fingerprint,reason,restores_revision_id) VALUES (?,?,?,?,?,?,?,?)',
-      [revisionId,id,after.node.updated_at,stableJSON(before),stableJSON(after),await this.fingerprint(id),reason,restoresRevisionId??null]);
+      [revisionId,id,after.node.updated_at,stableJSON(before),stableJSON(after),await this.fingerprint(id,false,after),reason,restoresRevisionId??null]);
     return revisionId;
   }
   async get(id:string,revisionId:string) {
@@ -51,9 +59,9 @@ export class MemoryRevisions {
     if(!row)throw new MindPondError('invalid_input','Revision not found for this memory');
     return {...row,before:JSON.parse(row.before_snapshot),after:JSON.parse(row.after_snapshot)};
   }
-  async assertRestorable(id:string,revisionId:string) {
+  async assertRestorable(id:string,revisionId:string,current:RevisionSnapshot) {
     const row=await this.get(id,revisionId);
-    if(await this.fingerprint(id,!Object.prototype.hasOwnProperty.call(row.after.node,'primary_dimension'))!==row.after_fingerprint)throw new MindPondError('stale_version','Memory, memberships or relationships changed after this edit; compare history and create a new edit instead');
+    if(await this.fingerprint(id,!Object.prototype.hasOwnProperty.call(row.after.node,'primary_dimension'),current)!==row.after_fingerprint)throw new MindPondError('stale_version','Memory, memberships or relationships changed after this edit; compare history and create a new edit instead');
     const profile=await this.db.get<any>(`SELECT 1 FROM memory_memberships m WHERE m.memory_id=? AND
       (EXISTS(SELECT 1 FROM profile_records p WHERE p.membership_id=m.id) OR EXISTS(SELECT 1 FROM profile_supports s WHERE s.source_id=m.id)) LIMIT 1`,[id]);
     if(profile)throw new MindPondError('stale_version','Memory is a profile or supports one; revise through organization with its evidence instead of undoing in place');
@@ -62,13 +70,13 @@ export class MemoryRevisions {
   async history(id:string,limit=50) {
     if(!Number.isInteger(limit)||limit<1||limit>100)throw new MindPondError('invalid_input','history limit must be 1–100');
     const rows=await this.db.all<any[]>('SELECT * FROM memory_edit_revisions WHERE memory_id=? ORDER BY created_at DESC,id DESC LIMIT ?',[id,limit]);
-    const visible=(raw:string)=>{const value=JSON.parse(raw);return {...value,anchors:value.anchors.map(({embedding,embeddingModel,zhEmbedding,zhModel,...a}:any)=>a)};};
+    const visible=(raw:string)=>withoutVectors(JSON.parse(raw));
     return rows.map(r=>({id:r.id,at:r.created_at,reason:r.reason,restoresRevisionId:r.restores_revision_id??undefined,
       before:visible(r.before_snapshot),after:visible(r.after_snapshot)}));
   }
   /** Called only inside the same write transaction as the version recheck.
    * Increment versions; keep new placements inactive rather than erasing them. */
-  async restoreDetails(id:string,before:Awaited<ReturnType<MemoryRevisions['snapshot']>>,now:number) {
+  async restoreDetails(id:string,before:RevisionSnapshot,now:number) {
     const dimensions=JSON.parse(before.node.dimensions??'[]');
     const primary=Object.prototype.hasOwnProperty.call(before.node,'primary_dimension') ? before.node.primary_dimension
       : dimensions.includes(before.node.dimension)?before.node.dimension:dimensions[0]??before.node.dimension;
