@@ -9,6 +9,7 @@ import { open, type Database } from 'sqlite';
 import sqlite3 from 'sqlite3';
 import { createModuleLogger } from '../infra/logger.js';
 import { anchorIssueField, AnchorStore, diagnoseAnchors, normalizeAnchors, type MemoryAnchor } from './anchors.js';
+import { communityTags } from './memory-consolidation.js';
 import { ASSOCIATIVE_LABELS, mirrorLegacyEdges, admitDegreeNeighbour, DEFAULT_MAX_ASSOCIATION_DEGREE, degreeNeighbours, degreeRepairPlan, evictDegreeNeighbour } from './association-degree.js';
 import { CollaborationStore } from './collaboration.js';
 import { ConnectionCoordinator } from './connection-coordinator.js';
@@ -88,6 +89,9 @@ function edgeWeight(weight:number) {
   return Math.max(0, Math.min(1,weight));
 }
 const personalProfile = "domain_kind='personal' AND domain_id='default' AND session_id IS NULL";
+const consolidationScope = `superseded_by IS NULL AND ((${personalProfile}) OR
+      (domain_kind='session' AND session_id=domain_id AND EXISTS (
+        SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused'))))`;
 const stripLegacyEditBodies = `UPDATE memory_action_log SET reason=json_remove(reason,'$.before','$.after')
   WHERE action='node_updated' AND reason LIKE '%"before"%' AND json_valid(reason)`;
 
@@ -3090,16 +3094,31 @@ export class GraphMemory {
   /** Apply scope and grouping before LIMIT. The compatibility organizer can
    * write personal or per-session summaries, never scoped role/office data. */
   async consolidationSources(request: {atoms: true} | {since: number; limit: number} | {ids: string[]}) {
-    const eligible = `superseded_by IS NULL AND ((${personalProfile}) OR
-      (domain_kind='session' AND session_id=domain_id AND EXISTS (
-        SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused'))))`;
     if ('ids' in request)
-      return this.nodePage(`${eligible} AND id IN (SELECT value FROM json_each(?))`, [JSON.stringify(request.ids)], request.ids.length);
+      return this.nodePage(`${consolidationScope} AND id IN (SELECT value FROM json_each(?))`, [JSON.stringify(request.ids)], request.ids.length);
     if ('since' in request)
-      return this.nodePage(`${eligible} AND layer IN ('L1','L2') AND created_at>? ORDER BY created_at DESC`, [request.since], request.limit);
-    return this.nodePage(`${eligible} AND layer='L1' AND NOT EXISTS
+      return this.nodePage(`${consolidationScope} AND layer IN ('L1','L2') AND created_at>? ORDER BY created_at DESC`, [request.since], request.limit);
+    return this.nodePage(`${consolidationScope} AND layer='L1' AND NOT EXISTS
       (SELECT 1 FROM edges e JOIN nodes target ON target.id=e.to_id AND target.layer='L2'
        WHERE e.from_id=n.id AND e.label='aggregates') ORDER BY created_at ASC`, [], 2000);
+  }
+
+  async tagConsolidationCommunities() {
+    if (!this.db) return { communities: 0, tagged: 0 };
+    return this.growthWrite(async () => {
+      const edges = await this.db!.all<Array<{from_id:string;to_id:string}>>(`
+        WITH eligible AS (SELECT id,domain_kind,domain_id FROM nodes n WHERE ${consolidationScope})
+        SELECT e.from_id,e.to_id FROM edges e JOIN eligible a ON a.id=e.from_id
+        JOIN eligible b ON b.id=e.to_id AND a.domain_kind=b.domain_kind AND a.domain_id=b.domain_id
+        WHERE e.label IN (SELECT value FROM json_each(?)) ORDER BY e.rowid`, [JSON.stringify(ASSOCIATIVE_LABELS)]);
+      if (edges.length < 10) return { communities: 0, tagged: 0 };
+      const {communities, tags} = communityTags(edges);
+      if (!tags.size) return { communities, tagged: 0 };
+      const result = await this.db!.run(`UPDATE nodes AS n SET tags=json_insert(n.tags,'$[#]',t.value)
+        FROM json_each(?) t WHERE n.id=t.key AND NOT EXISTS (
+          SELECT 1 FROM json_each(n.tags) old WHERE old.value=t.value)`, [JSON.stringify(Object.fromEntries(tags))]);
+      return { communities, tagged: result.changes ?? 0 };
+    });
   }
 
   /** Generic paged listing with optional filters. Embeddings excluded. */

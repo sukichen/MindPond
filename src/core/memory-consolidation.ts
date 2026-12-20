@@ -74,6 +74,40 @@ const DEFAULT_CONFIG: ConsolidationConfig = {
   edgeReviewBatchSize: 12,
 };
 
+/** Label propagation over undirected neighbours. Only groups of at least
+ * three receive a machine tag. Inputs contain no memory bodies. */
+export function communityTags(edges: Array<{from_id:string;to_id:string}>) {
+  const neighbours = new Map<string, Set<string>>();
+  function connect(id:string, other:string) {
+    if (!neighbours.has(id)) neighbours.set(id, new Set());
+    neighbours.get(id)!.add(other);
+  }
+  for (const {from_id, to_id} of edges) {
+    connect(from_id, to_id);
+    connect(to_id, from_id);
+  }
+  const labels = new Map([...neighbours.keys()].map(id => [id, id]));
+  for (let pass = 0; pass < 10; pass++) {
+    let changed = false;
+    for (const [id, group] of neighbours) {
+      const counts = new Map<string, number>();
+      for (const member of group) {
+        const label = labels.get(member)!;
+        counts.set(label, (counts.get(label) ?? 0) + 1);
+      }
+      let best = labels.get(id)!, max = 0;
+      for (const [label, count] of counts) if (count > max) { best = label; max = count; }
+      if (best !== labels.get(id)) { labels.set(id, best); changed = true; }
+    }
+    if (!changed) break;
+  }
+  const sizes = new Map<string, number>();
+  for (const label of labels.values()) sizes.set(label, (sizes.get(label) ?? 0) + 1);
+  const tags = new Map<string, string>();
+  for (const [id, label] of labels) if (sizes.get(label)! >= 3) tags.set(id, 'community:' + label.slice(0, 8));
+  return { communities: [...sizes.values()].filter(n => n >= 3).length, tags };
+}
+
 // ─── Consolidation Engine ─────────────────────────────────────────────────────
 
 export class MemoryConsolidation {
@@ -641,80 +675,8 @@ ${relatedText}
     return 0;
   }
 
-  /**
-   * Community detection via label propagation (no LLM, no embedding — pure graph topology).
-   * Finds clusters of tightly-connected memories (e.g. "K10 debugging cluster", "ai-teacher cluster").
-   * Communities become L2 scene candidates and get tagged on member nodes.
-   */
-  async detectCommunities(): Promise<{ communities: number; tagged: number }> {
-    if (!this.graphMemory) return { communities: 0, tagged: 0 };
-    const db = (this.graphMemory as any).db;
-    if (!db) return { communities: 0, tagged: 0 };
-
-    // Load associative edges for topology (deleted edges are gone for good)
-    const edges = await db.all(`SELECT from_id, to_id, label FROM edges WHERE label IN ('related','similar-to','caused-by','fixes','supports')`);
-    if (edges.length < 10) return { communities: 0, tagged: 0 };
-
-    // Build adjacency
-    const adj = new Map<string, Set<string>>();
-    for (const e of edges) {
-      if (!adj.has(e.from_id)) adj.set(e.from_id, new Set());
-      if (!adj.has(e.to_id)) adj.set(e.to_id, new Set());
-      adj.get(e.from_id)!.add(e.to_id);
-      adj.get(e.to_id)!.add(e.from_id);
-    }
-
-    // Label propagation: each node adopts the most common label among neighbors
-    const labels = new Map<string, string>();
-    const ids = [...adj.keys()];
-    for (const id of ids) labels.set(id, id);
-    for (let iter = 0; iter < 10; iter++) {
-      let changed = 0;
-      // Asynchronous update in random-ish order
-      for (const id of ids) {
-        const neighbors = adj.get(id)!;
-        if (neighbors.size === 0) continue;
-        const counts = new Map<string, number>();
-        for (const n of neighbors) {
-          const l = labels.get(n);
-          if (l) counts.set(l, (counts.get(l) ?? 0) + 1);
-        }
-        let best = labels.get(id)!;
-        let bestCount = 0;
-        for (const [l, c] of counts) if (c > bestCount) { best = l; bestCount = c; }
-        if (best !== labels.get(id)) { labels.set(id, best); changed++; }
-      }
-      if (changed === 0) break;
-    }
-
-    // Group into communities (min size 3)
-    const groups = new Map<string, string[]>();
-    for (const [id, label] of labels) {
-      if (!groups.has(label)) groups.set(label, []);
-      groups.get(label)!.push(id);
-    }
-    const communities = [...groups.entries()].filter(([, members]) => members.length >= 3);
-
-    // Tag member nodes with community id (merge into existing tags)
-    let tagged = 0;
-    for (const [label, members] of communities) {
-      const communityTag = `community:${label.slice(0, 8)}`;
-      for (const nodeId of members) {
-        try {
-          const node = await this.graphMemory.getNodeById(nodeId, { trackAccess: false });
-          if (!node) continue;
-          const tags = Array.isArray(node.tags) ? [...node.tags] : [];
-          if (!tags.includes(communityTag)) {
-            tags.push(communityTag);
-            await db.run(`UPDATE nodes SET tags = ? WHERE id = ?`, [JSON.stringify(tags), nodeId]);
-            tagged++;
-          }
-        } catch { /* skip individual failures */ }
-      }
-    }
-
-    logger.info(`🏘️ Community detection: ${communities.length} communities (≥3 members), ${tagged} nodes tagged`);
-    return { communities: communities.length, tagged };
+  detectCommunities() {
+    return this.graphMemory.tagConsolidationCommunities();
   }
 
   // ─── Nightly Maintenance ("Deep Sleep") ────────────────────────────────────

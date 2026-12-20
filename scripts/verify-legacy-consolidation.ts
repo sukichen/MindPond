@@ -337,6 +337,23 @@ try {
     assert.equal((await g.getUnscopedNodesByLayer('L3')).length, 1);
     ok('Global profiles exclude other domains and concurrent commits consume one offer exactly once');
 
+    // Two cliques with ten edges each. Maintenance may only tag the personal one.
+    for (const owner of [domain, undefined]) {
+      const group: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        const {id} = await g.createNode({dimension:'fact', content:'Cluster ' + i, tags:['existing'], domain:owner});
+        for (const other of group) await g.createEdge(other, id, 'related', 0.5);
+        group.push(id);
+      }
+      assert.equal((await flow.detectCommunities()).tagged, owner ? 0 : 5);
+      const tags = (await g.getNodeById(group[0], {trackAccess:false}))!.tags;
+      assert.equal(tags[0], 'existing');
+      if (owner) assert.equal(tags.length, 1);
+      else assert.match(tags[1], /^community:/);
+    }
+    assert.equal((await flow.detectCommunities()).tagged, 0);
+    ok('Maintenance tags eligible communities once and leaves other domains untouched');
+
     const id1a = await g.saveMessage('s-m', '继续', 'user', 'm1');
     const id1b = await g.saveMessage('s-m', '继续', 'user', 'm1');
     assert.equal(id1b, id1a, 'same messageId re-delivery must return the original L0 node');
