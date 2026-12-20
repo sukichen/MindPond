@@ -54,6 +54,8 @@ if(process.argv[2]==='--worker') {
     await graph.upsertEdge(neighbours[5].id,hub.id,'supports',0.8);
     assert.equal((await degreeNeighbours(db,hub.id)).length,6,'duplicate scope/legacy/reverse rows consume one slot');
     const newcomer=await create('newcomer');
+    await assert.rejects(graph.createEdge(newcomer.id,hub.id,'related',0.3),/neighbour limit/);
+    assert.equal(await graph.upsertEdge(hub.id,newcomer.id,'supports',0.3),null);
     await assert.rejects(link(newcomer,hub,0.4),/neighbour limit/);
     await assert.rejects(link(hub,newcomer,0.3,true),/neighbour limit/);
     await link(newcomer,hub,0.95);
@@ -63,6 +65,22 @@ if(process.argv[2]==='--worker') {
     await graph.upsertEdge(hub.id,neighbours[0].id,'derived_from',1);
     assert.equal((await degreeNeighbours(db,hub.id)).length,6,'provenance does not consume slots');
     console.log('PASS bidirectional canonical cap, multi-space/legacy deduplication, weak rejection and stronger replacement');
+
+    const a=await graph.createNode({dimension:'fact',content:'Direct SDK source',embedding:vector});
+    const b=await graph.createNode({dimension:'fact',content:'Direct SDK target',embedding:vector});
+    const direct=await graph.createEdge(a.id,b.id,'related',1);
+    assert.equal((await graph.upsertEdge(a.id,b.id,'related',0.2))?.weight,1);
+    assert.equal((await graph.createEdge(a.id,b.id,'related',0.3)).id,direct.id);
+    const reverse=await graph.createEdge(b.id,a.id,'supports',0.8);
+    const mirror=async()=>db.get('SELECT weight FROM memory_associations WHERE member_a_id IN (SELECT id FROM memory_memberships WHERE memory_id IN (?,?))',[a.id,b.id]);
+    assert.equal((await mirror()).weight,0.8);
+    await graph.updateEdgeWeight(reverse.id,0.2,'review');
+    assert.equal((await mirror()).weight,0.3);
+    await graph.deleteEdge(direct.id);
+    assert.equal((await mirror()).weight,0.2);
+    await graph.deleteEdge(reverse.id);
+    assert.equal(await mirror(),undefined);
+    console.log('PASS direct and reinforced edges share one cap and keep the strongest surviving link');
 
     const left=await create('left'),right=await create('right');
     for(let i=0;i<6;i++) {

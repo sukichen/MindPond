@@ -9,7 +9,7 @@ import { open, type Database } from 'sqlite';
 import sqlite3 from 'sqlite3';
 import { createModuleLogger } from '../infra/logger.js';
 import { anchorIssueField, AnchorStore, diagnoseAnchors, normalizeAnchors, type MemoryAnchor } from './anchors.js';
-import { admitDegreeNeighbour, DEFAULT_MAX_ASSOCIATION_DEGREE, degreeNeighbours, degreeRepairPlan, evictDegreeNeighbour } from './association-degree.js';
+import { ASSOCIATIVE_LABELS, mirrorLegacyEdges, admitDegreeNeighbour, DEFAULT_MAX_ASSOCIATION_DEGREE, degreeNeighbours, degreeRepairPlan, evictDegreeNeighbour } from './association-degree.js';
 import { CollaborationStore } from './collaboration.js';
 import { ConnectionCoordinator } from './connection-coordinator.js';
 import { assemblePresentedRecall, assembleRecall, EXPANSION_HINT, recallEntry, validateContextBudget } from './context-assembly.js';
@@ -83,6 +83,10 @@ export * from './graph-types.js';
  * space, so migration never invents a cross-space relationship.
  */
 const logger = createModuleLogger('graph-memory');
+function edgeWeight(weight:number) {
+  if (!Number.isFinite(weight)) throw new MindPondError('invalid_input','weight must be finite',{field:'weight'});
+  return Math.max(0, Math.min(1,weight));
+}
 const personalProfile = "domain_kind='personal' AND domain_id='default' AND session_id IS NULL";
 const stripLegacyEditBodies = `UPDATE memory_action_log SET reason=json_remove(reason,'$.before','$.after')
   WHERE action='node_updated' AND reason LIKE '%"before"%' AND json_valid(reason)`;
@@ -329,7 +333,7 @@ export class GraphMemory {
       driver: sqlite3.Database,
     }));
 
-    await initializeGraphSchema(this.db, this.dataPath, GraphMemory.ASSOCIATIVE_LABELS, entry => this.logAction(entry));
+    await initializeGraphSchema(this.db, this.dataPath, entry => this.logAction(entry));
     this.growth = new GrowthStore(this.db, this.clock);
     await this.growth.init();
     await this.db.exec(invalidateSupportedReviews);
@@ -2434,31 +2438,6 @@ export class GraphMemory {
     });
   }
 
-  async createEdge(fromId: string, toId: string, label: string, weight = 0.5): Promise<MemoryEdge> {
-    return this.growthWrite(async () => {
-    if (!this.db) throw new Error('Database not initialized');
-    if (fromId === toId) throw new Error('Self-referential edges not allowed');
-    if (!GraphMemory.VALID_EDGE_LABELS.has(label)) throw new Error(`Unsupported edge label: ${label}`);
-
-    const clamped = Math.max(0, Math.min(1, weight));
-    const existing = await this.db.get<any>(
-      `SELECT id, created_at FROM edges WHERE from_id = ? AND to_id = ? AND label = ?`, [fromId, toId, label]
-    );
-    if (existing) {
-      await this.db.run(`UPDATE edges SET weight = ? WHERE id = ?`, [clamped, existing.id]);
-      await this.logAction({ action: 'edge_reweighted', edgeId: existing.id, fromId, toId, label, weight: clamped, reason: 'structural edge update' });
-      return { id: existing.id, fromId, toId, label, weight: clamped, createdAt: existing.created_at };
-    }
-    const edge: MemoryEdge = { id: crypto.randomUUID(), fromId, toId, label, weight: clamped, createdAt: Date.now() };
-    await this.db.run(
-      `INSERT INTO edges (id, from_id, to_id, label, weight, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-      [edge.id, edge.fromId, edge.toId, edge.label, edge.weight, edge.createdAt]
-    );
-    await this.logAction({ action: 'edge_created', edgeId: edge.id, fromId, toId, label, weight: clamped });
-    return edge;
-    });
-  }
-
   /**
    * Append-only audit log for ALL memory mutations (user requirement 2026-09-03:
    * "记录所有的memory操作，以后可以debug"). Never throws — logging must not
@@ -2791,19 +2770,16 @@ export class GraphMemory {
     return row ? rowToEdge(row) : null;
   }
 
-  /**
-   * Nudge one edge's weight (nightly edge review). Audited as edge_reweighted
-   * with the actual applied value.
-   */
   async updateEdgeWeight(edgeId: string, weight: number, reason: string): Promise<boolean> {
     if (!this.db) return false;
-    const clamped = Math.max(0, Math.min(1, weight));
-    const res = await this.db.run(`UPDATE edges SET weight = ? WHERE id = ?`, [clamped, edgeId]);
-    const changed = (res.changes ?? 0) > 0;
-    if (changed) {
-      await this.logAction({ action: 'edge_reweighted', edgeId, weight: clamped, reason });
-    }
-    return changed;
+    return this.growthWrite(async () => {
+      const row=await this.db!.get<{fromId:string;toId:string;label:string;weight:number}>(
+        'UPDATE edges SET weight=? WHERE id=? RETURNING from_id AS fromId,to_id AS toId,label,weight',[edgeWeight(weight),edgeId]);
+      if(!row)return false;
+      if(ASSOCIATIVE_LABELS.includes(row.label))await mirrorLegacyEdges(this.db!,row);
+      await this.logAction({action:'edge_reweighted',edgeId,...row,reason});
+      return true;
+    });
   }
 
   /**
@@ -2834,114 +2810,63 @@ export class GraphMemory {
     }));
   }
 
-  /**
-   * Degree guard (user design 2026-09-03): each node holds at most
-   * six different associative neighbours (incoming and outgoing) (related/similar-to/caused-by/fixes/supports).
-   * Structural edges (derived_from/aggregates/distills/mentions) are exempt —
-   * they are the layer skeleton and must never be evicted.
-   * When full and the new edge's weight beats the weakest existing one,
-   * the weakest edge is HARD-DELETED (user: "踢掉的边就是踢掉了，不用留invalid_at")
-   * — the deletion is recorded in memory_action_log for audit.
-   */
-  private static readonly ASSOCIATIVE_LABELS = new Set(['related', 'similar-to', 'caused-by', 'fixes', 'supports']);
-  private static readonly STRUCTURAL_LABELS = new Set(['derived_from', 'aggregates', 'distills', 'mentions', 'parent-of']);
   private static readonly VALID_EDGE_LABELS = new Set([
-    ...GraphMemory.ASSOCIATIVE_LABELS, ...GraphMemory.STRUCTURAL_LABELS, 'contradicts',
+    ...ASSOCIATIVE_LABELS, 'derived_from', 'aggregates', 'distills', 'mentions', 'parent-of', 'contradicts',
   ]);
+
+  private capacityError() {
+    return new MindPondError('invalid_input', `Association neighbour limit ${this.maxAssociationDegree} reached; new weight must exceed the weakest existing neighbour`, {
+      nextAction: 'Keep the existing associations or supply stronger evidence for a higher weight.',
+    });
+  }
 
   private async requireAssociationCapacity(a: string, b: string, weight: number, oneWay = false,
     authorizeEviction?: (memoryAId:string, memoryBId:string) => Promise<void>): Promise<void> {
     if (!(await admitDegreeNeighbour(this.db!, a, b, weight, this.maxAssociationDegree, oneWay, authorizeEviction)))
-      throw new MindPondError('invalid_input', `Association neighbour limit ${this.maxAssociationDegree} reached; new weight must exceed the weakest existing neighbour`, {
-        nextAction: 'Keep the existing associations or supply stronger evidence for a higher weight.',
-      });
+      throw this.capacityError();
   }
 
   private async enforceDegreeCap(fromId: string, toId: string, label: string, newWeight: number): Promise<boolean> {
-    if (!GraphMemory.ASSOCIATIVE_LABELS.has(label)) return true;
+    if (!ASSOCIATIVE_LABELS.includes(label)) return true;
     if (await admitDegreeNeighbour(this.db!, fromId, toId, newWeight, this.maxAssociationDegree)) return true;
     await this.logAction({ action: 'edge_rejected', fromId, toId, label, weight: newWeight,
       reason: `degree cap ${this.maxAssociationDegree}; new weight does not exceed weakest neighbour` });
     return false;
   }
 
-  /**
-   * Create or strengthen an edge. If the same (from, to, label) edge exists,
-   * bump its weight toward 1.0 instead of replacing it (keeps stable edge id,
-   * rewards repeatedly-confirmed associations — used by nightly edge weaving).
-   */
-  async upsertEdge(fromId: string, toId: string, label: string, weight = 0.5): Promise<MemoryEdge | null> {
-    return this.growthWrite(() => this.upsertEdgeLocked(fromId, toId, label, weight));
+  /** Set an exact weight. Both SDK entry points apply the same two-sided cap. */
+  async createEdge(fromId: string, toId: string, label: string, weight = 0.5): Promise<MemoryEdge> {
+    const edge=await this.growthWrite(() => this.writeEdgeLocked(fromId,toId,label,weight,'replace'));
+    if(!edge)throw this.capacityError();
+    return edge;
   }
 
-  private async upsertEdgeLocked(fromId: string, toId: string, label: string, weight = 0.5): Promise<MemoryEdge | null> {
+  /** Reinforce an existing edge. Weak new neighbours are refused with null. */
+  async upsertEdge(fromId: string, toId: string, label: string, weight = 0.5): Promise<MemoryEdge | null> {
+    return this.growthWrite(() => this.writeEdgeLocked(fromId,toId,label,weight,'reinforce'));
+  }
+
+  private async writeEdgeLocked(fromId:string, toId:string, label:string, weight:number, mode:'replace'|'reinforce') {
     if (!this.db) throw new Error('Database not initialized');
     if (fromId === toId) throw new Error('Self-referential edges not allowed');
     if (!GraphMemory.VALID_EDGE_LABELS.has(label)) throw new Error(`Unsupported edge label: ${label}`);
-    if (!Number.isFinite(weight)) throw new Error('weight must be finite');
-    const clamped = Math.max(0, Math.min(1, weight));
+    const clamped=edgeWeight(weight);
+    const existing = await this.db.get<{id:string;weight:number;created_at:number}>(
+      'SELECT id,weight,created_at FROM edges WHERE from_id=? AND to_id=? AND label=?',[fromId,toId,label]);
+    if (!existing && !await this.enforceDegreeCap(fromId,toId,label,clamped)) return null;
 
-    // Capacity check and write form one transaction. Without this, concurrent
-    // hosts each observe a free slot and all insert past the degree cap.
-    {
-      const existing = await this.db.get<any>(
-        `SELECT id, weight, created_at FROM edges WHERE from_id = ? AND to_id = ? AND label = ?`,
-        [fromId, toId, label]
-      );
-      if (existing) {
-        const next = Math.min(0.95, existing.weight + (1 - existing.weight) * clamped);
-        await this.db.run(`UPDATE edges SET weight = ? WHERE id = ?`, [next, existing.id]);
-        await this.syncLegacyAssociationLocked({ id: existing.id, fromId, toId, label, weight: next, createdAt: existing.created_at });
-        await this.logAction({ action: 'edge_reinforced', edgeId: existing.id, fromId, toId, label, weight: next });
-        return { id: existing.id, fromId, toId, label, weight: next, createdAt: existing.created_at };
-      }
-
-      if (!(await this.enforceDegreeCap(fromId, toId, label, clamped))) {
-        return null;
-      }
-      const edge: MemoryEdge = { id: crypto.randomUUID(), fromId, toId, label, weight: clamped, createdAt: Date.now() };
-      await this.db.run(
-        `INSERT INTO edges (id, from_id, to_id, label, weight, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-        [edge.id, edge.fromId, edge.toId, edge.label, edge.weight, edge.createdAt]
-      );
-      await this.syncLegacyAssociationLocked(edge);
-      await this.logAction({ action: 'edge_created', edgeId: edge.id, fromId, toId, label, weight: clamped });
-      return edge;
-    }
-  }
-
-  /** Compatibility bridge for the pre-space upsertEdge API.  It only mirrors
-   * an associative edge when both bodies share their single legacy space;
-   * callers that use real spaces must use upsertAssociation explicitly. */
-  private async syncLegacyAssociationLocked(edge: MemoryEdge): Promise<void> {
-    if (!this.db || !GraphMemory.ASSOCIATIVE_LABELS.has(edge.label)) return;
-    const ends=await this.db.all<Array<{domain_kind:string;domain_id:string}>>('SELECT domain_kind,domain_id FROM nodes WHERE id IN (?,?)',[edge.fromId,edge.toId]);
-    if(ends.length!==2 || ends[0].domain_kind!==ends[1].domain_kind || ends[0].domain_id!==ends[1].domain_id)return;
-    const rows = await this.db.all<any>(
-      `SELECT m.id, m.space_id, m.memory_type
-         FROM memory_memberships m
-        WHERE m.memory_id IN (?, ?) AND m.active = 1
-          AND m.space_id LIKE 'legacy:%'`,
-      [edge.fromId, edge.toId]
-    );
-    const byScope = new Map<string, string[]>();
-    for (const row of rows) {
-      const key = `${row.space_id}\u0000${row.memory_type}`;
-      const ids = byScope.get(key) ?? [];
-      ids.push(row.id);
-      byScope.set(key, ids);
-    }
-    for (const [key, ids] of byScope) {
-      if (ids.length !== 2) continue;
-      const [spaceId, memoryType] = key.split('\u0000');
-      const [memberA, memberB] = ids[0] < ids[1] ? [ids[0], ids[1]] : [ids[1], ids[0]];
-      await this.db.run(
-        `INSERT INTO memory_associations (id, space_id, memory_type, member_a_id, member_b_id, weight, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(space_id,memory_type,member_a_id,member_b_id) DO UPDATE SET weight = MAX(weight,excluded.weight), updated_at = excluded.updated_at`,
-        [`legacy-assoc:${edge.id}`, spaceId, memoryType, memberA, memberB, edge.weight, edge.createdAt, Date.now()]
-      );
-    }
+    const reinforce=existing && mode==='reinforce';
+    const edge:MemoryEdge={
+      id:existing?.id ?? crypto.randomUUID(), fromId, toId, label, createdAt:existing?.created_at ?? Date.now(),
+      weight:reinforce ? Math.max(existing.weight,Math.min(0.95,existing.weight+(1-existing.weight)*clamped)) : clamped,
+    };
+    if(existing) await this.db.run('UPDATE edges SET weight=? WHERE id=?',[edge.weight,edge.id]);
+    else await this.db.run('INSERT INTO edges(id,from_id,to_id,label,weight,created_at) VALUES (?,?,?,?,?,?)',
+      [edge.id,fromId,toId,label,edge.weight,edge.createdAt]);
+    if(ASSOCIATIVE_LABELS.includes(label)) await mirrorLegacyEdges(this.db,edge);
+    const action = !existing ? 'edge_created' : reinforce ? 'edge_reinforced' : 'edge_reweighted';
+    await this.logAction({action,edgeId:edge.id,fromId,toId,label,weight:edge.weight});
+    return edge;
   }
 
   /**
@@ -2958,7 +2883,10 @@ export class GraphMemory {
     if (context && !await this.nodeAccess(row.to_id, context)) return false;
     await this.assertTeamWrite(source.domain, teamAuthorization, 'association');
     await this.db.run(`DELETE FROM edges WHERE id = ?`, [edgeId]);
-    await this.db.run(`DELETE FROM memory_associations WHERE id = ?`, [`legacy-assoc:${edgeId}`]);
+    if (ASSOCIATIVE_LABELS.includes(row.label)) {
+      await this.db.run('DELETE FROM memory_associations WHERE id=?', [`legacy-assoc:${edgeId}`]);
+      await mirrorLegacyEdges(this.db,{fromId:row.from_id,toId:row.to_id});
+    }
     await this.logAction({
       action: 'edge_deleted', edgeId, fromId: row.from_id, toId: row.to_id,
       label: row.label, weight: row.weight, reason,

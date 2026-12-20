@@ -4,6 +4,26 @@ export const ASSOCIATIVE_LABELS = ['related', 'similar-to', 'caused-by', 'fixes'
 export const DEFAULT_MAX_ASSOCIATION_DEGREE = 6;
 const labels = ASSOCIATIVE_LABELS.map(label => `'${label}'`).join(',');
 
+// Migration and direct SDK writes share the same matching rule. Never
+// infer a membership for another domain, a named space or another dimension.
+export async function mirrorLegacyEdges(db: Database, pair?: {fromId:string;toId:string}) {
+  await db.run(`INSERT OR IGNORE INTO memory_associations
+      (id,space_id,memory_type,member_a_id,member_b_id,weight,created_at,updated_at)
+    SELECT 'legacy-assoc:'||e.id, ma.space_id, ma.memory_type, MIN(ma.id,mb.id), MAX(ma.id,mb.id),
+           e.weight, e.created_at, ${pair ? '?' : 'e.created_at'}
+    FROM edges e JOIN nodes a ON a.id=e.from_id JOIN nodes b ON b.id=e.to_id
+    JOIN memory_memberships ma ON ma.memory_id=a.id AND ma.space_id='legacy:'||a.dimension AND ma.memory_type=a.dimension
+    JOIN memory_memberships mb ON mb.memory_id=b.id AND mb.space_id=ma.space_id AND mb.memory_type=ma.memory_type
+    WHERE e.label IN (${labels}) AND a.dimension=b.dimension
+      AND a.domain_kind=b.domain_kind AND a.domain_id=b.domain_id
+      ${pair ? `AND ((e.from_id=? AND e.to_id=?) OR (e.from_id=? AND e.to_id=?))
+        AND ma.active=1 AND mb.active=1 ORDER BY e.weight DESC,e.id LIMIT 1
+        ON CONFLICT(space_id,memory_type,member_a_id,member_b_id) DO UPDATE SET
+          weight=excluded.weight,updated_at=excluded.updated_at
+          WHERE id LIKE 'legacy-assoc:%' AND weight<>excluded.weight` : ''}`,
+    pair?[Date.now(),pair.fromId,pair.toId,pair.toId,pair.fromId]:[]);
+}
+
 /** Count canonical neighbours, across directions, memberships and legacy rows.
  * Archived history is not traversable. Private → team references consume only
  * the private source's budget: team recall cannot traverse their incoming side.

@@ -3,6 +3,7 @@ import { type Database } from 'sqlite';
 import { getErrorMessage } from './errors.js';
 import { createModuleLogger } from '../infra/logger.js';
 import type { GraphMemory } from './graph-memory.js';
+import { mirrorLegacyEdges } from './association-degree.js';
 import { reviewSchema } from './incremental-review.js';
 import { reservePrivateBackup } from './sqlite-files.js';
 
@@ -18,7 +19,6 @@ async function columns(db: Database, table: 'nodes' | 'nodes_zh' | 'organization
 export async function initializeGraphSchema(
   db: Database,
   dataPath: string,
-  associationLabels: ReadonlySet<string>,
   logAction: GraphMemory['logAction'],
 ): Promise<void> {
   // Multi-process safety (host agent + mindpond-server may share one DB file):
@@ -464,25 +464,7 @@ export async function initializeGraphSchema(
        FROM nodes WHERE NOT EXISTS (SELECT 1 FROM memory_memberships m WHERE m.memory_id = nodes.id)`,
     [now, now]
   );
-  const oldAssociative = [...associationLabels].map(() => '?').join(',');
-  await db.run(
-    `INSERT OR IGNORE INTO memory_associations
-       (id, space_id, memory_type, member_a_id, member_b_id, weight, created_at, updated_at)
-     SELECT 'legacy-assoc:' || e.id, 'legacy:' || a.dimension, a.dimension,
-            CASE WHEN ma.id < mb.id THEN ma.id ELSE mb.id END,
-            CASE WHEN ma.id < mb.id THEN mb.id ELSE ma.id END,
-            e.weight, e.created_at, e.created_at
-       FROM edges e
-       JOIN nodes a ON a.id = e.from_id
-       JOIN nodes b ON b.id = e.to_id
-       JOIN memory_memberships ma ON ma.memory_id = a.id
-           AND ma.space_id = 'legacy:' || a.dimension AND ma.memory_type = a.dimension
-       JOIN memory_memberships mb ON mb.memory_id = b.id
-           AND mb.space_id = 'legacy:' || b.dimension AND mb.memory_type = b.dimension
-      WHERE e.label IN (${oldAssociative}) AND a.dimension = b.dimension
-        AND a.domain_kind=b.domain_kind AND a.domain_id=b.domain_id`,
-    [...associationLabels]
-  );
+  await mirrorLegacyEdges(db);
   await db.exec(`
     CREATE TABLE IF NOT EXISTS organization_payloads (
       job_id TEXT PRIMARY KEY REFERENCES organization_jobs(id) ON DELETE CASCADE,
