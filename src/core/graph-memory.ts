@@ -84,6 +84,8 @@ export * from './graph-types.js';
  */
 const logger = createModuleLogger('graph-memory');
 const personalProfile = "domain_kind='personal' AND domain_id='default' AND session_id IS NULL";
+const stripLegacyEditBodies = `UPDATE memory_action_log SET reason=json_remove(reason,'$.before','$.after')
+  WHERE action='node_updated' AND reason LIKE '%"before"%' AND json_valid(reason)`;
 
 const actionLogSelect='SELECT id,ts,action,node_id AS nodeId,edge_id AS edgeId,from_id AS fromId,to_id AS toId,weight,reason FROM memory_action_log n';
 type LogEntry = {
@@ -1898,10 +1900,12 @@ export class GraphMemory {
           await this.db!.run('UPDATE nodes SET embedding = ?,embedding_profile=? WHERE id = ?', [embedding.length ? Buffer.from(new Float32Array(embedding).buffer) : null,legacyEmbeddingIdentity(),nodeId]);
           if(zhEmbedding.length)await this.db!.run('INSERT OR REPLACE INTO nodes_zh(id,embedding,embedding_profile) VALUES (?,?,?)',[nodeId,Buffer.from(new Float32Array(zhEmbedding).buffer),legacyZhEmbeddingIdentity()]);
         }
-        await this.db!.run('INSERT INTO memory_action_log (ts, action, node_id, reason) VALUES (?, ?, ?, ?)',
-          [after.updatedAt, 'node_updated', nodeId, JSON.stringify({ before: { content: before.content, tags: before.tags, importance: before.importance }, after: { content: after.content, tags: after.tags, importance: after.importance },reason:patch.reason??'memory edit' })]);
         await this.db!.run("UPDATE memory_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'index_generation'");
-        const revisionId=await this.revisions.record(nodeId,beforeSnapshot,patch.reason??'memory edit',restoreRevisionId);
+        const reason=patch.reason??'memory edit';
+        const revisionId=await this.revisions.record(nodeId,beforeSnapshot,reason,restoreRevisionId);
+        // Only the revision store owns full edit snapshots. Audit survives deletion.
+        await this.db!.run('INSERT INTO memory_action_log (ts, action, node_id, reason) VALUES (?, ?, ?, ?)',
+          [after.updatedAt,'node_updated',nodeId,JSON.stringify({revisionId,reason,bodyChanged:before.content!==after.content})]);
         if(editKey)await this.db!.run('INSERT INTO memory_receipts(key,request_hash,payload) VALUES (?,?,?)',[editKey,editHash,stableJSON({updated:true,revisionId})]);
         if(restoreRevisionId)await this.db!.run('INSERT INTO memory_action_log(ts,action,node_id,reason) VALUES (?,?,?,?)',
           [after.updatedAt,'memory_edit_restored',nodeId,stableJSON({revisionId,restoresRevisionId:restoreRevisionId,reason:patch.reason})]);
@@ -3047,6 +3051,10 @@ export class GraphMemory {
     const db=this.db!, now=Date.now();
     const [where,key]='nodeId' in target ? ['id=?',target.nodeId] : ["domain_kind='session' AND domain_id=?",target.sessionId];
     const selected=`SELECT id FROM nodes WHERE ${where}`;
+    // Older edits embedded both bodies in the audit. Strip these copies on
+    // explicit deletion only, including earlier deletions in a purged session.
+    const edits='nodeId' in target ? 'node_id=?' : `(${where}) OR node_id IN (${selected})`;
+    await db.run(`${stripLegacyEditBodies} AND (${edits})`,'nodeId' in target ? [key] : [key,key]);
     // Preserve the excluded state of surviving facts whose replacement disappears.
     const surviving=await db.all<{id:string;superseded_by:string}[]>(
       `SELECT id,superseded_by FROM nodes WHERE superseded_by IN (${selected}) AND NOT (${where})`,[key,key]);
@@ -3428,17 +3436,18 @@ export class GraphMemory {
   }
 
   async clearAll(sessionId?: string): Promise<number> {
-    return this.growthWrite(async()=>{
-    if (!this.db) throw new Error('Database not initialized');
-    if(sessionId!==undefined) {
-      textField(sessionId,'sessionId',256);
-      return this.deleteMemoryRows({sessionId},'session cleared');
-    }
-    this.vectorIndex.clear();
-    this.zhVectorIndex?.clear();
-    await this.db.exec(`DELETE FROM nodes; DELETE FROM edges;`);
-    await this.bumpIndexGeneration();
-    return 0; // exec doesn't return changes easily
+    return this.growthWrite(async () => {
+      if (!this.db) throw new Error('Database not initialized');
+      if (sessionId !== undefined) {
+        textField(sessionId,'sessionId',256);
+        return this.deleteMemoryRows({sessionId},'session cleared');
+      }
+      await this.db.run(stripLegacyEditBodies);
+      await this.db.exec('DELETE FROM nodes; DELETE FROM edges;');
+      this.vectorIndex.clear();
+      this.zhVectorIndex?.clear();
+      await this.bumpIndexGeneration();
+      return 0;
     });
   }
 

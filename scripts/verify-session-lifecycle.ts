@@ -123,6 +123,12 @@ async function main(): Promise<void> {
       source: 'knowledge',
     });
     assert.ok(a.id && b.id && personal.id);
+    const edited=await g.editMemory(a.id,{content:'SESSION_LIFE_TOKEN_A investigation updated.'});
+    const update=(await g.memoryHistory(a.id,{sessionId:'life-s1'})).log.find(entry=>entry.action==='node_updated');
+    assert.deepEqual(update && 'details' in update && update.details,{bodyChanged:true,revisionId:edited.revisionId});
+    assert.deepEqual(await leakScan(dbFile,'life-s1',['SESSION_LIFE_TOKEN_A']),[]);
+    // A record written by the previous version must be cleaned up on purge too.
+    await g.logAction({nodeId:b.id,action:'node_updated',reason:JSON.stringify({before:{content:'SESSION_LIFE_TOKEN_B'},after:{content:'SESSION_LIFE_TOKEN_A'}})});
 
     // A durable profile over the session material (so purge has profile
     // history to clean), via the real organization flow.

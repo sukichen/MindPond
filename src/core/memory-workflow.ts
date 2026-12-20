@@ -53,8 +53,9 @@ export class MemoryWorkflow {
   }
 
   async memoryHistory(nodeId: string, context: DomainReadContext = {}, before?: number, limit=30,includeContent=false) {
-    const node=await this.graph.getNodeById(nodeId,{trackAccess:false,context});
-    if(!node)throw new MindPondError('scope_denied','Memory is absent or outside the current readable context');
+    const visible=await this.db.get(`SELECT 1 FROM nodes n WHERE n.id=? AND ${READABLE_DOMAIN_SQL}`,
+      [nodeId,JSON.stringify(resolveReadDomains(context))]);
+    if(!visible)throw new MindPondError('scope_denied','Memory is absent or outside the current readable context');
     const page=await this.graph.actionLogPage({nodeId,context,before,limit});
     const log=[];
     for(const entry of page.log) {
@@ -64,7 +65,7 @@ export class MemoryWorkflow {
         const payload=JSON.parse(entry.reason??'null');
         if(payload && typeof payload==='object') {
           reason=typeof payload.reason==='string'?payload.reason:typeof payload.basis?.reason==='string'?payload.basis.reason:null;
-          details=Object.fromEntries(['tool','recallId','runId','mode','depth','score','spaceId','memoryType','path','stageId','itemId','code','completed','failed'].filter(key=>payload[key]!==undefined).map(key=>[key,payload[key]]));
+          details=Object.fromEntries(['tool','recallId','runId','mode','depth','score','spaceId','memoryType','path','stageId','itemId','code','completed','failed','revisionId','bodyChanged'].filter(key=>payload[key]!==undefined).map(key=>[key,payload[key]]));
           if(payload.before?.content!==undefined || payload.after?.content!==undefined)details.bodyChanged=payload.before?.content!==payload.after?.content;
         }
       }catch{}
