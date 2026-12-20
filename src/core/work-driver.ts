@@ -18,6 +18,7 @@
  *    exactly one persistent outcome survives a cancel/commit race (T08).
  *
  * `now` and `delay` are injectable so fault tests run on a controlled clock. */
+import { getErrorMessage } from './errors.js';
 import type { MemoryDomainRef } from './domain.js';
 
 /** Context handed to every model call. */
@@ -112,7 +113,6 @@ export class TransientModelError extends Error {
   constructor(message: string) { super(message); this.name = 'TransientModelError'; }
 }
 
-const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 const pause = (ms:number,signal?:AbortSignal) => new Promise<void>(resolve=>{
   const done=()=>{clearTimeout(timer);signal?.removeEventListener('abort',done);resolve();};
   const timer=setTimeout(done,ms);signal?.addEventListener('abort',done,{once:true});
@@ -206,7 +206,7 @@ export class WorkDriver {
         try { await this.pond.renewHostWork(claim.id, claim.leaseToken); }
         catch (error) {
           if(renewal.signal.aborted)return;
-          renewLost = messageOf(error);
+          renewLost = getErrorMessage(error);
           this.externalAbort.abort();
           return;
         }
@@ -242,12 +242,12 @@ export class WorkDriver {
           const transient = error instanceof TransientModelError
             || (error instanceof Error && /temporarily_unavailable|SQLITE_BUSY|database is locked/i.test(error.message));
           if (!transient) {
-            const status = await this.tryFinish(claim, { outcome: 'failed', reason: `model_failed: ${messageOf(error)}` });
+            const status = await this.tryFinish(claim, { outcome: 'failed', reason: `model_failed: ${getErrorMessage(error)}` });
             return status
-              ? result({ finalStatus: status === 'pending' ? 'deferred' : status as WorkDriverResult['finalStatus'], turns, error: messageOf(error) })
+              ? result({ finalStatus: status === 'pending' ? 'deferred' : status as WorkDriverResult['finalStatus'], turns, error: getErrorMessage(error) })
               : result({ finalStatus: 'lost', turns });
           }
-          if (remain() <= 0) return result({ finalStatus: 'deferred', turns, budgetExhausted: true, error: messageOf(error) });
+          if (remain() <= 0) return result({ finalStatus: 'deferred', turns, budgetExhausted: true, error: getErrorMessage(error) });
           // Transient: bounded backoff inside the same request budget (T05).
           await sleep(this.backoffMs);
         }
@@ -315,7 +315,7 @@ export class WorkDriver {
       });
       return status;
     } catch (error) {
-      this.lastError = `finish rejected: ${messageOf(error)}`;
+      this.lastError = `finish rejected: ${getErrorMessage(error)}`;
       return null;
     }
   }

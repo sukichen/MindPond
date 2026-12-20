@@ -1,6 +1,6 @@
 import * as crypto from 'crypto';
 import { type Database } from 'sqlite';
-import { getErrorMessage } from '../infra/errors.js';
+import { getErrorMessage } from './errors.js';
 import { createModuleLogger } from '../infra/logger.js';
 import type { GraphMemory } from './graph-memory.js';
 import { reviewSchema } from './incremental-review.js';

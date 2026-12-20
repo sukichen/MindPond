@@ -7,7 +7,6 @@ import * as crypto from 'crypto';
 import * as path from 'path';
 import { open, type Database } from 'sqlite';
 import sqlite3 from 'sqlite3';
-import { getErrorMessage } from '../infra/errors.js';
 import { createModuleLogger } from '../infra/logger.js';
 import { anchorIssueField, AnchorStore, diagnoseAnchors, normalizeAnchors, type MemoryAnchor } from './anchors.js';
 import { admitDegreeNeighbour, DEFAULT_MAX_ASSOCIATION_DEGREE, degreeNeighbours, degreeRepairPlan, evictDegreeNeighbour } from './association-degree.js';
@@ -20,7 +19,7 @@ import { domainKey, normalizeDomain, resolveReadDomains, sameDomain, verifyTeamW
 import type { RetrievalConfigInput } from './embedding-profiles.js';
 import { acceptsUnlabelledZhVectors, getZhEmbeddingService, isChineseText, legacyZhEmbeddingIdentity, zhDims, zhEnabled } from './embedding-zh.js';
 import { acceptsUnlabelledLegacyVectors, getEmbeddingService, legacyEmbeddingIdentity } from './embedding.js';
-import { MindPondError } from './errors.js';
+import { getErrorMessage, MindPondError } from './errors.js';
 import { asOfSchema, linkNotes, relationSchema, sourceWindows } from './evidence-context.js';
 import { RecallHistory } from './graph-recall-history.js';
 import { HUMAN_OWNED_NODE_SQL, bufferToVector, NODE_COLUMNS_NO_EMBEDDING, rowToEdge, rowToMembership, rowToNode, safeParse, storedDomain, type NodeRow } from './graph-records.js';
@@ -3476,7 +3475,7 @@ export class GraphMemory {
     return this.retrieval.search(query);
   }
 
-  retrievalCoverage(){return {indexedVectors:this.vectorIndex.getStats().totalItems,collectionCutoff:null,auditProcessWriteFailures:this.auditWriteFailures,text:this.textIndexReady?'fts5-trigram-with-complete-short-query-fallback':'paged-like',outputBounded:true};}
+  retrievalCoverage(){return {indexedVectors:this.vectorIndex.size,collectionCutoff:null,auditProcessWriteFailures:this.auditWriteFailures,text:this.textIndexReady?'fts5-trigram-with-complete-short-query-fallback':'paged-like',outputBounded:true};}
   async retrievalReadiness(){
     const profile=await this.profileRetrieval.select();
     const {primary,chinese,localInference}=retrievalStatus();

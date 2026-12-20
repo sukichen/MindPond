@@ -1,13 +1,12 @@
 import * as crypto from 'crypto';
 import { type Database } from 'sqlite';
-import { getErrorMessage } from '../infra/errors.js';
 import { createModuleLogger } from '../infra/logger.js';
 import { AnchorStore, type AnchorMatch } from './anchors.js';
 import { resolveReadDomains, sameDomain, type MemoryDomainRef } from './domain.js';
 import { embeddingRuntimeSchema } from './embedding-profiles.js';
 import { getZhEmbeddingService, isChineseText } from './embedding-zh.js';
 import { getEmbeddingService } from './embedding.js';
-import { MindPondError } from './errors.js';
+import { getErrorMessage, MindPondError } from './errors.js';
 import type { GraphMemory } from './graph-memory.js';
 import { NODE_COLUMNS_NO_EMBEDDING, NODE_COLUMNS_NO_EMBEDDING_N, rowToMembership, rowToNode, type NodeRow } from './graph-records.js';
 import { type MemoryAssociation, type MemoryMembership, type MemoryNode, type MemoryQuery, type RetrievalDiagnostics, type SearchResult, type SearchResults } from './graph-types.js';

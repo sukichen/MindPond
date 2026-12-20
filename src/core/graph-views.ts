@@ -1,8 +1,7 @@
 import { createModuleLogger } from '../infra/logger.js';
 import { type Database } from 'sqlite';
-import { getErrorMessage } from '../infra/errors.js';
 import { resolveReadDomains, sameDomain, type DomainReadContext } from './domain.js';
-import { MindPondError } from './errors.js';
+import { getErrorMessage, MindPondError } from './errors.js';
 import type { GraphMemory } from './graph-memory.js';
 import { HUMAN_OWNED_NODE_SQL, NODE_COLUMNS_NO_EMBEDDING, NODE_COLUMNS_NO_EMBEDDING_N, rowToEdge, rowToNode, safeParse } from './graph-records.js';
 import { type Dimension, type MemoryEdge, type MemoryLayer, type MemoryNode, type MemoryQuery } from './graph-types.js';

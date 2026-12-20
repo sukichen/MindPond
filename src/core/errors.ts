@@ -95,9 +95,13 @@ const LEGACY_PATTERNS: Array<{ match: RegExp; shape: Omit<ErrorShape, 'message'>
   { match: /requires |must |Invalid |invalid |not found|required/i, shape: { code: 'invalid_input', retryable: false } },
 ];
 
+export function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export function toStructuredError(err: unknown): ErrorShape {
   if (err instanceof MindPondError) return err.toJSON();
-  const message = err instanceof Error ? err.message : String(err);
+  const message = getErrorMessage(err);
   if(err instanceof Error&&err.name==='ZodError')return {code:'invalid_input',message,retryable:false,nextAction:'Use the tool input schema to correct the named fields.'};
   if(/SQLITE_(?:CORRUPT|NOTADB|IOERR|CANTOPEN|FULL)|ENOENT|EACCES/.test(message))return {code:'internal',message:'The service could not safely read or write its storage. The operation outcome is unconfirmed.',retryable:false,nextAction:NEXT_ACTION.internal};
   for (const { match, shape } of LEGACY_PATTERNS) {

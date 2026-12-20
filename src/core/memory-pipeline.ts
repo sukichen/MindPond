@@ -16,6 +16,7 @@ import type { DomainReadContext } from './domain.js';
 import { GraphMemory, type ExtractionJob, type ExtractionCaptureContext } from './graph-memory.js';
 import { LLMClient } from './llm.js';
 import { MemoryConsolidation, type ConsolidationConfig } from './memory-consolidation.js';
+import { getErrorMessage } from './errors.js';
 import { createModuleLogger } from '../infra/logger.js';
 
 const logger = createModuleLogger('memory-pipeline');
@@ -167,7 +168,7 @@ export class MemoryPipelineManager {
       }
     } catch(error) {
       if(job)await this.graphMemory.releaseExtractionJob(job.id,'injected extraction failed',job.attempts).catch(()=>{});
-      logger.error('L1 extraction failed: '+(error instanceof Error?error.message:String(error)));
+      logger.error('L1 extraction failed: '+getErrorMessage(error));
     } finally {this.extracting=false;}
   }
 
@@ -286,7 +287,7 @@ If nothing worth extracting: {"memories": []}`;
       logger.warn('Failed to parse L1 extraction response', {
         rawLength: raw.length,
         rawHead: raw.slice(0, 100) || '(empty)',
-        error: err instanceof Error ? err.message : String(err),
+        error: getErrorMessage(err),
       });
       return [];
     }
