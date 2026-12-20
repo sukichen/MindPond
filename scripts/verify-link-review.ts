@@ -27,6 +27,7 @@ try {
   const fresh=await save();
   assert.equal(fresh.edgesCreated,0);
   assert('linkReview' in fresh && fresh.linkReview && 'candidates' in fresh.linkReview);
+  assert(fresh.linkReview.candidates);
   const [pair]=fresh.linkReview.candidates;
   assert.equal(fresh.linkReview.candidates.length,1);
   assert.equal(pair.memoryAId,fresh.id);
@@ -47,7 +48,7 @@ try {
   assert(!('linkReview' in locked));
   const before=await g.search({query:'bluewhale',...scope,maxDepth:1});
   assert(!before.some(hit=>hit.node.id===old.id));
-  const membershipIds=[pair.memberAId,pair.memberBId];
+  const membershipIds:[string,string]=[pair.memberAId,pair.memberBId];
   const job=await g.claimOrganizationJob({...scope,membershipIds});
   assert(job);
   assert(organizationTask(job).prompt?.includes('relay42'));
@@ -70,7 +71,7 @@ try {
   await g.saveMemory('缓存目录在切换节点后会失效',cn);
   const cnHit=await g.saveWithReview('切换节点要重新检查缓存目录',cn);
   assert('linkReview' in cnHit && cnHit.linkReview && 'candidates' in cnHit.linkReview);
-  assert.equal(cnHit.linkReview.candidates.length,1,'a tag alone does not connect records');
+  assert.equal(cnHit.linkReview.candidates?.length,1,'a tag alone does not connect records');
   const grouping={...scope,spaceId:'grouping'};
   const groupSave=(content:string)=>g.saveMemory(content,{memberships:[grouping]});
   const anchor=await groupSave(cause);

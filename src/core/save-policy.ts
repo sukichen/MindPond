@@ -214,7 +214,7 @@ export function memorySavePolicyPayload(dimensionPolicy:import('./dimension-conf
     example: {
       content: '对象与范围：项目 P 本地开发服务。\n操作：服务监听 127.0.0.1:7903；修改端口后同步更新启动脚本和代理目标。\n依据：一次修改端口后，代理仍指向旧地址，导致远程调试失败。\n限制：远程访问经代理，不直接开放公网监听；此记录不描述生产部署。',
       source: 'conversation', importance: 5, tags: ['本地调试', '代理配置'],
-      domain: {kind: 'personal', id: 'default'},
+      domain: {kind: 'personal' as const, id: 'default'},
       dimensions:[dimensionPolicy.defaultDimension],
       memberships: [{ spaceId: '项目 P', memoryType: dimensionPolicy.defaultDimension }],
       related: [{ membershipId: 'actual-read-member-id', score: 0.9,

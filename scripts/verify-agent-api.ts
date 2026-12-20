@@ -52,7 +52,7 @@ try {
   assert.equal(httpPolicy.policy.version, 'memory-save.v3.1');
   const catalog = await client.listTools();
   assert(!catalog.tools.some(t=>t.name==='memory_retrieval_build'||t.name==='memory_retrieval_activate'));
-  assert.ok(catalog.tools.find(t => t.name === 'memory_save')!.description.includes('memory_dimension_policy'));
+  assert.ok(catalog.tools.find(t => t.name === 'memory_save')?.description?.includes('memory_dimension_policy'));
   assert.ok(httpPolicy.policy.dimensionPolicy.definitions.some((d:any)=>d.id==='skill'));
   const web = await api('/api/memory/search', request), mcp = await tool('memory_search', request);
   assert(typeof web.recallId === 'string' && typeof mcp.recallId === 'string');

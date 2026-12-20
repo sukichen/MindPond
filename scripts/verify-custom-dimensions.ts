@@ -68,7 +68,7 @@ try{
   assert.equal((await graph.listNodes({dimension:'procedure'})).nodes.length,1);
   assert.equal((await graph.getStats()).byDimension.procedure,1);
   const view=await graph.getFullGraph(20);assert.ok(view.nodes.some(n=>n.dimensions?.includes('procedure')));
-  assert.equal((await graph.taskBrief('Reusable procedure')).dimensionPolicy.revision,config.revision);
+  assert.equal((await graph.taskBrief('Reusable procedure')).dimensionPolicy?.revision,config.revision);
   await assert.rejects(graph.saveMemory('unknown',{dimensions:['never-configured']}),/Unknown or archived/);
   await assert.rejects(graph.saveMemory('event identity',{dimensions:['event']}),/reserved evidence/);
   await assert.rejects(graph.configureDimensions({...input,expectedRevision:config.revision,definitions:input.definitions.slice(1),defaultDimension:'procedure'}),/Referenced dimension/);
@@ -107,7 +107,7 @@ try{
   const op=hostOperations(graph).find(o=>o.name==='memory_dimension_policy')!;
   assert.deepEqual(await op.run({}),policy);assert.ok(policy.instructions.includes('RULE-procedure'));
   await graph.saveMemory('Another complete unit for custom procedure review.',{dimensions:['procedure'],idempotencyKey:'archive-retry'});
-  const request=await graph.claimOrganizationJob({spaceId:'personal:default',memoryType:'procedure',limit:8});assert.ok(request);
+  const request=await graph.claimOrganizationJob({spaceId:'personal:default',memoryType:'procedure',maxMembers:8});assert.ok(request);
   assert.ok(organizationTask(request).prompt?.includes('RULE-procedure'));
   const raw=await graph.ingestTranscript('The user provided durable profile evidence.','extract-session','raw-1');
   const pipeline=new MemoryPipelineManager(graph,undefined);const job=await pipeline.getExtractionJob({sessionId:'extract-session'});assert.equal(job?.id,raw.extractionJobId);

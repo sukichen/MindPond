@@ -61,6 +61,6 @@ try{
  await roles.run("INSERT INTO memory_role_credentials VALUES('pin','role',?,'active',0)",[tokenDigest(roleToken)]);await roles.close();
  assert.equal((await check()).reason,'role_has_no_active_chat');
  const bindings=await open({filename:file,driver:sqlite3.Database});await bindings.run("INSERT INTO role_bindings VALUES('binding','human','host','fixture-chat','role',1,'active',0)");await bindings.close();
- const pinned=await check();assert(pinned.ok);assert.equal(pinned.credentialKind,'role');assert(!JSON.stringify(pinned).includes(roleToken));
+ const pinned=await check();assert(pinned.ok && 'credentialKind' in pinned);assert.equal(pinned.credentialKind,'role');assert(!JSON.stringify(pinned).includes(roleToken));
  console.log('PASS lightweight runtime: explicit text mode, retained old vectors/content, text save/recall and device status; read-only credential/registry diagnostics distinguish failures without exposing secrets');
 }finally{service.generateEmbedding=generate;await graph?.close();if(previous===undefined)delete process.env.MINDPOND_EMBEDDING_MODE;else process.env.MINDPOND_EMBEDDING_MODE=previous;if(previousRoot===undefined)delete process.env.MINDPOND_LOCAL_INFERENCE_ROOT;else process.env.MINDPOND_LOCAL_INFERENCE_ROOT=previousRoot;await fs.rm(dir,{recursive:true,force:true});}

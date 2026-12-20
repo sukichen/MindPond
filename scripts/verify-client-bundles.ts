@@ -21,9 +21,8 @@ try{
  for(const client of ['codex','claude','opencode'] as const){
   const options={client,directory:path.join(dir,client),dbPath,mcpPath:path.resolve('dist/mcp.js'),embeddingConfigPath:path.join(dir,'embedding.json'),modelDirectory:path.join(dir,'models')};
   const bundle=await prepareClientBundle(options);bundles.push(bundle);assert((await prepareClientBundle(options)).replayed);
-  await assert.rejects(prepareClientBundle({...options,personalId:'default'}),/identity selectors/);
-  await assert.rejects(prepareClientBundle({...options,toolProfile:'full'}),/identity selectors/);
-  await assert.rejects(prepareClientBundle({...options,sessionId:'fixed-label'}),/identity selectors/);
+  for (const selector of [{personalId:'default'}, {toolProfile:'full'}, {sessionId:'fixed-label'}])
+    await assert.rejects(prepareClientBundle({...options,...selector}),/identity selectors/);
   const actor={...admin,operator:false,agentId:'host',transport:'http-mcp' as const,runtimeId:roleRuntimeId('human','host','codex',client)};
   const app=await graph.roles.application({action:'submit',name:client,introduction:'Fictional',reason:'Bundle test',key:'apply'},actor);
   roles.push(await approveRole(graph, app, admin));

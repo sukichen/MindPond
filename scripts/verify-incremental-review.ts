@@ -89,7 +89,7 @@ try{
   assert.equal(profile.members.length,3);
   await g.commitOrganizationPlan(profile.id,{operations:[]});
   assert.equal(await g.claimOrganizationJob(soloReview),null);
-  await g.editMemory(x.id,{content:'New alpha42 queue behavior',reason:'new release',expectedUpdatedAt:x.updatedAt});
+  await g.editMemory(x.id,{content:'New alpha42 queue behavior',reason:'new release',expectedUpdatedAt:(await g.getNodeById(x.id,{trackAccess:false}))!.updatedAt});
   const update=(await g.claimOrganizationJob(soloReview))!;
   assert.equal(update.focus?.membershipId,xId);
   assert.equal(update.members[1].memory.id,receipt.createdMemoryIds[0]);

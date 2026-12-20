@@ -72,7 +72,7 @@ try {
   console.log('PASS restart extraction, scoped claim/commit, evidence binding, atomic rejection and receipt recovery');
 
   const ids=await Promise.all(nodes.map(async n=>(await g.getMemberships(n.id))[0].id));
-  const org=await g.claimOrganizationJob({...scope,domain,sessionId,membershipIds:ids});assert(org);
+  const org=await g.claimOrganizationJob({...scope,domain,membershipIds:ids});assert(org);
   const profileReceipt=await g.commitOrganizationPlan(org.id,{operations:[{kind:'synthesize',membershipIds:ids,
     content:'Reviewed local routing and storage responsibilities. Production routing and cross-process races remain unverified.',reason:'Both observations support a partial workflow profile.',
     profile:{title:'Local workflow review',coverage:['Local routing','Local storage'],unknowns:['Production routing','Cross-process races']},

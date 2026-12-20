@@ -47,13 +47,13 @@ async function main() {
     const byId = new Map(all.map(hit => [hit.node.id, hit]));
     const aById = new Map(aOnly.map(hit => [hit.node.id, hit]));
     const reverseById = new Map(reverse.map(hit => [hit.node.id, hit]));
-    const checks = [
+    const checks: [string,boolean][] = [
       ['same body can live in two independent spaces', all.some(hit => hit.node.id === b.id) && all.some(hit => hit.node.id === d.id)],
       ['two 0.9 hops multiply only on their own path (0.81)', Math.abs((byId.get(c.id)?.score ?? 0) - 0.81) < 1e-9],
       ['space filter keeps the A ripple out of B', aById.has(b.id) && aById.has(c.id) && !aById.has(d.id)],
       ['association is discoverable from either endpoint', reverseById.has(b.id) && reverseById.has(a.id)],
       ['different type cannot be associated into configuration', crossRejected && !aById.has(wrongType.id)],
-    ] as const;
+    ];
 
     // Organization makes one richer replacement active in the same space,
     // while preserving both source bodies as derived_from provenance.

@@ -45,7 +45,7 @@ try{
   assert.equal((await reviewerWait).iteration.codeVersion,submission.codeVersion);
   await deny(verifier,'work_task_transition',{taskId,eventId:'bypass',agentId:'verifier',expectedRevision:round.taskRevision,status:'completed',reason:'Must not bypass version-bound verification'});
   await deny(writer,'work_task_transition',{taskId,eventId:'premature-edit',agentId:'writer',expectedRevision:round.taskRevision,status:'open',reason:'Must not edit before verification'});
-  const waitInput={taskId,until:'verification_result',roundId:round.roundId,codeVersion:round.codeVersion,afterSeq:round.seq,waitMs:3000};
+  const waitInput={taskId,until:'verification_result' as const,roundId:round.roundId,codeVersion:round.codeVersion,afterSeq:round.seq,waitMs:3000};
   const writerWait=call(writer,'work_wait',waitInput);
   await ready(async()=>!!(await graph.collaboration.activity({},operator)).tasks[0].waits.some(w=>w.principal==='writer'));
   const reviewed=await call(verifier,'work_thread_get',{taskId});

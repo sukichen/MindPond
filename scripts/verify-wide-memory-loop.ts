@@ -54,7 +54,7 @@ try {
   assert.deepEqual(first.receipts.map(r=>r.status),['completed','completed','completed','failed']);
   assert.deepEqual(await graph.finishMemoryStage(stage),first,'retry after lost reply must reproduce completed save/edit/use receipts');
   await assert.rejects(graph.finishMemoryStage({...stage,operations:[]}),/idempotency_conflict/);
-  const history=await graph.memoryHistory(a.id,context);assert(history.log.some(r=>r.action==='node_updated'));assert.equal(history.editHistory.length,1);assert(history.summary);assert(!('before' in history.editHistory[0]));const fullHistory=await graph.memoryHistory(a.id,context,undefined,3,true);assert(fullHistory.editHistory?.[0].before);
+  const history=await graph.memoryHistory(a.id,context);assert(history.log.some(r=>r.action==='node_updated'));assert.equal(history.editHistory?.length,1);assert(history.summary);assert(!('before' in history.editHistory[0]));const fullHistory=await graph.memoryHistory(a.id,context,undefined,3,true);const revision=fullHistory.editHistory?.[0];assert(revision && 'before' in revision && revision.before);
   const exported=await graph.exportMemory(context,{limit:2,maxBytes:500000});
   assert.equal(exported.memories.length,2);assert(exported.nextCursor);
   assert(exported.markdown.includes('Source references:'));assert(exported.memories.every(m=>m.updatedAt>0));

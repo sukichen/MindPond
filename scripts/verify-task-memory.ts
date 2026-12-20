@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { MemoryUseReportInput } from '../src/core/graph-types.js';
 import { GraphMemory } from '../src/core/graph-memory.js';
 import { getEmbeddingService } from '../src/core/embedding.js';
 import { libraryMcp } from './helpers/scoped-library-mcp.js';
@@ -31,7 +32,7 @@ try {
   const input = {reportId:'report-1',recallId:brief.recallId,runId:'test-run',hostId:'test-host',task:'Review proxy deployment',outcome:'completed',
     observations:[{memoryId:a.id,disposition:'used',reason:'Explained the local bind',issue:'incomplete',context:'Production deployment remains unknown'},
       {memoryId:b.id,disposition:'used',reason:'Prevented a production claim'}],
-    coUses:[{memoryIds:[a.id,b.id],spaceId:'project',memoryType:'fact',reason:'Needed together to distinguish development from deployment',context:'Proxy deployment review'}]};
+    coUses:[{memoryIds:[a.id,b.id],spaceId:'project',memoryType:'fact',reason:'Needed together to distinguish development from deployment',context:'Proxy deployment review'}]} satisfies MemoryUseReportInput;
   // Fail on the second signal, after feedback and the first signal were written.
   const db=graph['db']!;
   await db.exec(`CREATE TEMP TRIGGER fail_signal BEFORE INSERT ON memory_improvement_signals

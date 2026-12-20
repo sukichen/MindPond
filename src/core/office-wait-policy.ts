@@ -30,7 +30,7 @@ export function officeWaitCapacity(env:NodeJS.ProcessEnv=process.env){
 }
 
 /** Shared public result semantics for a live wait and negotiated MCP Tasks. */
-export function officeWaitResult(result:Record<string,any>,input:{afterSeq?:number;replyTo?:string;waitMs?:number;afterTaskChange?:number},elapsedMs:number){
+export function officeWaitResult<T extends Record<string,any>>(result:T,input:{afterSeq?:number;replyTo?:string;waitMs?:number;afterTaskChange?:number},elapsedMs:number){
  const timing={requestedWaitMs:input.waitMs??OFFICE_WAIT_MS,elapsedMs:Math.round(elapsedMs)};
  if(result.status==='discussion'){
   const discussion=result.discussions;

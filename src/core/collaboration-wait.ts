@@ -65,7 +65,7 @@ export class CollaborationWaiter {
     try{
       await this.hooks.start(id,resume,actor!,waitMs);recorded=true;
       while(true){
-        let result:Record<string,unknown>;
+        let result:WaitMatch | {status:'cancelled'|'timeout';nextCursor:number;resume?:typeof resume;nextAction:string};
         if(signal.aborted){result={status:'cancelled',nextCursor:resume.afterSeq,nextAction:'Waiting was cancelled. Do not treat this as verification or resume work automatically.'};}
         else{
           await runtime.authorize?.();
