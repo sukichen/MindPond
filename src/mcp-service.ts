@@ -13,28 +13,12 @@ import { roleRuntimeId } from './core/roles.js';
 import { roleOperations } from './core/role-tools.js';
 import { buildingOperations } from './core/building-tools.js';
 import { BUILDING_INSTRUCTIONS } from './core/office-building.js';
-import { recallEntry } from './core/context-assembly.js';
+import { connectionEntry, duplicateEntry, recallEntry } from './core/context-assembly.js';
 import { MEMORY_BOOTSTRAP } from './core/bootstrap.js';
 import { parseMcpToolProfile, exposesMcpTool } from './core/mcp-tool-profile.js';
 import { authorizeOrganizationAccess } from './core/organization-access.js';
 import { normalizeDomain } from './core/domain.js';
 import { anchorSchema, dimensionsSchema, hostOperations, sourceReferenceSchema, domainSchema, organizationPlanSchema } from './core/host-contract.js';
-/**
- * agent-memory — MCP stdio server.
- *
- * Exposes tools over the Model Context Protocol so any MCP-capable
- * agent (Claude Code, OpenClaw/dsh, etc.) can use the memory graph:
- *   memory_search {query, limit?}          → results carry node ids + nearDuplicates
- *   memory_save  {content, related?[]}     → related = relevance scores for
- *                                            memories ACTUALLY read this turn
- *   memory_expand {nodeId} or {items}      → full record or scoped evidence
- *   memory_get / memory_update / memory_delete / memory_list / memory_connections
- *   memory_edge_delete                     → hard delete (audited)
- *   memory_dedupe_scan / memory_dedupe_resolve → find & merge near-duplicates
- *
- * Storage goes straight to the same GraphMemory core (no HTTP hop needed).
- * Env: MEMORY_DB_PATH, MEMORY_TRUST_*, EMBEDDING_MODEL_DIR. No model keys.
- */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -51,7 +35,9 @@ import { MemoryPipelineManager } from './core/memory-pipeline.js';
 import type { McpToolProfile } from './core/mcp-tool-profile.js';
 import type {WorkCallRuntime} from './core/collaboration-wait.js';
 
-/** Same catalog and scope checks for stdio and each authenticated HTTP connection. */
+const textContent=(payload:unknown)=>({type:'text' as const,text:typeof payload==='string'?payload:JSON.stringify(payload)});
+
+/** Library and HTTP Office MCP. Public Memory sessions use createOwnerMemoryServer. */
 export function createMemoryMcpServer(graphMemory:GraphMemory, options:{trusted?:TrustedCallContext;toolProfile?:McpToolProfile;enableTasks?:boolean;pinnedRoleId?:string;authorizeWait?:()=>Promise<void>;waitSignal?:(requestId:string|number)=>AbortSignal|undefined}={}) {
 const trustBound=options.trusted!==undefined;
 const baseTrusted=options.trusted??{v:1 as const,principal:'stdio-host',issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
@@ -78,6 +64,13 @@ function bound<T extends { sessionId?: unknown; domains?: unknown; domain?: unkn
     normalizeDomain(next.domain, next.sessionId ?? (next.domain?.kind === 'session' ? trusted.sessionId : undefined)), domainSession);
   if (next.scope !== undefined) narrowTrustedContext(trusted, { scope: next.scope });
   return next;
+}
+
+function nodeContext(sessionId?:string,domains?:MemoryDomainRef[]): DomainReadContext {
+  const ctx=bound({sessionId,domains});
+  if(!ctx.sessionId&&!ctx.domains?.length)
+    throw new MindPondError('invalid_input','domain context required: sessionId, domains',{field:'domains'});
+  return ctx;
 }
 
 const pipeline = new MemoryPipelineManager(graphMemory, undefined);
@@ -117,7 +110,7 @@ function tool(name: string, description: string, shape: any, handler: (args: any
   if(['role_sync','office_guided_task_read','office_guided_task'].includes(name))shape={...shape,diagnosticId:modelCheckId.optional()};
   exposedTools.push(name);
   const execute=async (args: any,extra:{signal:AbortSignal;requestId:string|number;_meta?:Record<string,unknown>}) => {
-    if(closing)return {content:[{type:'text' as const,text:JSON.stringify({error:toStructuredError(new MindPondError('temporarily_unavailable','The MCP service is shutting down. Reconnect before retrying the same operation key.'))})}],isError:true};
+    if(closing)return {content:[textContent({error:toStructuredError(new MindPondError('temporarily_unavailable','The MCP service is shutting down. Reconnect before retrying the same operation key.'))})],isError:true};
     let release!:()=>void;const active=new Promise<void>(r=>release=r);activeCalls.add(active);
     let auditContext:TrustedCallContext=baseTrusted;
     let committedSend:{messageId:string;seq?:number}|undefined;
@@ -166,82 +159,84 @@ function tool(name: string, description: string, shape: any, handler: (args: any
       }
       const disconnected=options.waitSignal?.(extra.requestId);
       const selected=current.transport==='http-mcp'?extra._meta?.['mindpond/verifiedModel']:undefined;
-      const result = await withRunEvidence(server.server.getClientVersion(),selected,'signed_host',()=>handler(args,{signal:AbortSignal.any([extra.signal,shutdownSignal.signal,...(disconnected?[disconnected]:[])]),authorize:options.authorizeWait}));
-      if(name==='office_message'&&args.action==='send'&&args.waitForReply===true&&!result.isError){const first=result.content?.find((c:any)=>c.type==='text');if(first){const data=JSON.parse(first.text);if(data.sent&&typeof data.messageId==='string')committedSend={messageId:data.messageId,seq:data.seq};}}
-      // A successful release revokes its own dedicated credential inside the
-      // transaction. Return the committed receipt to the originating request.
-      if(!(name==='office_clone'&&args.action==='release'&&!result.isError))await options.authorizeWait?.();
-      if(name==='role_sync'&&!result.isError){
-        const entry=result.content?.find((c:any)=>c.type==='text');
-        if(entry){
-          const data=JSON.parse(entry.text);
-          data.pondId=await graphMemory.pondIdentity();
-          result.structuredContent={pondId:data.pondId,state:data.state,identity:chatIdentityReceipt({
-            binding:data.identity,hostId:current.agentId??null,
-            chat:native?{source:native.source,id:native.id}:null,connectionScoped:current.runtimeMode==='credential'
-          })};
-          if(roleIdentity&&args.includeGuidance!==false)
-            data.guidance=await graphMemory.officeRules.recovery(current,{
-              knownGuidanceRevision:args.knownGuidanceRevision,guidanceCursor:args.guidanceCursor
-            });
-          if(roleIdentity&&!data.discussions?.active&&!data.discussions?.activeUnavailable&&!data.controlRequests?.length){
-            const guided=await graphMemory.guidedTasks.attention(current,args.afterTaskChange);
-            if(guided.change)data.guidedTaskAttention=guided.change;
-            if(guided.inProgress)data.guidedTaskInProgress=guided.inProgress;
-          }
-          if(current.agentId&&!data.identity){
-            const accountAccess=await graphMemory.offices.accountAccess(current.principal);
-            data.accountAccess=accountAccess;
-            const needsRole=accountAccess==='collaborator'||Boolean(data.lastReturn);
-            data.memoryAccess=needsRole?'role_required':'human_when_identified';
-            if(activation)data.activation={...activation,notice:needsRole
-              ?'Ask the manager to connect this chat to your assigned role. Memory is locked until your role is active.'
-              :activation.notice??'The manager can activate an existing role or approve an application. An identified personal chat uses human memory until it is bound.'};
-          }
-          if(args.diagnosticId)data.diagnosticRecorded=Boolean(data.identity&&
-            await graphMemory.officeModelChecks.record(args.diagnosticId,data.identity,'office','observed'));
-          entry.text=JSON.stringify(data);
+      const data = await withRunEvidence(server.server.getClientVersion(),selected,'signed_host',()=>handler(args,{signal:AbortSignal.any([extra.signal,shutdownSignal.signal,...(disconnected?[disconnected]:[])]),authorize:options.authorizeWait}));
+      // Handlers return domain values. Enrich before serializing, and record a
+      // committed send before a subsequent authorization or formatting failure.
+      if(name==='office_message'&&args.action==='send'&&args.waitForReply===true&&data.sent&&typeof data.messageId==='string')
+        committedSend={messageId:data.messageId,seq:data.seq};
+      // Releasing a clone revokes its own credential inside the transaction.
+      const released=name==='office_clone'&&args.action==='release';
+      if(!released)await options.authorizeWait?.();
+      let structuredContent:Record<string,unknown>|undefined;
+      if(name==='role_sync'){
+        data.pondId=await graphMemory.pondIdentity();
+        structuredContent={pondId:data.pondId,state:data.state,identity:chatIdentityReceipt({
+          binding:data.identity,hostId:current.agentId??null,
+          chat:native?{source:native.source,id:native.id}:null,connectionScoped:current.runtimeMode==='credential'
+        })};
+        if(roleIdentity&&args.includeGuidance!==false)
+          data.guidance=await graphMemory.officeRules.recovery(current,{
+            knownGuidanceRevision:args.knownGuidanceRevision,guidanceCursor:args.guidanceCursor
+          });
+        if(roleIdentity&&!data.discussions?.active&&!data.discussions?.activeUnavailable&&!data.controlRequests?.length){
+          const guided=await graphMemory.guidedTasks.attention(current,args.afterTaskChange);
+          if(guided.change)data.guidedTaskAttention=guided.change;
+          if(guided.inProgress)data.guidedTaskInProgress=guided.inProgress;
         }
+        if(current.agentId&&!data.identity){
+          const accountAccess=await graphMemory.offices.accountAccess(current.principal);
+          data.accountAccess=accountAccess;
+          const needsRole=accountAccess==='collaborator'||Boolean(data.lastReturn);
+          data.memoryAccess=needsRole?'role_required':'human_when_identified';
+          if(activation)data.activation={...activation,notice:needsRole
+            ?'Ask the manager to connect this chat to your assigned role. Memory is locked until your role is active.'
+            :activation.notice??'The manager can activate an existing role or approve an application. An identified personal chat uses human memory until it is bound.'};
+        }
+        if(args.diagnosticId)data.diagnosticRecorded=Boolean(data.identity&&
+          await graphMemory.officeModelChecks.record(args.diagnosticId,data.identity,'office','observed'));
       }
       const taskProbe=name==='office_guided_task_read'&&['get','list'].includes(args.action)?'tasks':
         name==='office_guided_task'&&args.action==='list'?'task_updates':null;
-      if(!result.isError&&roleIdentity&&args.diagnosticId&&taskProbe){
-        const entry=result.content?.find((c:any)=>c.type==='text');
-        if(entry){
-          const data=JSON.parse(entry.text);
-          data.diagnosticRecorded=await graphMemory.officeModelChecks.record(args.diagnosticId,roleIdentity,taskProbe,'observed',{
-            officeId:args.officeId,...(data.task?{taskStatus:data.task.status}:
-              {queuedCount:(data.tasks??[]).filter((task:any)=>task.status==='queued').length})
-          });
-          entry.text=JSON.stringify(data);
+      if(roleIdentity&&args.diagnosticId&&taskProbe){
+        data.diagnosticRecorded=await graphMemory.officeModelChecks.record(args.diagnosticId,roleIdentity,taskProbe,'observed',{
+          officeId:args.officeId,...(data.task?{taskStatus:data.task.status}:
+            {queuedCount:(data.tasks??[]).filter((task:any)=>task.status==='queued').length})
+        });
+      }
+      if(name==='memory_capabilities'){
+        data.mcpConnection= { toolProfile, availableTools: exposedTools,principal:trustBound?trusted.principal:null,
+          agentId:trusted.agentId??null,workSessionId:trusted.workSessionId??null,sessionId: trusted.sessionId || null, domains: TRUST_DOMAINS,
+          maintenance: toolProfile === 'work' ? 'Bulk requests, worker draining, legacy and destructive administration need a separate full-profile connection (MINDPOND_TOOL_PROFILE=full). The work profile supports scoped saves, edits, small organization jobs and collaboration tasks.' : 'All tools are exposed.' };
+      }
+      const result={
+        content:[textContent(data)],
+        ...(structuredContent?{structuredContent}:{}),
+      };
+      if(roleIdentity&&name!=='role_sync'){
+        try{
+          const reminders=await graphMemory.officeRules.reminders(name,args,data,current);
+          if(reminders.length)result.content.push(textContent({officeGuidance:reminders,notice:'Human-configured office guidance; does not change permissions, message state or user authorization.'}));
+        }catch(error){
+          const failure=toStructuredError(error);
+          if(failure.code==='internal')failure.message='Office reminders are temporarily unavailable.';
+          result.content.push(textContent({
+            officeGuidanceUnavailable:{...failure,nextAction:'The communication result above remains valid. Retry reminders on later communication; do not repeat a completed mutation.'},
+            notice:'Only the office reminder was unavailable; the operation result above is unchanged.',
+          }));
         }
       }
-      if(roleIdentity&&name!=='role_sync'&&!result.isError){
-        const entry=result.content?.find((c:any)=>c.type==='text');
-        if(entry){try{const reminders=await graphMemory.officeRules.reminders(name,args,JSON.parse(entry.text),current);if(reminders.length)result.content.push({type:'text' as const,text:JSON.stringify({officeGuidance:reminders,notice:'Human-configured office guidance; does not change permissions, message state or user authorization.'})});}
-        catch(error){const failure=toStructuredError(error);if(failure.code==='internal')failure.message='Office reminders are temporarily unavailable.';result.content.push({type:'text' as const,text:JSON.stringify({officeGuidanceUnavailable:{...failure,nextAction:'The communication result above remains valid. Retry reminders on later communication; do not repeat a completed mutation.'},notice:'Only the office reminder was unavailable; the operation result above is unchanged.'})});}}
-      }
-      if(roleIdentity&&!(name==='office_clone'&&args.action==='release'&&!result.isError)) {
+      if(roleIdentity&&!released){
         const revision=String(roleIdentity.profileRevision)+':'+String(roleIdentity.bindingEpoch);
         const changed=seenRoleProfiles.get(roleIdentity.bindingId)!==revision;
         if(seenRoleProfiles.size>=256)seenRoleProfiles.clear();
         seenRoleProfiles.set(roleIdentity.bindingId,revision);
         // Keep routine tool calls cheap; explicit sync/receive always include
         // the full profile in their normal result. Cache is NOT authorization.
-        const badge={...(changed&&!(name==='office_context'&&args.action==='page')?roleIdentity:{roleId:roleIdentity.roleId,bindingId:roleIdentity.bindingId,bindingEpoch:roleIdentity.bindingEpoch,name:roleIdentity.name,profileRevision:roleIdentity.profileRevision,primaryAssignmentId:roleIdentity.primaryAssignmentId})};
-        result.content.push({type:'text' as const,text:JSON.stringify({mindpondIdentity:badge,profileChanged:changed,notice:changed?'Use this updated server profile. role_sync restores the full profile and guidance after context loss.':'role_sync restores your profile and guidance.'})});
+        const badge=changed&&!(name==='office_context'&&args.action==='page')?roleIdentity:{roleId:roleIdentity.roleId,bindingId:roleIdentity.bindingId,bindingEpoch:roleIdentity.bindingEpoch,name:roleIdentity.name,profileRevision:roleIdentity.profileRevision,primaryAssignmentId:roleIdentity.primaryAssignmentId};
+        result.content.push(textContent({mindpondIdentity:badge,profileChanged:changed,notice:changed?'Use this updated server profile. role_sync restores the full profile and guidance after context loss.':'role_sync restores your profile and guidance.'}));
       }
-      await graphMemory.logAction({action:result.isError?'host_tool_failed':'host_tool_completed',nodeId:typeof args.nodeId==='string'?args.nodeId:undefined,domain:trustBound&&!trusted.operator?(trusted.sessionId?{kind:'session',id:trusted.sessionId}:TRUST_DOMAINS[0]):undefined,reason:JSON.stringify({tool:name,...(trustBound?{principal:trusted.principal,agentId:trusted.agentId,workSessionId:trusted.workSessionId,roleId:trusted.roleId,roleBindingEpoch:trusted.roleBindingEpoch}:{})})});
-      if (name === 'memory_capabilities') {
-        const entry = result.content?.find((c: any) => c.type === 'text');
-        if (entry) {
-          const payload = JSON.parse(entry.text);
-          entry.text = JSON.stringify({ ...payload, mcpConnection: { toolProfile, availableTools: exposedTools,principal:trustBound?trusted.principal:null,
-            agentId:trusted.agentId??null,workSessionId:trusted.workSessionId??null,sessionId: trusted.sessionId || null, domains: TRUST_DOMAINS,
-            maintenance: toolProfile === 'work' ? 'Bulk requests, worker draining, legacy and destructive administration need a separate full-profile connection (MINDPOND_TOOL_PROFILE=full). The work profile supports scoped saves, edits, small organization jobs and collaboration tasks.' : 'All tools are exposed.' } });
-        }
-      }
-      if(name==='office_message'&&args.waitForReply===true&&committedSend)return result; // Complete inbox delivery is intentional; do not replace it with a get/page round trip.
+      await graphMemory.logAction({action:'host_tool_completed',nodeId:typeof args.nodeId==='string'?args.nodeId:undefined,domain:trustBound&&!trusted.operator?(trusted.sessionId?{kind:'session',id:trusted.sessionId}:TRUST_DOMAINS[0]):undefined,reason:JSON.stringify({tool:name,...(trustBound?{principal:trusted.principal,agentId:trusted.agentId,workSessionId:trusted.workSessionId,roleId:trusted.roleId,roleBindingEpoch:trusted.roleBindingEpoch}:{})})});
+      if(committedSend)return result; // Complete inbox delivery is intentional; do not replace it with a get/page round trip.
       if(name==='office_discussion'||name==='office_script'||name==='office_artifact'||name==='office_clone')return result; // Own bounded pages; never persist ephemeral posts or downloadable source in generic response caches.
       if(name.startsWith('office_')||name==='role_sync')return graphMemory.officeCollaboration.boundResponse(result,args.responseBudgetBytes??16384,current);
       return result;
@@ -250,7 +245,7 @@ function tool(name: string, description: string, shape: any, handler: (args: any
       const e = toStructuredError(err);
       if(committedSend){e.details={...e.details,sent:true,...committedSend};e.nextAction='The message was already sent. Retry the original payload/key if needed; do not create a new send key because waiting or response delivery failed. '+e.nextAction;}
       await graphMemory.logAction({action:'host_tool_failed',domain:trustBound&&!auditContext.operator?(auditContext.sessionId?{kind:'session',id:auditContext.sessionId}:TRUST_DOMAINS[0]):undefined,reason:JSON.stringify({tool:name,code:e.code,...(trustBound?{principal:auditContext.principal,agentId:auditContext.agentId,workSessionId:auditContext.workSessionId,roleId:auditContext.roleId,roleBindingEpoch:auditContext.roleBindingEpoch}:{})})}).catch(()=>{});
-      return { content: [{ type: 'text' as const, text: JSON.stringify({ error: e }) }], isError: true };
+      return {content:[textContent({error:e})],isError:true};
     } finally {release();activeCalls.delete(active);}
   };
   if(name==='office_guided_task_read')server.registerTool(name,{description,inputSchema:z.object(shape).strict(),annotations:{readOnlyHint:true}},execute);
@@ -271,16 +266,13 @@ for (const op of [...roleOperations(graphMemory),...buildingOperations(graphMemo
     // The response envelope is handled by tool(); strict domain schemas only
     // receive the operation fields advertised by their own schema.
     const input=op.schema.parse(operationInput);
-    return {content:[{type:'text' as const,text:JSON.stringify(await op.run(input,trustBound?(contextStorage.getStore()??baseTrusted):undefined,runtime))}]};
+    return op.run(input,trustBound?(contextStorage.getStore()??baseTrusted):undefined,runtime);
   });
 }
 
 for (const op of hostOperations(graphMemory)) {
   tool(op.name, op.description, op.schema.shape, async (args: any,runtime) => {
-    const shape = op.schema.shape as Record<string, unknown>;
-    const scoped = { ...args };
-    for (const key of ['sessionId', 'domain', 'domains']) if (key in shape && !(key in scoped)) scoped[key] = undefined;
-    return {content:[{type:'text' as const,text:JSON.stringify(await op.run(op.schema.parse(bound(scoped)),callerContext(),trustBound?(contextStorage.getStore()??baseTrusted):undefined,runtime))}]};
+    return op.run(op.schema.parse(bound(args)),callerContext(),trustBound?(contextStorage.getStore()??baseTrusted):undefined,runtime);
   });
 }
 
@@ -323,17 +315,7 @@ tool(
   },
   async (params) => {
     const a = bound(params);
-    const recall = await graphMemory.recallPresented({ ...a, view:a.view??'compact', limit: a.limit ?? 10 },async hit=>recallEntry(hit));
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(
-            recall,
-          ),
-        },
-      ],
-    };
+    return graphMemory.recallPresented({ ...a, view:a.view??'compact', limit: a.limit ?? 10 },async hit=>recallEntry(hit));
   },
 );
 
@@ -368,45 +350,39 @@ tool(
       .optional(),
   },
   async ({ content, dimension, dimensions, anchors, source, tags, sessionId, domain, teamAuthorization, importance, memberships, related, sourceRefs, idempotencyKey }) => {
-    const result = await graphMemory.saveWithReview(content, bound({ dimension, dimensions, anchors, source, tags, sessionId, domain, teamAuthorization, importance, memberships, related, sourceRefs, idempotencyKey }));
-    return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    return graphMemory.saveWithReview(content, bound({ dimension, dimensions, anchors, source, tags, sessionId, domain, teamAuthorization, importance, memberships, related, sourceRefs, idempotencyKey }));
   },
 );
 
 tool('memory_save_policy', 'Get standardized memory-save rules, content template, field limits, complete example, and counterexamples for any host agent.', {},
-  async () => ({ content: [{ type: 'text', text: JSON.stringify({ policy: memorySavePolicyPayload(await graphMemory.getDimensionPolicy()) }) }] }));
+  async () => ({ policy: memorySavePolicyPayload(await graphMemory.getDimensionPolicy()) }));
 
 tool(
   'memory_membership_add',
   'Place an existing canonical memory body into an independent semantic space. This does not copy its content and does not create an association.',
   { memoryId: z.string(), spaceId: z.string(), memoryType: z.string(), teamAuthorization:z.string().optional() },
-  async ({ memoryId, spaceId, memoryType, teamAuthorization }) => ({
-    content: [{ type: 'text', text: JSON.stringify({ membership: await graphMemory.addMembership(memoryId, spaceId, memoryType, teamAuthorization, callerContext()) }) }],
-  }),
+  async ({ memoryId, spaceId, memoryType, teamAuthorization }) => ({ membership: await graphMemory.addMembership(memoryId, spaceId, memoryType, teamAuthorization, callerContext()) }),
 );
 
 tool(
   'memory_association_upsert',
   'Create or reweight one bidirectional ripple association. Both membership ids must already be active in the exact same space and memory type; cross-space links are rejected. Provide a concrete reason and self-contained applicability context; preserve earlier situational bases.',
   { relation:relationSchema, memberAId: z.string(), memberBId: z.string(), spaceId: z.string(), memoryType: z.string(), weight: z.number().min(0).max(1), reason: z.string().trim().min(1).max(2000), context: z.string().trim().min(1).max(2000), teamAuthorization:z.string().optional() },
-  async ({ memberAId, memberBId, spaceId, memoryType, weight, reason, context, relation, teamAuthorization }) => ({
-    content: [{ type: 'text', text: JSON.stringify({ association: await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context, relation }, teamAuthorization, callerContext()) }) }],
-  }),
+  async ({ memberAId, memberBId, spaceId, memoryType, weight, reason, context, relation, teamAuthorization }) => ({ association: await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context, relation }, teamAuthorization, callerContext()) }),
 );
 
 tool(
   'memory_association_review',
   'Review ONE recorded situational basis after reading both full endpoints and all evidence. confirm only if its original conditions still apply; retire only with concrete evidence it no longer holds, never merely because the current task differs. Uncertainty: do not change it. Original observations and review history remain. When all bases are retired the edge stops ripple propagation. Confirm can restore a retired basis.',
   { id: z.string(), evidenceId: z.string(), decision: z.enum(['confirm', 'retire']), reason: z.string().trim().min(1).max(2000), expectedUpdatedAt: z.number().optional(), teamAuthorization:z.string().optional() },
-  async ({ id, evidenceId, decision, reason, expectedUpdatedAt, teamAuthorization }) => ({ content: [{ type: 'text', text: JSON.stringify(
-    await graphMemory.reviewAssociationEvidence(id, evidenceId, decision, reason, expectedUpdatedAt, teamAuthorization, callerContext())) }] }),
+  ({ id, evidenceId, decision, reason, expectedUpdatedAt, teamAuthorization }) => graphMemory.reviewAssociationEvidence(id, evidenceId, decision, reason, expectedUpdatedAt, teamAuthorization, callerContext()),
 );
 
 tool(
   'memory_organization_policy',
   'Return the versioned organization.v2 rules that the host must give its LLM together with an organization snapshot.',
   {},
-  async () => ({ content: [{ type: 'text', text: JSON.stringify({ policy: organizationPolicyPayload(), savePolicy: memorySavePolicyPayload(await graphMemory.getDimensionPolicy()) }) }] }),
+  async () => ({ policy: organizationPolicyPayload(), savePolicy: memorySavePolicyPayload(await graphMemory.getDimensionPolicy()) }),
 );
 
 tool(
@@ -415,19 +391,19 @@ tool(
   { domain:domainSchema.optional(), spaceId: z.string(), memoryType: z.string(), reviewMode:z.enum(['incremental','maintenance']).optional(), maxMembers: z.number().min(2).max(24).optional(), membershipIds: z.array(z.string()).min(1).max(24).optional() },
   async (params) => {
     const job = await graphMemory.claimOrganizationJob(bound(params));
-    return { content: [{ type: 'text', text: JSON.stringify(organizationTask(job)) }] };
+    return organizationTask(job);
   },
 );
 
 tool('memory_organization_validate', 'Preview an organization plan without writing; re-checks snapshot and reports removed associations.',
   { jobId: z.string(), plan: organizationPlanSchema },
-  async ({ jobId, plan }) => ({ content: [{ type: 'text', text: JSON.stringify(await graphMemory.validateOrganizationPlan(jobId, plan)) }] }));
+  ({ jobId, plan }) => graphMemory.validateOrganizationPlan(jobId, plan));
 tool('memory_organization_release', 'Release unused organization material so another host may claim it.',
-  { jobId: z.string() }, async ({ jobId }) => { await graphMemory.releaseOrganizationJob(jobId); return { content: [{ type: 'text', text: 'Released' }] }; });
+  { jobId: z.string() }, async ({ jobId }) => { await graphMemory.releaseOrganizationJob(jobId); return 'Released'; });
 tool('memory_organization_renew', 'Renew an unexpired organization lease for five minutes.',
-  { jobId: z.string() }, async ({ jobId }) => ({ content: [{ type: 'text', text: JSON.stringify({ leaseExpiresAt: await graphMemory.renewOrganizationJob(jobId) }) }] }));
+  { jobId: z.string() }, async ({ jobId }) => ({ leaseExpiresAt: await graphMemory.renewOrganizationJob(jobId) }));
 tool('memory_spaces', 'List available space/type pairs to scope retrieval and organization.', {},
-  async () => ({ content: [{ type: 'text', text: JSON.stringify(await graphMemory.listSpaces(callerContext())) }] }));
+  () => graphMemory.listSpaces(callerContext()));
 
 tool(
   'memory_organization_commit',
@@ -437,9 +413,7 @@ tool(
     plan: organizationPlanSchema,
     teamAuthorization:z.string().optional(),
   },
-  async ({ jobId, plan, teamAuthorization }) => ({
-    content: [{ type: 'text', text: JSON.stringify(await graphMemory.commitOrganizationPlan(jobId, plan as any, teamAuthorization)) }],
-  }),
+  ({ jobId, plan, teamAuthorization }) => graphMemory.commitOrganizationPlan(jobId, plan as any, teamAuthorization),
 );
 
 tool(
@@ -452,34 +426,16 @@ tool(
     maxChars: z.number().optional().describe('Deprecated. Complete reads never truncate.'),
   },
   async ({ sessionId, domains, maxChars: _ignored, ...request }) => {
-    const a = bound({ sessionId, domains });
-    if (!a.sessionId && !a.domains?.length) {
-      throw new MindPondError('invalid_input','domain context required: sessionId, domains',{field:'domains'});
-    }
+    const context = nodeContext(sessionId, domains);
     const input=normalizeExpansion(request);
-    const context={sessionId:a.sessionId,domains:a.domains};
-    if(input.items)return {content:[{type:'text',text:JSON.stringify(await expandBatch(graphMemory,input,context))}]};
+    if(input.items)return expandBatch(graphMemory,input,context);
     const nodeId=input.nodeId!;
     const node = await graphMemory.getNodeById(nodeId, { trackAccess: true, context });
     if (!node) {
-      return { content: [{ type: 'text', text: JSON.stringify({ error: `node not found: ${nodeId}` }) }] };
+      return { error: `node not found: ${nodeId}` };
     }
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({
-            id: node.id,
-            dimension: node.dimension,
-            layer: node.layer,
-            content: node.content,
-            importance: node.importance,
-            tags: node.tags,
-            createdAt: node.createdAt,
-          }),
-        },
-      ],
-    };
+    const {id,dimension,layer,content,importance,tags,createdAt}=node;
+    return {id,dimension,layer,content,importance,tags,createdAt};
   },
 );
 
@@ -487,20 +443,20 @@ tool(
   'memory_ingest',
   'Store a raw L0 transcript for durable extraction. Follow with memory_extraction_job and memory_extraction_commit using the host agent\'s LLM.',
   { transcript: z.string().min(1).max(1000000), sessionId: z.string().optional(), idempotencyKey: z.string().min(1).max(256).optional() },
-  async ({transcript,sessionId,idempotencyKey}) => ({content:[{type:'text',text:JSON.stringify({...await graphMemory.ingestTranscript(transcript,bound({sessionId}).sessionId,idempotencyKey),hostDriven:true})}]}),
+  async ({transcript,sessionId,idempotencyKey}) => ({...await graphMemory.ingestTranscript(transcript,bound({sessionId}).sessionId,idempotencyKey),hostDriven:true}),
 );
 
 tool('memory_message_save','Host ingestion of one raw message with durable session/message identity. Saves SESSION evidence and extraction work, never personal knowledge.',
   {sessionId:z.string().min(1).max(256),content:z.string().min(1).max(1000000),role:z.string().min(1).max(64),messageId:z.string().min(1).max(256)},
-  async ({sessionId,content,role,messageId})=>({content:[{type:'text',text:JSON.stringify({id:await graphMemory.saveMessage(bound({sessionId}).sessionId,content,role,messageId)})}]}));
+  async ({sessionId,content,role,messageId})=>({id:await graphMemory.saveMessage(bound({sessionId}).sessionId,content,role,messageId)}));
 
 tool(
   'memory_extraction_job',
   'Claim the next durable L1 extraction job when MindPond has no LLM API key. Send prompt to your own LLM, then commit the reply with the returned job id.',
   {},
   async () => {
-    const job = await pipeline.getExtractionJob(trustBound && !trusted.operator ? narrowTrustedContext(trusted, {}) as import('./core/domain.js').DomainReadContext : undefined);
-    return { content: [{ type: 'text', text: JSON.stringify({ job }) }] };
+    const job = await pipeline.getExtractionJob(callerContext());
+    return { job };
   },
 );
 
@@ -509,8 +465,7 @@ tool(
   'Atomically commit extraction with expectedAttempt from job.attempts. Invalid JSON releases only that attempt. An exact committed reply can be retried.',
   { jobId: z.string(), reply: z.string(), expectedAttempt: z.number().int().min(1).optional().describe('Required for a reclaimed job; omission supports only the first attempt') },
   async ({ jobId, reply, expectedAttempt }) => {
-    const result = await pipeline.commitExtraction(jobId, reply, expectedAttempt, trustBound && !trusted.operator ? narrowTrustedContext(trusted, {}) as import('./core/domain.js').DomainReadContext : undefined);
-    return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    return pipeline.commitExtraction(jobId, reply, expectedAttempt, callerContext());
   },
 );
 
@@ -519,7 +474,7 @@ tool(
   'Claim a single-session L1 scene-aggregation batch in host-driven mode. Send prompt to your own LLM, then use memory_l2_commit. Returns null when no scope has enough ungrouped atoms.',
   {},
   async () => {
-    return { content: [{ type: 'text', text: JSON.stringify({ batch: await hostConsolidation.buildL2Batch() }) }] };
+    return { batch: await hostConsolidation.buildL2Batch() };
   },
 );
 
@@ -528,7 +483,7 @@ tool(
   'Commit the host LLM JSON response for an issued memory_l2_batch. A batch id cannot be reused or replaced with arbitrary memory ids.',
   { batchId: z.string(), reply: z.string() },
   async ({ batchId, reply }) => {
-    return { content: [{ type: 'text', text: JSON.stringify(await hostConsolidation.commitL2Batch(batchId, reply)) }] };
+    return hostConsolidation.commitL2Batch(batchId, reply);
   },
 );
 
@@ -537,7 +492,7 @@ tool(
   'Claim global L2 scenes for a host-driven persona distillation. Session-scoped scenes are excluded from the global persona.',
   {},
   async () => {
-    return { content: [{ type: 'text', text: JSON.stringify({ batch: await hostConsolidation.buildL3Batch() }) }] };
+    return { batch: await hostConsolidation.buildL3Batch() };
   },
 );
 
@@ -546,7 +501,7 @@ tool(
   'Commit the host LLM persona text for an issued memory_l3_batch.',
   { batchId: z.string(), reply: z.string() },
   async ({ batchId, reply }) => {
-    return { content: [{ type: 'text', text: JSON.stringify(await hostConsolidation.commitL3Batch(batchId, reply)) }] };
+    return hostConsolidation.commitL3Batch(batchId, reply);
   },
 );
 
@@ -555,14 +510,11 @@ tool(
   'Fetch one memory node by id (no access tracking — use memory_expand to count a recall). Requires the read context: sessionId and/or domains.',
   { nodeId: z.string(), sessionId: z.string().optional(), domains: z.array(domainSchema).optional() },
   async ({ nodeId, sessionId, domains }) => {
-    const a = bound({ sessionId, domains });
-    if (!a.sessionId && !a.domains?.length) {
-      throw new MindPondError('invalid_input','domain context required: sessionId, domains',{field:'domains'});
-    }
-    const node = await graphMemory.getNodeById(nodeId, { trackAccess: false, context: { sessionId: a.sessionId, domains: a.domains } });
+    const context = nodeContext(sessionId, domains);
+    const node = await graphMemory.getNodeById(nodeId, { trackAccess: false, context });
     if (!node) throw new MindPondError('not_found','Memory not found in the readable scope',{field:'nodeId'});
-    return { content: [{ type: 'text', text: JSON.stringify({ ...node, embedding: undefined,
-      memberships: await graphMemory.getMemberships(nodeId), associations: await graphMemory.listAssociations(nodeId, { context: callerContext() }) }) }] };
+    return { ...node, embedding: undefined,
+      memberships: await graphMemory.getMemberships(nodeId), associations: await graphMemory.listAssociations(nodeId, { context: callerContext() }) };
   },
 );
 
@@ -586,12 +538,8 @@ tool(
     teamAuthorization:z.string().optional(),
   },
   async ({ nodeId, content, dimensions, anchors, importance, tags, verified, sessionId, domains, sourceRefs, expectedUpdatedAt, expectedContent, reason, replaceMembershipIds, teamAuthorization }) => {
-    const a = bound({ sessionId, domains });
-    if (!a.sessionId && !a.domains?.length) {
-      throw new MindPondError('invalid_input','domain context required: sessionId, domains',{field:'domains'});
-    }
-    const result=await graphMemory.editMemory(nodeId,{content,dimensions,anchors,importance,tags,verified,sourceRefs,expectedUpdatedAt,expectedContent,reason,replaceMembershipIds,teamAuthorization,context:{sessionId:a.sessionId,domains:a.domains}});
-    return {content:[{type:'text',text:JSON.stringify(result)}]};
+    const context = nodeContext(sessionId, domains);
+    return graphMemory.editMemory(nodeId,{content,dimensions,anchors,importance,tags,verified,sourceRefs,expectedUpdatedAt,expectedContent,reason,replaceMembershipIds,teamAuthorization,context});
   },
 );
 
@@ -606,14 +554,11 @@ tool(
     teamAuthorization:z.string().optional(),
   },
   async ({ nodeId, reason, sessionId, domains, teamAuthorization }) => {
-    const a = bound({ sessionId, domains });
-    if (!a.sessionId && !a.domains?.length) {
-      throw new MindPondError('invalid_input','domain context required: sessionId, domains',{field:'domains'});
-    }
-    const existing = await graphMemory.getNodeById(nodeId, { trackAccess: false, context: { sessionId: a.sessionId, domains: a.domains } });
-    if (!existing) return { content: [{ type: 'text', text: JSON.stringify({ error: `node not found: ${nodeId}` }) }] };
-    await graphMemory.deleteNode(nodeId, reason ?? 'host-requested delete', teamAuthorization, { sessionId: a.sessionId, domains: a.domains });
-    return { content: [{ type: 'text', text: JSON.stringify({ deleted: true }) }] };
+    const context = nodeContext(sessionId, domains);
+    const existing = await graphMemory.getNodeById(nodeId, { trackAccess: false, context });
+    if (!existing) return { error: `node not found: ${nodeId}` };
+    await graphMemory.deleteNode(nodeId, reason ?? 'host-requested delete', teamAuthorization, context);
+    return { deleted: true };
   },
 );
 
@@ -627,7 +572,7 @@ tool(
   },
   async ({ edgeId, reason, teamAuthorization }) => {
     const deleted = await graphMemory.deleteEdge(edgeId, reason ?? 'host-requested delete', teamAuthorization, callerContext());
-    return { content: [{ type: 'text', text: JSON.stringify(deleted ? { deleted: true } : { error: `edge not found: ${edgeId}` }) }] };
+    return deleted ? { deleted: true } : { error: `edge not found: ${edgeId}` };
   },
 );
 
@@ -643,19 +588,11 @@ tool(
     offset: z.number().optional(),
   },
   async ({ layer, dimension, domains, sessionId, limit, offset }) => {
-    const a = bound({ layer, dimension, domains, sessionId, limit, offset }) as { layer?: 'L0'|'L1'|'L2'|'L3'; dimension?: string; domains?: MemoryDomainRef[]; sessionId?: string; limit?: number; offset?: number };
-    const { nodes, total } = await graphMemory.listNodes({ layer: a.layer, dimension: a.dimension, domains: a.domains, sessionId: a.sessionId, limit: a.limit, offset: a.offset });
+    const { nodes, total } = await graphMemory.listNodes(bound({layer,dimension,domains,sessionId,limit,offset}));
     return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify({
-          total,
-          nodes: nodes.map(n => ({
-            id: n.id, dimension: n.dimension, layer: n.layer, content: n.content,
-            importance: n.importance, tags: n.tags, domain:n.domain, createdAt: n.createdAt, accessCount: n.accessCount,
-          })),
-        }),
-      }],
+      total,
+      nodes: nodes.map(({id,dimension,layer,content,importance,tags,domain,createdAt,accessCount}) =>
+        ({id,dimension,layer,content,importance,tags,domain,createdAt,accessCount})),
     };
   },
 );
@@ -665,20 +602,9 @@ tool(
   'List one node\'s connections, BOTH outgoing and incoming (neighbor + edge id/label/weight + direction). Requires the read context: sessionId and/or domains.',
   { nodeId: z.string(), sessionId: z.string().optional(), domains: z.array(domainSchema).optional() },
   async ({ nodeId, sessionId, domains }) => {
-    const a = bound({ sessionId, domains });
-    if (!a.sessionId && !a.domains?.length) {
-      throw new MindPondError('invalid_input','domain context required: sessionId, domains',{field:'domains'});
-    }
-    const connections = await graphMemory.getConnections(nodeId, { sessionId: a.sessionId, domains: a.domains });
-    return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify(connections.map(({ node, edge, direction }) => ({
-          edgeId: edge.id, label: edge.label, weight: edge.weight, direction,
-          node: { id: node.id, dimension: node.dimension, layer: node.layer, content: node.content, importance: node.importance },
-        }))),
-      }],
-    };
+    const context = nodeContext(sessionId, domains);
+    const connections = await graphMemory.getConnections(nodeId, context);
+    return connections.map(connectionEntry);
   },
 );
 
@@ -688,15 +614,7 @@ tool(
   { threshold: z.number().min(0.5).max(0.99).optional().describe('Cosine threshold, default 0.92') },
   async ({ threshold }) => {
     const groups = await graphMemory.findDuplicates(threshold ?? 0.92);
-    return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify(groups.map(g => ({
-          keep: { id: g.keep.id, content: g.keep.content, importance: g.keep.importance, accessCount: g.keep.accessCount },
-          duplicates: g.duplicates.map(d => ({ id: d.node.id, content: d.node.content, importance: d.node.importance, similarity: d.similarity })),
-        }))),
-      }],
-    };
+    return groups.map(duplicateEntry);
   },
 );
 
@@ -709,8 +627,7 @@ tool(
     reason: z.string().optional(),
   },
   async ({ keepId, deleteIds, reason }) => {
-    const result = await graphMemory.mergeDuplicates(keepId, deleteIds, reason ?? 'dedupe merge');
-    return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    return graphMemory.mergeDuplicates(keepId, deleteIds, reason ?? 'dedupe merge');
   },
 );
 

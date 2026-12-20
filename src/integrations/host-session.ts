@@ -3,7 +3,7 @@ import type {Relation} from '../core/evidence-context.js';
  * authority; agent-authored arguments may only narrow that binding. No LLM. */
 import { expandSchema, expandBatch, normalizeExpansion } from '../core/memory-expansion.js';
 import { z } from 'zod';
-import { nativeOperationSchema, nativeOperationNames } from './native-operation-schemas.js';
+import { nativeOperationSchema, nativeOperationNames, nativeUpdateSchema } from './native-operation-schemas.js';
 import { GraphMemory } from '../core/graph-memory.js';
 import { MemoryPipelineManager } from '../core/memory-pipeline.js';
 import { hostOperations, organizationPlanSchema } from '../core/host-contract.js';
@@ -102,12 +102,10 @@ export class HostSessionService {
         return this.graph.saveWithReview(parsed.content,parsed);
       }
       case 'memory_update': {
-        const schema=(await import('../core/finish-schema.js')).memoryFinishSchema();
-        // Reuse the exact optimistic update contract, without nested identity.
-        const parsed=schema.parse({hostId:this.principal,runId:sessionId,stageId:'direct-update',operations:[{id:'update',kind:'update',nodeId:a.nodeId,input:Object.fromEntries(Object.entries(a).filter(([k])=>!['nodeId','sessionId','domains','scope'].includes(k)))}]});
-        const operation=parsed.operations[0];
-        if(operation.kind!=='update')throw new Error('Invalid update');
-        return this.graph.editMemory(operation.nodeId,{...operation.input,context} as import('../core/graph-memory.js').MemoryEditPatch);
+        // Identity was already narrowed above. Only edit fields can enter the patch.
+        const {sessionId: _session, domains: _domains, scope: _scope, ...edit}=a;
+        const {nodeId,...patch}=nativeUpdateSchema.parse(edit);
+        return this.graph.editMemory(nodeId,{...patch,context} as import('../core/graph-memory.js').MemoryEditPatch);
       }
       case 'memory_extraction_job':return this.pipeline.getExtractionJob(context);
       case 'memory_extraction_commit': {

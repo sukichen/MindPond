@@ -1,7 +1,21 @@
 import {localEvidence,originalPassages,type RecallCard} from './local-evidence.js';
 import { createHash } from 'node:crypto';
-import type { SearchResult } from './graph-memory.js';
+import type { GraphMemory, SearchResult } from './graph-memory.js';
 import { MindPondError } from './errors.js';
+
+// HTTP and MCP expose the same public fields. Never forward raw vectors.
+export function connectionEntry({node, edge, direction}: Awaited<ReturnType<GraphMemory['getConnections']>>[number]) {
+  return {
+    edgeId: edge.id, label: edge.label, weight: edge.weight, direction,
+    node: {id:node.id, dimension:node.dimension, layer:node.layer, content:node.content, importance:node.importance},
+  };
+}
+export function duplicateEntry({keep, duplicates}: Awaited<ReturnType<GraphMemory['findDuplicates']>>[number]) {
+  return {
+    keep: {id:keep.id, content:keep.content, importance:keep.importance, accessCount:keep.accessCount},
+    duplicates: duplicates.map(({node, similarity}) => ({id:node.id, content:node.content, importance:node.importance, similarity})),
+  };
+}
 
 /** Shared wire shape makes the budget identical for HTTP and MCP. */
 export function recallEntry(r:SearchResult) {

@@ -4,7 +4,7 @@ import {releaseInfo} from './core/release-info.js';
 import {memoryMcpEndpoint,roleConnectionDownload} from './integrations/office-connection.js';
 import {createOwnerMemoryServer,ROLE_MEMORY_INSTRUCTIONS} from './role-memory-service.js';
 import {officeWorkbench} from './integrations/office-workbench.js';
-import { recallEntry } from './core/context-assembly.js';
+import { connectionEntry, duplicateEntry, recallEntry } from './core/context-assembly.js';
 import { authorizeOrganizationAccess } from './core/organization-access.js';
 import { normalizeDomain } from './core/domain.js';
 import { hostOperations, capabilities } from './core/host-contract.js';
@@ -569,10 +569,7 @@ app.get('/api/memory/node/:id/connections', async (req, res) => {
   try {
     const connections = await graphMemory.getConnections(req.params.id, coreContext(ctx));
     ok(res, {
-      connections: connections.map(({ node, edge, direction }) => ({
-        edgeId: edge.id, label: edge.label, weight: edge.weight, direction,
-        node: { id: node.id, dimension: node.dimension, layer: node.layer, content: node.content, importance: node.importance },
-      })),
+      connections: connections.map(connectionEntry),
     });
   } catch (err) {
     failErr(res, err);
@@ -649,25 +646,26 @@ app.get('/api/memory/list', async (req, res) => {
       limit: Number(req.query.limit) || 50,
       offset: Number(req.query.offset) || 0,
     });
+    const labeled = await graphMemory.memoryOwners.labelGraphNodes(nodes);
     // A bounded display excerpt for the home page. The same owner filters
     // and authorization apply. Search, full reads and stored bodies are unchanged.
     if (req.query.projection === 'preview') {
       ok(res, {
         total,
-        nodes: await Promise.all(nodes.map(async n => ({
+        nodes: labeled.map(n => ({
           id: n.id, dimension: n.dimension, createdAt: n.createdAt,
-          excerpt: n.content.slice(0, 620), owner: await graphMemory.memoryOwners.owner(n),
-        }))),
+          excerpt: n.content.slice(0, 620), owner: n.owner,
+        })),
       });
       return;
     }
     ok(res, {
       total,
-      nodes: await Promise.all(nodes.map(async n => ({
+      nodes: await Promise.all(labeled.map(async n => ({
         id: n.id, dimension: n.dimension, dimensions:n.dimensions, layer: n.layer, content: n.content,
-        importance: n.importance, tags: n.tags, domain:n.domain, sessionId: n.sessionId,owner:await graphMemory.memoryOwners.owner(n),
+        importance: n.importance, tags: n.tags, domain:n.domain, sessionId: n.sessionId,owner:n.owner,
         createdAt: n.createdAt, updatedAt: n.updatedAt, accessCount: n.accessCount,
-        sourceRefs:n.sourceRefs, profiles:n.profiles,...((await graphMemory.memoryOwners.owner(n)).kind==='office'?{officePolicy:await graphMemory.memoryOwners.policy(n.id)}:{}),
+        sourceRefs:n.sourceRefs, profiles:n.profiles,...(n.owner.kind==='office'?{officePolicy:await graphMemory.memoryOwners.policy(n.id)}:{}),
         memberships: await graphMemory.getMemberships(n.id),
       }))),
     });
@@ -716,12 +714,7 @@ app.post('/api/memory/dedupe/scan', async (req, res) => {
     const groups = await graphMemory.findDuplicates(t);
     ok(res, {
       threshold: t,
-      groups: groups.map(g => ({
-        keep: { id: g.keep.id, content: g.keep.content, importance: g.keep.importance, accessCount: g.keep.accessCount },
-        duplicates: g.duplicates.map(d => ({
-          id: d.node.id, content: d.node.content, importance: d.node.importance, similarity: d.similarity,
-        })),
-      })),
+      groups: groups.map(duplicateEntry),
     });
   } catch (err) {
     failErr(res, err);
@@ -775,51 +768,29 @@ app.post('/api/extract/commit', async (req, res) => {
 });
 
 // ---- Phase 1/2: L2 scenes and L3 persona (host LLM judges) — operator pipeline ----
-app.get('/api/consolidate/l2/batch', async (_req, res) => {
-  if (!requireOperator(_req, res)) return;
-  try {
-    ok(res, { batch: await consolidation.buildL2Batch() });
-  } catch (err) {
-    failErr(res, err);
-  }
-});
+for (const level of ['l2','l3'] as const) {
+  app.get('/api/consolidate/' + level + '/batch', async (req, res) => {
+    if (!requireOperator(req, res)) return;
+    try {
+      const batch = level === 'l2' ? await consolidation.buildL2Batch() : await consolidation.buildL3Batch();
+      ok(res, {batch});
+    } catch (err) { failErr(res, err); }
+  });
 
-app.post('/api/consolidate/l2/commit', async (req, res) => {
-  if (!requireOperator(req, res)) return;
-  try {
-    const { batchId, reply } = req.body ?? {};
-    if (!batchId || typeof batchId !== 'string') return fail(res, 400, 'batchId (string, from /api/consolidate/l2/batch) required');
-    if (!reply || typeof reply !== 'string') return fail(res, 400, 'reply (string) required');
-    const result = await consolidation.commitL2Batch(batchId, reply);
-    if (!result.completed) return fail(res, 409, 'batch is missing or expired; retrieve a new L2 batch and retry');
-    ok(res, result);
-  } catch (err) {
-    failErr(res, err);
-  }
-});
-
-app.get('/api/consolidate/l3/batch', async (_req, res) => {
-  if (!requireOperator(_req, res)) return;
-  try {
-    ok(res, { batch: await consolidation.buildL3Batch() });
-  } catch (err) {
-    failErr(res, err);
-  }
-});
-
-app.post('/api/consolidate/l3/commit', async (req, res) => {
-  if (!requireOperator(req, res)) return;
-  try {
-    const { batchId, reply } = req.body ?? {};
-    if (!batchId || typeof batchId !== 'string') return fail(res, 400, 'batchId (string, from /api/consolidate/l3/batch) required');
-    if (!reply || typeof reply !== 'string') return fail(res, 400, 'reply (string) required');
-    const result = await consolidation.commitL3Batch(batchId, reply);
-    if (!result.completed) return fail(res, 409, 'batch is missing, expired, or persona text was invalid; retrieve a new L3 batch and retry');
-    ok(res, result);
-  } catch (err) {
-    failErr(res, err);
-  }
-});
+  app.post('/api/consolidate/' + level + '/commit', async (req, res) => {
+    if (!requireOperator(req, res)) return;
+    try {
+      const {batchId, reply} = req.body ?? {};
+      if (!batchId || typeof batchId !== 'string') return fail(res, 400, 'batchId (string, from /api/consolidate/' + level + '/batch) required');
+      if (!reply || typeof reply !== 'string') return fail(res, 400, 'reply (string) required');
+      const result = level === 'l2' ? await consolidation.commitL2Batch(batchId, reply) : await consolidation.commitL3Batch(batchId, reply);
+      if (!result.completed) return fail(res, 409, level === 'l2'
+        ? 'batch is missing or expired; retrieve a new L2 batch and retry'
+        : 'batch is missing, expired, or persona text was invalid; retrieve a new L3 batch and retry');
+      ok(res, result);
+    } catch (err) { failErr(res, err); }
+  });
+}
 
 // ---- Phase 1/2: edge weaving (host LLM judges) — operator pipeline ----
 app.get('/api/weave/batch', async (_req, res) => {

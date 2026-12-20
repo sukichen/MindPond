@@ -4,6 +4,7 @@ import {storageStatus,webRuntimeStatus} from './runtime-status.js';
 import {releaseInfo} from './release-info.js';
 /** Optional collaboration records. Room membership grants shared office knowledge, never private role knowledge or host control. */
 import type { Database } from 'sqlite';
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { GraphMemory } from './graph-memory.js';
 import type { TrustedCallContext } from './trust.js';
 import { trustedDomainSet } from './trust.js';
@@ -304,8 +305,9 @@ export class OfficeCollaboration {
             end--;
         return { id: i.id, text: text.slice(offset, end), offset, nextOffset: end < text.length ? end : null, nextPage: end < text.length ? {action:'page',id:i.id,offset:end,characters:i.characters??1024} : null, totalCharacters: text.length, encoding: 'JSON text; concatenate all pages before parsing' };
     }
-    async boundResponse(result: Row, budget: number, a: TrustedCallContext) {
-        if (Buffer.byteLength(JSON.stringify(result)) <= budget)
+    async boundResponse(result: CallToolResult, budget: number, a: TrustedCallContext) {
+        const payload = JSON.stringify(result), bytes = Buffer.byteLength(payload);
+        if (bytes <= budget)
             return result;
         return this.write(async () => {
             const actor = this.responseActor(a), id = randomUUID();
@@ -313,11 +315,11 @@ export class OfficeCollaboration {
             if ((await this.db.get<Row>('SELECT COUNT(*) n FROM office_response_pages WHERE actor=?', [actor]))!.n >= 32)
                 throw new MindPondError('temporarily_unavailable', 'Read or wait for earlier response pages to expire');
             const total = await this.db.get('SELECT COUNT(*) n,COALESCE(SUM(length(CAST(payload AS BLOB))),0) bytes FROM office_response_pages');
-            if (total.n >= 512 || total.bytes + Buffer.byteLength(JSON.stringify(result)) > 16 * 1024 * 1024)
+            if (total.n >= 512 || total.bytes + bytes > 16 * 1024 * 1024)
                 throw new MindPondError('temporarily_unavailable', 'Response storage is full; retry later');
-            await this.db.run('INSERT INTO office_response_pages VALUES(?,?,?,?)', [id, actor, JSON.stringify(result), this.clock() + 3600000]);
+            await this.db.run('INSERT INTO office_response_pages VALUES(?,?,?,?)', [id, actor, payload, this.clock() + 3600000]);
             const characters=Math.min(1024,Math.max(64,Math.floor((budget-1200)/12)));
-            const response:Row={ ...(result.isError ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify({ paged: true, id, tool: 'office_context', action: 'page', offset: 0, characters, nextCall:{tool:'office_context',arguments:{action:'page',id,offset:0,characters}}, totalBytes: Buffer.byteLength(JSON.stringify(result)), notice: 'Complete invocation snapshot retained for one hour, not live state. Read pages before repeating a mutation; recheck role_sync before new work. Read the retained response for full details.' }) }] };
+            const response:CallToolResult={ ...(result.isError ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify({ paged: true, id, tool: 'office_context', action: 'page', offset: 0, characters, nextCall:{tool:'office_context',arguments:{action:'page',id,offset:0,characters}}, totalBytes: Buffer.byteLength(JSON.stringify(result)), notice: 'Complete invocation snapshot retained for one hour, not live state. Read pages before repeating a mutation; recheck role_sync before new work. Read the retained response for full details.' }) }] };
             if(result.structuredContent&&Buffer.byteLength(JSON.stringify({...response,structuredContent:result.structuredContent}))<=budget)
                 response.structuredContent=result.structuredContent;
             // Keep whole human guidance visible when it fits, even if the large payload needs paging.

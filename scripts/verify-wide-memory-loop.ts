@@ -78,6 +78,12 @@ try {
   const events=await graph.eventRecall({...context,query:'Alpha proxy',limit:10});
   assert(events.results.some(r=>r.node.content.includes('Original scene')));assert(!JSON.stringify(events).includes('PRIVATE OTHER'));assert(events.results.every(r=>r.depth===0 && (r.node.kind==='event'||r.node.layer==='L0')));
   const service=new HostSessionService(graph,[domain],'test-native-host');
+  const current=await service.call('native-a','memory_get',{nodeId:long.id});
+  const edit={nodeId:long.id,expectedUpdatedAt:current.updatedAt,reason:'Native update',tags:['reviewed']};
+  await assert.rejects(service.call('native-a','memory_update',{...edit,context:{domains:[domain]}}),/context/);
+  await service.call('native-a','memory_update',edit);
+  assert.deepEqual((await graph.getNodeById(long.id,{trackAccess:false,context}))?.tags,['reviewed']);
+  await assert.rejects(service.call('native-a','memory_update',edit),/stale_snapshot/);
   await assert.rejects(service.call('native-a','memory_event_search',{query:'Alpha',sessionId:'native-b'}),/outside the trusted context/);
   await assert.rejects(service.call('native-a','memory_history',{nodeId:a.id,domains:[{kind:'personal',id:'foreign'}]}),/outside/);
   const ops=new Map(hostOperations(graph).map(op=>[op.name,op]));
