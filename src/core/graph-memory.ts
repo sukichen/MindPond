@@ -1375,24 +1375,31 @@ export class GraphMemory {
     await this.logAction({action:'work_context_created',reason:stableJSON({id,domain,goal})});
     return {id,domain,goal,participants,sessionRefs,status:'open',revision:1,createdAt:now,updatedAt:now};
   }
+  private workDomains(domains?: MemoryDomainRef[]) {
+    return domains?.map(d => normalizeDomain(d, d.kind === 'session' ? d.id : undefined))
+      ?? [{kind: 'personal' as const, id: 'default'}];
+  }
   async listWorkContexts(domains?: MemoryDomainRef[]): Promise<WorkContext[]> {
-    const readable=domains !== undefined ? domains.map(domain=>normalizeDomain(domain,domain.kind==='session'?domain.id:undefined)) : [{kind:'personal' as const,id:'default'}];
+    const readable = this.workDomains(domains);
     if (!readable.length) return [];
     const where=readable.map(()=>'(domain_kind=? AND domain_id=?)').join(' OR ');
     const params=readable.flatMap(domain=>[domain.kind,domain.id]);
     const rows=await this.db!.all<any>(`SELECT * FROM work_contexts WHERE (${where}) AND NOT EXISTS(SELECT 1 FROM work_collaboration_workspaces w WHERE w.context_id=work_contexts.id) AND (domain_kind != 'session' OR EXISTS (SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=work_contexts.domain_id AND d.status IN ('active','paused'))) ORDER BY updated_at DESC LIMIT 200`,params);
     return rows.map((row:any)=>this.workContextRow(row));
   }
-  private async readableWorkContext(contextId: string, domains?: MemoryDomainRef[]): Promise<any> {
-    if(await this.db!.get('SELECT 1 FROM work_collaboration_workspaces WHERE context_id=?',[contextId]))throw new MindPondError('scope_denied','Account-managed collaboration requires the authenticated handoff/task interfaces');
-    const context=await this.db!.get<any>('SELECT * FROM work_contexts WHERE id=?',[contextId]);
+  private async readableWorkContext(contextId: string, domains?: MemoryDomainRef[]) {
+    const context = await this.db!.get<{
+      status: string; revision: number; domain_kind: string; domain_id: string; managed: number; session: string | null;
+    }>(`SELECT c.status,c.revision,c.domain_kind,c.domain_id,d.status session,
+        EXISTS (SELECT 1 FROM work_collaboration_workspaces WHERE context_id=c.id) managed
+      FROM work_contexts c LEFT JOIN memory_domains d ON c.domain_kind='session' AND d.kind='session' AND d.id=c.domain_id
+      WHERE c.id=?`, [contextId]);
+    if (context?.managed) throw new MindPondError('scope_denied','Account-managed collaboration requires the authenticated handoff/task interfaces');
     if (!context) throw new Error('Work context is missing or closed');
-    const readable=domains !== undefined ? domains.map(domain=>normalizeDomain(domain,domain.kind==='session'?domain.id:undefined)) : [{kind:'personal' as const,id:'default'}];
+    const readable = this.workDomains(domains);
     if (!readable.some(domain=>domain.kind===context.domain_kind&&domain.id===context.domain_id)) throw new Error('Work context is outside readable domains');
-    if (context.domain_kind === 'session') {
-      const state=await this.db!.get<any>("SELECT status FROM memory_domains WHERE kind='session' AND id=?",[context.domain_id]);
-      if (!state || !['active','paused'].includes(state.status)) throw new Error('Work context session is closed');
-    }
+    if (context.domain_kind === 'session' && context.session !== 'active' && context.session !== 'paused')
+      throw new Error('Work context session is closed');
     return context;
   }
   async createWorkTask(input:{contextId:string;title:string;acceptanceCriteria?:string[];dependencies?:string[];parentId?:string;expectedContextRevision?:number;domains?:MemoryDomainRef[]}): Promise<WorkTask> {
@@ -1401,13 +1408,21 @@ export class GraphMemory {
       if(context.status!=='open')throw new Error('Work context is missing or closed');
       if(input.expectedContextRevision!==undefined&&input.expectedContextRevision!==context.revision)throw new Error('stale_context_revision');
       const title=textField(input.title,'task title',1000),acceptanceCriteria=this.stringList(input.acceptanceCriteria,'acceptanceCriteria'),dependencies=this.stringList(input.dependencies,'dependencies');
-      if(input.parentId){const parent=await this.db!.get<any>('SELECT context_id FROM work_tasks WHERE id=?',[input.parentId]);if(!parent||parent.context_id!==input.contextId)throw new Error('parent task is outside work context');}
-      for(const dependency of dependencies){const task=await this.db!.get<any>('SELECT context_id FROM work_tasks WHERE id=?',[dependency]);if(!task||task.context_id!==input.contextId)throw new Error('dependency is outside work context');}
+      if (input.parentId || dependencies.length) {
+        const ids = input.parentId ? [input.parentId, ...dependencies] : dependencies;
+        const missing = await this.db!.get<{value: string}>(`SELECT value FROM json_each(?) i
+          WHERE NOT EXISTS (SELECT 1 FROM work_tasks t WHERE t.id=i.value AND t.context_id=?)
+          ORDER BY i.key LIMIT 1`, [JSON.stringify(ids), input.contextId]);
+        if (missing) throw new Error(missing.value === input.parentId ? 'parent task is outside work context' : 'dependency is outside work context');
+      }
       const now=Date.now(),id=crypto.randomUUID();
-      await this.db!.run('INSERT INTO work_tasks(id,context_id,parent_id,title,acceptance_criteria,status,dependencies,revision,attempt,result_refs,blockers,created_at,updated_at) VALUES (?,?,?,?,?,\'open\',?,1,0,\'[]\',\'[]\',?,?)',[id,input.contextId,input.parentId??null,title,JSON.stringify(acceptanceCriteria),JSON.stringify(dependencies),now,now]);
+      const task = await this.db!.get(`INSERT INTO work_tasks
+        (id,context_id,parent_id,title,acceptance_criteria,dependencies,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?) RETURNING *`, [id,input.contextId,input.parentId??null,title,
+        JSON.stringify(acceptanceCriteria),JSON.stringify(dependencies),now,now]);
       await this.db!.run('UPDATE work_contexts SET revision=revision+1,updated_at=? WHERE id=?',[now,input.contextId]);
       await this.logAction({action:'work_task_created',reason:stableJSON({id,contextId:input.contextId,title})});
-      return {id,contextId:input.contextId,parentId:input.parentId,title,acceptanceCriteria,status:'open',dependencies,revision:1,attempt:0,resultRefs:[],blockers:[],createdAt:now,updatedAt:now} as WorkTask;
+      return this.workTaskRow(task);
     });
   }
   async listWorkTasks(contextId:string, domains?:MemoryDomainRef[]): Promise<WorkTask[]> {
@@ -1415,18 +1430,40 @@ export class GraphMemory {
     const rows=await this.db!.all<any>('SELECT * FROM work_tasks WHERE context_id=? ORDER BY created_at,id LIMIT 500',[contextId]);
     return rows.map((row:any)=>this.workTaskRow(row));
   }
+  // Replays need the same domain and session checks as a fresh mutation.
+  private async readableTask(input: {taskId: string; domains?: MemoryDomainRef[]}) {
+    const task = await this.db!.get('SELECT * FROM work_tasks WHERE id=?', [input.taskId]);
+    if (!task) throw new Error('Task not found');
+    await this.readableWorkContext(task.context_id, input.domains);
+    return task;
+  }
+
+  private taskEvent(input: {taskId: string; agentId: string}, revision: number, now: number,
+    id: string, transition: string, reason: string, payload = '{}') {
+    return this.db!.run(`INSERT INTO work_task_events
+      (id,task_id,actor,event_id,expected_revision,transition,reason,payload,ts) VALUES (?,?,?,?,?,?,?,?,?)`,
+      [crypto.randomUUID(), input.taskId, input.agentId, id, revision, transition, reason, payload, now]);
+  }
+
+  private leaseDuration(ms?: number) {
+    return Math.max(10_000, Math.min(1_800_000, Math.floor(ms ?? 300_000)));
+  }
+
   async claimWorkTask(input:{taskId:string;agentId:string;leaseMs?:number;expectedRevision?:number;domains?:MemoryDomainRef[]}): Promise<{task:WorkTask;leaseToken:string}> {
-    textField(input.agentId,'agentId',256);const leaseMs=Math.max(10_000,Math.min(1_800_000,Math.floor(input.leaseMs??300_000)));
-    return this.withWriteLock(async()=>{await this.db!.exec('BEGIN IMMEDIATE');try {
-      const now=this.now();
-      const row=await this.db!.get<any>('SELECT * FROM work_tasks WHERE id=?',[input.taskId]);if(!row)throw new Error('Task not found');
-      await this.readableWorkContext(row.context_id,input.domains);
+    textField(input.agentId,'agentId',256);const leaseMs=this.leaseDuration(input.leaseMs);
+    return this.coordinator.transaction(this.db!, async () => {
+      const now = this.now();
+      const row = await this.readableTask(input);
       if(input.expectedRevision!==undefined&&row.revision!==input.expectedRevision)throw new Error('stale_task_revision');
       if(!['open','claimed'].includes(row.status)||(row.status==='claimed'&&row.lease_until>=now))throw new Error('Task is not available for claim');
       const deps=safeParse(row.dependencies,[]) as string[];if(deps.length){const incomplete=await this.db!.get<any>(`SELECT 1 FROM work_tasks WHERE id IN (${deps.map(()=>'?').join(',')}) AND status!='completed' LIMIT 1`,deps);if(incomplete)throw new Error('Task dependencies are not completed');}
-      const token=crypto.randomUUID(),until=now+leaseMs;await this.db!.run("UPDATE work_tasks SET status='claimed',assignee=?,attempt=attempt+1,lease_until=?,claim_token=?,revision=revision+1,updated_at=? WHERE id=?",[input.agentId,until,token,now,input.taskId]);
-      const next=await this.db!.get<any>('SELECT * FROM work_tasks WHERE id=?',[input.taskId]);await this.db!.run('INSERT INTO work_task_events(id,task_id,actor,event_id,expected_revision,transition,reason,payload,ts) VALUES (?,?,?,?,?,?,?,\'{}\',?)',[crypto.randomUUID(),input.taskId,input.agentId,`claim:${token}`,row.revision,'claim','claimed',now]);await this.db!.exec('COMMIT');return {task:this.workTaskRow(next),leaseToken:token};
-    }catch(error){await this.db!.exec('ROLLBACK');throw error;}});
+      const token = crypto.randomUUID();
+      const next = await this.db!.get(`UPDATE work_tasks SET status='claimed',assignee=?,attempt=attempt+1,
+        lease_until=?,claim_token=?,revision=revision+1,updated_at=? WHERE id=? RETURNING *`,
+        [input.agentId, now+leaseMs, token, now, input.taskId]);
+      await this.taskEvent(input, row.revision, now, `claim:${token}`, 'claim', 'claimed');
+      return {task: this.workTaskRow(next), leaseToken: token};
+    });
   }
   async transitionWorkTask(input:{taskId:string;agentId:string;eventId:string;expectedRevision:number;leaseToken?:string;status:WorkTaskStatus;reason:string;resultRefs?:string[];blockers?:string[];domains?:MemoryDomainRef[]}): Promise<WorkTask> {
     textField(input.agentId,'agentId',256);textField(input.eventId,'eventId',256);textField(input.reason,'reason',2000);if(!Number.isInteger(input.expectedRevision))throw new Error('expectedRevision is required');
@@ -1437,39 +1474,40 @@ export class GraphMemory {
     const resultRefs=input.resultRefs===undefined?null:JSON.stringify(this.stringList(input.resultRefs,'resultRefs'));
     const blockers=input.blockers===undefined?null:JSON.stringify(this.stringList(input.blockers,'blockers'));
 
-    return this.withWriteLock(async()=>{await this.db!.exec('BEGIN IMMEDIATE');try{
-      const now=this.now();
-      const row=await this.db!.get<any>('SELECT * FROM work_tasks WHERE id=?',[input.taskId]);
-      if(!row)throw new Error('Task not found');
-      // Replay must pass the same domain/session boundary as a new transition.
-      await this.readableWorkContext(row.context_id,input.domains);
+    return this.coordinator.transaction(this.db!, async () => {
+      const now = this.now();
+      const row = await this.readableTask(input);
       const existing=await this.db!.get<any>('SELECT * FROM work_task_events WHERE task_id=? AND event_id=?',[input.taskId,input.eventId]);
       if(existing){
         if(existing.payload!==payloadHash || existing.actor!==input.agentId || existing.expected_revision!==input.expectedRevision)throw new Error('idempotency_conflict');
-        await this.db!.exec('COMMIT');return this.workTaskRow(row);
+        return this.workTaskRow(row);
       }
       if(row.revision!==input.expectedRevision)throw new Error('stale_task_revision');
       if(row.status==='claimed'&&(!input.leaseToken||row.claim_token!==input.leaseToken||row.lease_until<now))throw new Error('stale_task_lease');
       if(input.status==='completed'&&row.status!=='submitted')throw new Error('Only submitted work may be accepted as completed');
       if(input.status==='submitted'&&row.status!=='claimed')throw new Error('Only claimed work may be submitted');
-      await this.db!.run('UPDATE work_tasks SET status=?,revision=revision+1,updated_at=?,lease_until=NULL,claim_token=NULL,result_refs=COALESCE(?,result_refs),blockers=COALESCE(?,blockers) WHERE id=?',[input.status,now,resultRefs,blockers,input.taskId]);
-      await this.db!.run('INSERT INTO work_task_events(id,task_id,actor,event_id,expected_revision,transition,reason,payload,ts) VALUES (?,?,?,?,?,?,?,?,?)',[crypto.randomUUID(),input.taskId,input.agentId,input.eventId,input.expectedRevision,input.status,input.reason,payloadHash,now]);
-      const next=await this.db!.get<any>('SELECT * FROM work_tasks WHERE id=?',[input.taskId]);await this.logAction({action:'work_task_'+input.status,reason:stableJSON({taskId:input.taskId,agentId:input.agentId,reason:input.reason})});await this.db!.exec('COMMIT');return this.workTaskRow(next);
-    }catch(error){await this.db!.exec('ROLLBACK');throw error;}});
+      const next = await this.db!.get(`UPDATE work_tasks SET status=?,revision=revision+1,updated_at=?,
+        lease_until=NULL,claim_token=NULL,result_refs=COALESCE(?,result_refs),blockers=COALESCE(?,blockers)
+        WHERE id=? RETURNING *`, [input.status,now,resultRefs,blockers,input.taskId]);
+      await this.taskEvent(input, row.revision, now, input.eventId, input.status, input.reason, payloadHash);
+      await this.logAction({action:'work_task_'+input.status,reason:stableJSON({taskId:input.taskId,agentId:input.agentId,reason:input.reason})});
+      return this.workTaskRow(next);
+    });
   }
   /** M05.b：续租必须在租约有效期内发起（过期资格失效），只延长租约不改 revision/状态。 */
   async renewWorkTaskLease(input:{taskId:string;agentId:string;leaseToken:string;leaseMs?:number;domains?:MemoryDomainRef[]}): Promise<WorkTask> {
     textField(input.agentId,'agentId',256);textField(input.leaseToken,'leaseToken',256);
-    const leaseMs=Math.max(10_000,Math.min(1_800_000,Math.floor(input.leaseMs??300_000)));
-    return this.withWriteLock(async()=>{await this.db!.exec('BEGIN IMMEDIATE');try{
-      const now=this.now();
-      const row=await this.db!.get<any>('SELECT * FROM work_tasks WHERE id=?',[input.taskId]);if(!row)throw new Error('Task not found');
-      await this.readableWorkContext(row.context_id,input.domains);
+    const leaseMs=this.leaseDuration(input.leaseMs);
+    return this.coordinator.transaction(this.db!, async () => {
+      const now = this.now();
+      const row = await this.readableTask(input);
       if(row.status!=='claimed'||row.claim_token!==input.leaseToken||row.lease_until<now)throw new Error('stale_task_lease');
-      await this.db!.run('UPDATE work_tasks SET lease_until=?,updated_at=? WHERE id=?',[now+leaseMs,now,input.taskId]);
-      await this.db!.run('INSERT INTO work_task_events(id,task_id,actor,event_id,expected_revision,transition,reason,payload,ts) VALUES (?,?,?,?,?,?,?,?,?)',[crypto.randomUUID(),input.taskId,input.agentId,`renew:${input.leaseToken}:${now}`,row.revision,'renew','lease renewed',stableJSON({leaseUntil:now+leaseMs}),now]);
-      const next=await this.db!.get<any>('SELECT * FROM work_tasks WHERE id=?',[input.taskId]);await this.db!.exec('COMMIT');return this.workTaskRow(next);
-    }catch(error){await this.db!.exec('ROLLBACK');throw error;}});
+      const leaseUntil = now + leaseMs;
+      const next = await this.db!.get('UPDATE work_tasks SET lease_until=?,updated_at=? WHERE id=? RETURNING *',
+        [leaseUntil, now, input.taskId]);
+      await this.taskEvent(input, row.revision, now, `renew:${input.leaseToken}:${now}`, 'renew', 'lease renewed', stableJSON({leaseUntil}));
+      return this.workTaskRow(next);
+    });
   }
 
   /** Add one independent placement without cloning the memory body. */

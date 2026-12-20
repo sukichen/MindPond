@@ -60,6 +60,10 @@ try {
   const nodeCount = async () => ((await (g as any).db.get('SELECT COUNT(*) AS n FROM nodes')) as any).n;
   const nodesBeforeM05 = await nodeCount();
   const m05 = await g.createWorkContext({ goal: 'M05 collaboration semantics', participants: ['agent-a', 'agent-b'] });
+  const cross = {contextId: m05.id, title: 'Reject unrelated work', dependencies: [second.id]};
+  await assert.rejects(g.createWorkTask({...cross, parentId: first.id}), /parent task is outside/);
+  await assert.rejects(g.createWorkTask(cross), /dependency is outside/);
+  assert.deepEqual(await g.listWorkTasks(m05.id), []);
 
   // M05.c：验收请求未提供 resultRefs → 保留提交证据；显式提供才改写
   const t1 = await g.createWorkTask({ contextId: m05.id, title: 'Preserve evidence on acceptance' });
@@ -71,6 +75,7 @@ try {
   // M05.b：重复事件同载荷返回原回执（revision/事件数不变）；不同载荷冲突
   const replay = await g.transitionWorkTask({ taskId: t1.id, agentId: 'agent-b', eventId: 'm05-accept-1', expectedRevision: s1.revision, status: 'completed', reason: 'Accepted without restating evidence' });
   assert.equal(replay.revision, done1.revision);
+  await assert.rejects(g.claimWorkTask({taskId:t1.id,agentId:'agent-b',domains:[]}), /outside readable/);
   assert.deepEqual(replay.resultRefs, done1.resultRefs);
   await assert.rejects(g.transitionWorkTask({ taskId: t1.id, agentId: 'agent-b', eventId: 'm05-accept-1', expectedRevision: s1.revision, status: 'completed', reason: 'Different acceptance wording' }), /idempotency_conflict/);
 
