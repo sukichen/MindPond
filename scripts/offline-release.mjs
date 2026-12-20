@@ -51,6 +51,16 @@ export async function verifyRelease(directory,{runSmoke=false}={}){
  if(runSmoke&&JSON.stringify(await files(root))!==JSON.stringify(actual))throw Error('Smoke verification changed the release contents; keep runtime files outside the release directory');
  return {version:manifest.version,manifestSha256:expected,fileCount:actual.length,bytes:actual.reduce((n,f)=>n+(f.bytes??0),0),platform:manifest.platform,smoke:result};
 }
+// This is a prebuilt runtime. Keep all dependency versions, legal notices and
+// entry points (including @zod/source); nested dependencies follow the lock.
+function runtimeFile(name,relative){
+ const parts=relative.split(path.sep),file=parts.join('/');
+ if(parts.includes('node_modules')||/\.(?:[cm]?js|[cm]?ts)\.map$/.test(file))return false;
+ if(name==='sqlite3'&&/^deps\/sqlite-autoconf-\d+\.tar\.gz$/.test(file))return false;
+ if(name==='zod'&&parts[0]==='src'&&['tests','benchmarks'].includes(parts.at(-1)))return false;
+ if(name==='@modelcontextprotocol/sdk'&&/^dist\/(?:esm|cjs)\/examples$/.test(file))return false;
+ return true;
+}
 async function build(output){
  const source=await fs.realpath(path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..')),destination=path.resolve(output);
  if(!path.isAbsolute(output)||inside(source,destination))throw Error('Choose a new absolute output directory outside the source checkout');
@@ -70,7 +80,7 @@ async function build(output){
    try{if(!(await fs.lstat(installed)).isDirectory())throw Error('Dependency must be a real directory');metadata=JSON.parse(await fs.readFile(path.join(installed,'package.json'),'utf8'));}catch(error){if(entry.optional&&error.code==='ENOENT')continue;throw Error('Required production dependency unavailable: '+relative);}
    if(metadata.version!==entry.version)throw Error('Installed dependency does not match shrinkwrap: '+relative);
    const target=path.join(app,relative);await fs.mkdir(path.dirname(target),{recursive:true,mode:0o700});
-   await fs.cp(installed,target,{recursive:true,verbatimSymlinks:true,filter:file=>!path.relative(installed,file).split(path.sep).includes('node_modules')});
+   await fs.cp(installed,target,{recursive:true,verbatimSymlinks:true,filter:file=>runtimeFile(metadata.name,path.relative(installed,file))});
   }
   await fs.copyFile(fileURLToPath(import.meta.url),path.join(destination,'verify.mjs'));
   await fs.writeFile(path.join(destination,'README.txt'),'MindPond '+pkg.version+'\nRun: node app/dist/server.js\nVerify: node verify.mjs verify --directory . --smoke\nSet a private MEMORY_DB_PATH and authentication before deployment. Node.js is not bundled. This platform-specific tree contains no user data, models or optional inference runtime. Keep upstream license notices. Record manifest.sha256 separately before transfer.\n',{mode:0o600});
