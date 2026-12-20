@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { runOrganizationQuality,gradeOrganizationQuality,validateQualityDataset,type QualityAdapter } from '../src/eval/organization-quality.js';
+import { runOrganizationQuality,gradeOrganizationQuality,validateQualityDataset,type QualityAdapter } from './eval/organization-quality.js';
 import { digest, stableJSON } from '../src/core/growth.js';
 const {values}=parseArgs({options:{dataset:{type:'string'},adapter:{type:'string'},output:{type:'string'},run:{type:'string'},judgments:{type:'string'},'budget-ms':{type:'string',default:'120000'},attempts:{type:'string',default:'2'}}});
 const read=async(file:string)=>JSON.parse(await fs.readFile(file,'utf8'));

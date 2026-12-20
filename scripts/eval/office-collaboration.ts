@@ -1,12 +1,12 @@
 /** Real-model collaboration evaluation. The host supplies inference; this module
  * supplies isolated MCP/SQLite and fictional source fixtures, never real user data. */
-import { GraphMemory } from '../core/graph-memory.js';
-import { createMemoryMcpServer } from '../mcp-service.js';
+import { GraphMemory } from '../../src/core/graph-memory.js';
+import { createMemoryMcpServer } from '../../src/mcp-service.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import {createOwnerMemoryServer} from '../role-memory-service.js';
-import { BUILDING_INSTRUCTIONS } from '../core/office-building.js';
-import type { TrustedCallContext } from '../core/trust.js';
+import {createOwnerMemoryServer} from '../../src/role-memory-service.js';
+import { BUILDING_INSTRUCTIONS } from '../../src/core/office-building.js';
+import type { TrustedCallContext } from '../../src/core/trust.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -57,9 +57,11 @@ export async function runOfficeEvaluation(adapter: OfficeEvalAdapter, options: {
 }) {
     if (!adapter?.id || !['live', 'synthetic'].includes(adapter.kind) || typeof adapter.chat !== 'function')
         throw Error('Explicit host model adapter required');
-    const extension=import.meta.url.endsWith('.ts')?'.ts':'.js';
     const implementation:Record<string,string>={};
-    for(const file of ['role-memory-service','owner-memory-actions','continuity-memory-tools','core/role-continuity','core/office-discussions','core/office-scripts','core/memory-capability-contract','core/memory-recall-schema','core/memory-use-schema','core/graph-memory','core/growth','core/memory-owners','core/office-building','core/building-tools','core/roles','core/office-collaboration','core/trust','mcp-service','eval/office-collaboration']){const data=await fs.readFile(new URL('../'+file+extension,import.meta.url));implementation[file]=createHash('sha256').update(data).digest('hex');}
+    for(const file of ['role-memory-service','owner-memory-actions','continuity-memory-tools','core/role-continuity','core/office-discussions','core/office-scripts','core/memory-capability-contract','core/memory-recall-schema','core/memory-use-schema','core/graph-memory','core/growth','core/memory-owners','core/office-building','core/building-tools','core/roles','core/office-collaboration','core/trust','mcp-service','eval/office-collaboration']) {
+        const url=file==='eval/office-collaboration'?new URL(import.meta.url):new URL('../../src/'+file+'.ts',import.meta.url);
+        implementation[file]=createHash('sha256').update(await fs.readFile(url)).digest('hex');
+    }
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-office-eval-')), runs: any[] = [];
     const digest = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
     async function exercise(caseId: string, condition: string, repetition: number, seed: string[] = [], producer = false) {

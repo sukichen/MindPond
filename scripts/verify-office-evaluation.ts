@@ -2,7 +2,7 @@
  * Scripted inference verifies the harness contract, never model effectiveness. */
 import {toolJson} from './helpers/tool-json.js';
 import assert from 'node:assert/strict';
-import { runOfficeEvaluation, evaluationMemoryActions, type OfficeEvalAdapter } from '../src/eval/office-collaboration.js';
+import { runOfficeEvaluation, evaluationMemoryActions, type OfficeEvalAdapter } from './eval/office-collaboration.js';
 assert(!evaluationMemoryActions('none').size);
 assert(evaluationMemoryActions('recall').has('memory_search'));
 assert(!evaluationMemoryActions('recall').has('memory_finish'),'Progressive actions cannot bypass a read-only condition');

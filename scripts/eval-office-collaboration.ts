@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { runOfficeEvaluation } from '../src/eval/office-collaboration.js';
+import { runOfficeEvaluation } from './eval/office-collaboration.js';
 const { values } = parseArgs({ options: { adapter: { type: 'string' }, output: { type: 'string' }, repetitions: { type: 'string', default: '2' }, turns: { type: 'string', default: '12' }, 'budget-ms': { type: 'string', default: '180000' }, cases: { type: 'string' } } });
 if (!values.output || !path.isAbsolute(values.output))
     throw Error('--output must be an absolute new private report path');

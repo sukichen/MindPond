@@ -113,7 +113,7 @@ npm run eval:office-judge -- --report /private/new-office-run.json \
   --template --output /private/new-judgment-template.json
 ```
 
-适配器接口见 `src/eval/office-collaboration.ts` 的 OfficeEvalAdapter。逐次模型调用、工具请求/回执、消息和容器结果、耗时与用量写入私有报告，旁边的 `.runs.jsonl` 每完成一例同步保存，推理服务失败后停止后续消耗。评审者核对原始证据后填写模板中的每例结论和 notes，再运行：
+适配器接口见 `scripts/eval/office-collaboration.ts` 的 OfficeEvalAdapter。逐次模型调用、工具请求/回执、消息和容器结果、耗时与用量写入私有报告，旁边的 `.runs.jsonl` 每完成一例同步保存，推理服务失败后停止后续消耗。评审者核对原始证据后填写模板中的每例结论和 notes，再运行：
 
 ```sh
 npm run eval:office-judge -- --report /private/new-office-run.json \

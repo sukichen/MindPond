@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { digest, stableJSON } from '../src/core/growth.js';
-import { gradeOrganizationQuality, runOrganizationQuality, validateQualityDataset } from '../src/eval/organization-quality.js';
+import { gradeOrganizationQuality, runOrganizationQuality, validateQualityDataset } from './eval/organization-quality.js';
 const dataset=validateQualityDataset(JSON.parse(await fs.readFile(fileURLToPath(new URL('../evals/datasets/organization-quality-seed.json',import.meta.url)),'utf8')));
 assert.equal(dataset.cases.length,9);
 assert.throws(()=>validateQualityDataset({...dataset,cases:[dataset.cases[0],{...dataset.cases[0],id:'another',split:'holdout'}]}),/leaks across/);

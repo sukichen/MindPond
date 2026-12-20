@@ -42,7 +42,7 @@
 | `src/integrations/office-workbench.ts`、`web/office-guided-tasks.js` | 复用人类管理登录、任务栏和角色档案，深层统计按需加载。 |
 | `src/integrations/role-client-bundle.ts`、`opencode-plugin.ts` | 能配置宿主及核对身份。新增显式入口时要实测命令可用性，普通 MCP 调用不能证明是用户亲自输入。 |
 | `src/core/graph-recall-history.ts`、`memory-reminders.ts`、`src/integrations/opencode-reminders.ts` | 复用 recallId、短提示、去重和反馈。补齐执行关联与送达证明。 |
-| `src/eval/office-collaboration.ts`、[质量评估手册](quality-evaluation.md) | 复用隔离评测、固定输入、独立证据和消耗记录。合成回归只验证程序行为。 |
+| `scripts/eval/office-collaboration.ts`、[质量评估手册](quality-evaluation.md) | 复用隔离评测、固定输入、独立证据和消耗记录。合成回归只验证程序行为。 |
 | PondBridge 独立仓库 | 通过同一协议回传任务和调用证据。区分宿主本地角色 ID 和 MindPond ID，不能从最后一条状态推断整个任务的开销。 |
 
 ## A · 可信记录
