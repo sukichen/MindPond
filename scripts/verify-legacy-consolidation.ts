@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'url';
+import { MemoryConsolidation } from '../src/core/memory-consolidation.js';
 import { GraphMemory } from '../src/core/graph-memory.js';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-legacycons-'));
@@ -337,6 +338,32 @@ try {
   const g = new GraphMemory();
   await g.init();
   try {
+    // A missing session ID does not make role/office knowledge global.
+    const flow = new MemoryConsolidation(g, undefined, {l2MinAtoms: 2, l3MinScenes: 1});
+    const domain = {kind:'personal' as const, id:'office:example'};
+    for (const layer of ['L1','L1','L2','L3'] as const)
+      await g.createNode({dimension:'fact',layer,content:'Office material',domain});
+    await g.createNode({dimension:'fact',content:'Session only',sessionId:'__global__'});
+    await g.createNode({dimension:'fact',content:'First personal fact'});
+    assert.equal(await flow.buildL2Batch(), null);
+    assert.equal(await flow.buildL3Batch(), null);
+    await g.createNode({dimension:'fact',content:'Second personal fact'});
+    const atoms = await flow.buildL2Batch();
+    assert.deepEqual(atoms?.atoms.map(a => a.content).sort(), ['First personal fact', 'Second personal fact']);
+    const once = async (commit: () => Promise<unknown>) => {
+      const results = await Promise.allSettled([commit(), commit()]);
+      assert.equal(results[0].status, 'fulfilled');
+      assert.ok(results[1].status === 'rejected' && results[1].reason.code === 'stale_lease');
+    };
+    await once(() => flow.commitL2Batch(atoms!.batchId, L2JSON('One personal scene', [0,1])));
+    const scenes = await flow.buildL3Batch();
+    assert.ok(scenes);
+    assert.equal(scenes.scenes.length, 1);
+    assert.equal(scenes.existing, null);
+    await once(() => flow.commitL3Batch(scenes.batchId, 'One personal summary based solely on personal facts.'));
+    assert.equal((await g.getUnscopedNodesByLayer('L3')).length, 1);
+    ok('Global profiles exclude other domains and concurrent commits consume one offer exactly once');
+
     const id1a = await g.saveMessage('s-m', '继续', 'user', 'm1');
     const id1b = await g.saveMessage('s-m', '继续', 'user', 'm1');
     assert.equal(id1b, id1a, 'same messageId re-delivery must return the original L0 node');

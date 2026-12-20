@@ -7,13 +7,15 @@
  * Maintenance: decay stale nodes, archive cold L0, report stats
  */
 
-import { GraphMemory, type MemoryNode } from './graph-memory.js';
-import { LLMClient } from './llm.js';
+import type { GraphMemory, MemoryMembership, MemoryNode } from './graph-memory.js';
+import type { LLMClient } from './llm.js';
 import { MindPondError } from './errors.js';
 import { createModuleLogger } from '../infra/logger.js';
 import crypto from 'node:crypto';
 
 const logger = createModuleLogger('memory-consolidation');
+const offerTtl = 10 * 60_000;
+const preview = ({id, content}: Pick<MemoryNode, 'id' | 'content'>, idx: number) => ({idx, id, content});
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 
@@ -87,8 +89,8 @@ export class MemoryConsolidation {
   private weaveOffers = new Map<string, { candidateIds: string[]; expiresAt: number }>();
   private l2Offers = new Map<string, { atoms: MemoryNode[]; expiresAt: number }>();
   private l3Offers = new Map<string, { scenes: MemoryNode[]; existing: MemoryNode | null; expiresAt: number }>();
-  /** Serializes asynchronous offer selection so two HTTP/MCP clients cannot
-   * receive the same nodes before either offer is recorded. */
+  /** Claims and commits share the lock. Concurrent callers cannot issue or
+   * consume the same offer twice. No model calls run inside the lock. */
   private offerLock: Promise<void> = Promise.resolve();
   /** Rolling anchor for weaveProcessed — the set resets each weave window so it stays bounded. */
   private weaveWindowStartedAt = Date.now();
@@ -114,69 +116,56 @@ export class MemoryConsolidation {
     this.offerLock = new Promise<void>(resolve => { release = resolve; });
     await previous;
     try {
+      const now = Date.now();
+      for (const offers of [this.l2Offers, this.l3Offers, this.weaveOffers])
+        for (const [id, offer] of offers) if (offer.expiresAt < now) offers.delete(id);
       return await work();
     } finally {
       release();
     }
   }
 
-  // ─── L2: Scene Aggregation ─────────────────────────────────────────────────
+  private async ask(prompt: string, persona = false) {
+    const response = await this.llmClient!.chat([{role: 'user', content: prompt}], {
+      temperature: persona ? 0.2 : 0.1, maxTokens: 131072, maxThinkingTokens: persona ? 3000 : 2000,
+    });
+    return response.choices?.[0]?.message?.content ?? '';
+  }
 
-  /**
-   * Aggregate ungrouped L1 atoms into L2 scene blocks.
-   * Uses LLM to cluster atoms by theme/topic.
-   */
+  private async consolidate<T>(stage: string, empty: T, run: () => Promise<T>): Promise<T> {
+    if (!this.llmClient || this.running) return empty;
+    this.running = true;
+    try { return await run(); }
+    catch (err) { logger.error(`${stage} failed: ${err}`); return empty; }
+    finally { this.running = false; }
+  }
+
   async aggregateL2(): Promise<number> {
-    if (!this.llmClient) return 0; // service mode: L2 aggregation runs via host-driven flow
-    if (this.running) return 0;
-    this.running = true;
-
-    try {
+    return this.consolidate('L2 aggregation', 0, async () => {
       const batch = await this.buildL2Batch();
-      if (!batch) return 0;
-      // 思考模型（glm-5.3 系强制思考）：预算须容纳 reasoning + JSON 正文
-      const response = await this.llmClient!.chat(
-        [{ role: 'user', content: batch.prompt }],
-        { temperature: 0.1, maxTokens: 131072, maxThinkingTokens: 2000 }
-      );
-      return (await this.commitL2Batch(batch.batchId, response.choices?.[0]?.message?.content ?? '')).scenes;
-    } catch (err) {
-      logger.error(`L2 aggregation failed: ${err}`);
-      return 0;
-    } finally {
-      this.running = false;
-    }
+      return batch ? (await this.commitL2Batch(batch.batchId, await this.ask(batch.prompt))).scenes : 0;
+    });
   }
 
-  // ─── L3: Persona Distillation ──────────────────────────────────────────────
-
-  /**
-   * Distill L2 scenes into a single L3 Persona node (long-term user profile).
-   * Updates existing L3 node if present, creates new one otherwise.
-   */
   async distillL3(): Promise<boolean> {
-    if (!this.llmClient) return false; // service mode: L3 distillation runs via host-driven flow
-    if (this.running) return false;
-    this.running = true;
-
-    try {
+    return this.consolidate('L3 distillation', false, async () => {
       const batch = await this.buildL3Batch();
-      if (!batch) return false;
-
-      const response = await this.llmClient!.chat(
-        [{ role: 'user', content: batch.prompt }],
-        { temperature: 0.2, maxTokens: 131072, maxThinkingTokens: 3000 }
-      );
-      return (await this.commitL3Batch(batch.batchId, response.choices?.[0]?.message?.content ?? '')).completed;
-    } catch (err) {
-      logger.error(`L3 distillation failed: ${err}`);
-      return false;
-    } finally {
-      this.running = false;
-    }
+      return batch ? (await this.commitL3Batch(batch.batchId, await this.ask(batch.prompt, true))).completed : false;
+    });
   }
 
-  // ─── Two-phase L2/L3 API (service mode: MindPond proposes, host LLM judges) ─
+  private async checkSources(batchId: string, stage: 'L2' | 'L3', sources: MemoryNode[]) {
+    const current = await this.graphMemory.consolidationSources({ids: sources.map(n => n.id)});
+    const byId = new Map(current.map(n => [n.id, n]));
+    for (const source of sources) {
+      const node = byId.get(source.id);
+      if (node && node.content === source.content && node.layer === source.layer && node.sessionId === source.sessionId) continue;
+      (stage === 'L2' ? this.l2Offers : this.l3Offers).delete(batchId);
+      throw new MindPondError('stale_version', `${stage} source ${source.id} changed since the batch was issued`, {
+        retryable: true, nextAction: `重新领取 ${stage} 批次，按最新源内容重做。旧 batchId 已作废。`,
+      });
+    }
+  }
 
   /** Claim a bounded, single-session L1 batch for L2 aggregation. */
   async buildL2Batch(): Promise<{
@@ -184,43 +173,30 @@ export class MemoryConsolidation {
     atoms: Array<{ idx: number; id: string; content: string }>;
     prompt: string;
   } | null> {
-    return this.withOfferLock(() => this.buildL2BatchUnlocked());
-  }
+    return this.withOfferLock(async () => {
+      const offered = new Set([...this.l2Offers.values()].flatMap(offer => offer.atoms.map(node => node.id)));
+      const bySession = new Map<string | undefined, MemoryNode[]>();
+      for (const node of await this.graphMemory.consolidationSources({atoms: true})) {
+        if (offered.has(node.id)) continue;
+        const key = node.sessionId;
+        const group = bySession.get(key) ?? [];
+        group.push(node);
+        bySession.set(key, group);
+      }
+      const atoms = [...bySession.values()]
+        .filter(group => group.length >= this.config.l2MinAtoms)
+        .sort((a, b) => a[0].createdAt - b[0].createdAt)[0]
+        ?.slice(0, this.config.l2MaxBatch);
+      if (!atoms || atoms.length < this.config.l2MinAtoms) return null;
 
-  private async buildL2BatchUnlocked(): Promise<{
-    batchId: string;
-    atoms: Array<{ idx: number; id: string; content: string }>;
-    prompt: string;
-  } | null> {
-    this.clearExpiredConsolidationOffers();
-    const offered = new Set([...this.l2Offers.values()].flatMap(offer => offer.atoms.map(node => node.id)));
-    const allL1 = await this.graphMemory.getL1NodesSince(0, 2000);
-    // `aggregates` is directed L1 → L2, so inspect edge sources, not targets.
-    const grouped = await this.graphMemory.getEdgeSources(
-      (await this.graphMemory.getNodesByLayer('L2', 2000)).map(node => node.id),
-      'aggregates'
-    );
-    const bySession = new Map<string, MemoryNode[]>();
-    for (const node of allL1) {
-      if (grouped.has(node.id) || node.supersededBy || offered.has(node.id)) continue;
-      const key = node.sessionId ?? '__global__';
-      const group = bySession.get(key) ?? [];
-      group.push(node);
-      bySession.set(key, group);
-    }
-    const atoms = [...bySession.values()]
-      .filter(group => group.length >= this.config.l2MinAtoms)
-      .sort((a, b) => a[0].createdAt - b[0].createdAt)[0]
-      ?.slice(0, this.config.l2MaxBatch);
-    if (!atoms || atoms.length < this.config.l2MinAtoms) return null;
-
-    const batchId = crypto.randomUUID();
-    this.l2Offers.set(batchId, { atoms, expiresAt: Date.now() + 10 * 60_000 });
-    return {
-      batchId,
-      atoms: atoms.map((node, idx) => ({ idx, id: node.id, content: node.content })),
-      prompt: this.buildL2Prompt(atoms.map((node, idx) => `[${idx}] ${node.content}`).join('\n')),
-    };
+      const batchId = crypto.randomUUID();
+      this.l2Offers.set(batchId, { atoms, expiresAt: Date.now() + offerTtl });
+      return {
+        batchId,
+        atoms: atoms.map(preview),
+        prompt: this.buildL2Prompt(atoms.map((node, idx) => `[${idx}] ${node.content}`).join('\n')),
+      };
+    });
   }
 
   /** Apply a response only to the exact L1 atoms issued in buildL2Batch().
@@ -229,45 +205,38 @@ export class MemoryConsolidation {
    * same batchId), and a source atom edited/superseded since build time is
    * rejected as stale instead of weaving scenes into a moved foundation. */
   async commitL2Batch(batchId: string, reply: string): Promise<{ scenes: number; completed: boolean }> {
-    this.clearExpiredConsolidationOffers();
-    const offer = this.l2Offers.get(batchId);
-    if (!offer) {
-      throw new MindPondError('stale_lease', 'L2 batch is missing or expired; retrieve a new L2 batch', {
-        retryable: true, nextAction: '重新 GET /api/consolidate/l2/batch 领取新批次；不要复用旧 batchId',
-      });
-    }
-    for (const atom of offer.atoms) {
-      const current = await this.graphMemory.getNodeById(atom.id, { trackAccess: false });
-      if (!current || current.supersededBy || current.content !== atom.content) {
-        this.l2Offers.delete(batchId);
-        throw new MindPondError('stale_version', `L2 source atom ${atom.id} changed since the batch was issued`, {
-          retryable: true, nextAction: '重新领取 L2 批次后按最新源内容重做；旧 batchId 已作废',
+    return this.withOfferLock(async () => {
+      const offer = this.l2Offers.get(batchId);
+      if (!offer) {
+        throw new MindPondError('stale_lease', 'L2 batch is missing or expired; retrieve a new L2 batch', {
+          retryable: true, nextAction: '重新 GET /api/consolidate/l2/batch 领取新批次；不要复用旧 batchId',
         });
       }
-    }
-    const parsed = this.parseL2Response(reply);
-    if (parsed === null) {
-      throw new MindPondError('invalid_input', 'L2 reply is not a valid scenes JSON object', {
-        field: 'reply', nextAction: '按批次提示词的输出契约修正回复后，向同一 batchId 重新提交；批次仍被保留',
-      });
-    }
-    const used = new Set<number>();
-    let created = 0;
-    for (const scene of parsed) {
-      const indices = [...new Set(scene.atomIndices)]
-        .filter(idx => Number.isInteger(idx) && idx >= 0 && idx < offer.atoms.length && !used.has(idx));
-      if (indices.length === 0 || !scene.summary.trim() || scene.summary.length > 8_000) continue;
-      indices.forEach(idx => used.add(idx));
-      const l2Node = await this.graphMemory.createNode({
-        dimension: 'event', layer: 'L2', content: scene.summary.trim(), importance: 7,
-        tags: ['scene', scene.theme.trim().slice(0, 120) || 'untitled'], sessionId: offer.atoms[0].sessionId,
-      });
-      for (const idx of indices) await this.graphMemory.createEdge(offer.atoms[idx].id, l2Node.id, 'aggregates', 0.7);
-      created++;
-    }
-    this.l2Offers.delete(batchId);
-    if (created > 0) logger.info(`L2 aggregation: created ${created} scene(s) from ${offer.atoms.length} L1 atoms`);
-    return { scenes: created, completed: true };
+      await this.checkSources(batchId, 'L2', offer.atoms);
+      const parsed = this.parseL2Response(reply);
+      if (parsed === null) {
+        throw new MindPondError('invalid_input', 'L2 reply is not a valid scenes JSON object', {
+          field: 'reply', nextAction: '按批次提示词的输出契约修正回复后，向同一 batchId 重新提交；批次仍被保留',
+        });
+      }
+      const used = new Set<number>();
+      let created = 0;
+      for (const scene of parsed) {
+        const indices = [...new Set(scene.atomIndices)]
+          .filter(idx => Number.isInteger(idx) && idx >= 0 && idx < offer.atoms.length && !used.has(idx));
+        if (indices.length === 0 || !scene.summary.trim() || scene.summary.length > 8_000) continue;
+        indices.forEach(idx => used.add(idx));
+        const l2Node = await this.graphMemory.createNode({
+          dimension: 'event', layer: 'L2', content: scene.summary.trim(), importance: 7,
+          tags: ['scene', scene.theme.trim().slice(0, 120) || 'untitled'], sessionId: offer.atoms[0].sessionId,
+        });
+        for (const idx of indices) await this.graphMemory.createEdge(offer.atoms[idx].id, l2Node.id, 'aggregates', 0.7);
+        created++;
+      }
+      this.l2Offers.delete(batchId);
+      if (created > 0) logger.info(`L2 aggregation: created ${created} scene(s) from ${offer.atoms.length} L1 atoms`);
+      return { scenes: created, completed: true };
+    });
   }
 
   /** Claim global L2 scenes for persona distillation. Scoped scenes never enter a global persona. */
@@ -277,82 +246,52 @@ export class MemoryConsolidation {
     existing: { id: string; content: string } | null;
     prompt: string;
   } | null> {
-    return this.withOfferLock(() => this.buildL3BatchUnlocked());
-  }
-
-  private async buildL3BatchUnlocked(): Promise<{
-    batchId: string;
-    scenes: Array<{ idx: number; id: string; content: string }>;
-    existing: { id: string; content: string } | null;
-    prompt: string;
-  } | null> {
-    this.clearExpiredConsolidationOffers();
-    if (this.l3Offers.size > 0) return null;
-    const scenes = await this.graphMemory.getUnscopedNodesByLayer('L2', 50);
-    if (scenes.length < this.config.l3MinScenes) return null;
-    const existing = (await this.graphMemory.getUnscopedNodesByLayer('L3', 1))[0] ?? null;
-    const batchId = crypto.randomUUID();
-    this.l3Offers.set(batchId, { scenes, existing, expiresAt: Date.now() + 10 * 60_000 });
-    return {
-      batchId,
-      scenes: scenes.map((scene, idx) => ({ idx, id: scene.id, content: scene.content })),
-      existing: existing ? { id: existing.id, content: existing.content } : null,
-      prompt: this.buildL3Prompt(scenes.map((scene, idx) => `[scene-${idx}] ${scene.content}`).join('\n'), existing?.content ?? ''),
-    };
+    return this.withOfferLock(async () => {
+      if (this.l3Offers.size > 0) return null;
+      const scenes = await this.graphMemory.getUnscopedNodesByLayer('L2', 50);
+      if (scenes.length < this.config.l3MinScenes) return null;
+      const existing = (await this.graphMemory.getUnscopedNodesByLayer('L3', 1))[0] ?? null;
+      const batchId = crypto.randomUUID();
+      this.l3Offers.set(batchId, { scenes, existing, expiresAt: Date.now() + offerTtl });
+      return {
+        batchId,
+        scenes: scenes.map(preview),
+        existing: existing ? { id: existing.id, content: existing.content } : null,
+        prompt: this.buildL3Prompt(scenes.map((scene, idx) => `[scene-${idx}] ${scene.content}`).join('\n'), existing?.content ?? ''),
+      };
+    });
   }
 
   /** Persist an issued L3 persona response. R04: same offer discipline as L2 —
    * stale scene/persona sources are rejected as stale_version (offer voided),
    * an invalid persona reply keeps the offer held for a corrected retry. */
   async commitL3Batch(batchId: string, reply: string): Promise<{ completed: boolean }> {
-    this.clearExpiredConsolidationOffers();
-    const offer = this.l3Offers.get(batchId);
-    if (!offer) {
-      throw new MindPondError('stale_lease', 'L3 batch is missing or expired; retrieve a new L3 batch', {
-        retryable: true, nextAction: '重新 GET /api/consolidate/l3/batch 领取新批次；不要复用旧 batchId',
-      });
-    }
-    for (const scene of offer.scenes) {
-      const current = await this.graphMemory.getNodeById(scene.id, { trackAccess: false });
-      if (!current || current.supersededBy || current.content !== scene.content) {
-        this.l3Offers.delete(batchId);
-        throw new MindPondError('stale_version', `L3 source scene ${scene.id} changed since the batch was issued`, {
-          retryable: true, nextAction: '重新领取 L3 批次后按最新场景重做；旧 batchId 已作废',
+    return this.withOfferLock(async () => {
+      const offer = this.l3Offers.get(batchId);
+      if (!offer) {
+        throw new MindPondError('stale_lease', 'L3 batch is missing or expired; retrieve a new L3 batch', {
+          retryable: true, nextAction: '重新 GET /api/consolidate/l3/batch 领取新批次；不要复用旧 batchId',
         });
       }
-    }
-    if (offer.existing) {
-      const current = await this.graphMemory.getNodeById(offer.existing.id, { trackAccess: false });
-      if (!current || current.supersededBy || current.content !== offer.existing.content) {
-        this.l3Offers.delete(batchId);
-        throw new MindPondError('stale_version', 'existing persona changed since the batch was issued', {
-          retryable: true, nextAction: '重新领取 L3 批次，基于最新画像修订；旧 batchId 已作废',
+      await this.checkSources(batchId, 'L3', offer.existing ? [...offer.scenes, offer.existing] : offer.scenes);
+      const persona = reply.trim();
+      if (persona.length < 20 || persona.length > 16_000) {
+        throw new MindPondError('invalid_input', `persona text must be 20–16000 characters (got ${persona.length})`, {
+          field: 'reply', nextAction: '修正画像正文后向同一 batchId 重新提交；批次仍被保留',
         });
       }
-    }
-    const persona = reply.trim();
-    if (persona.length < 20 || persona.length > 16_000) {
-      throw new MindPondError('invalid_input', `persona text must be 20–16000 characters (got ${persona.length})`, {
-        field: 'reply', nextAction: '修正画像正文后向同一 batchId 重新提交；批次仍被保留',
-      });
-    }
-    if (offer.existing) {
-      await this.graphMemory.updateNodeContent(offer.existing.id, persona);
-      logger.info(`L3 persona updated (${persona.length} chars)`);
-    } else {
-      const l3Node = await this.graphMemory.createNode({ dimension: (await this.graphMemory.getDimensionConfiguration()).defaultDimension, layer: 'L3', content: persona, importance: 10, tags: ['persona'] });
-      for (const scene of offer.scenes) await this.graphMemory.createEdge(scene.id, l3Node.id, 'distills', 0.8);
-      logger.info(`L3 persona created (${persona.length} chars)`);
-    }
-    this.l3Offers.delete(batchId);
-    await this.graphMemory.setMeta('l3_last_distill_at', String(Date.now()));
-    return { completed: true };
-  }
-
-  private clearExpiredConsolidationOffers(): void {
-    const now = Date.now();
-    for (const [id, offer] of this.l2Offers) if (offer.expiresAt < now) this.l2Offers.delete(id);
-    for (const [id, offer] of this.l3Offers) if (offer.expiresAt < now) this.l3Offers.delete(id);
+      if (offer.existing) {
+        await this.graphMemory.updateNodeContent(offer.existing.id, persona);
+        logger.info(`L3 persona updated (${persona.length} chars)`);
+      } else {
+        const l3Node = await this.graphMemory.createNode({ dimension: (await this.graphMemory.getDimensionConfiguration()).defaultDimension, layer: 'L3', content: persona, importance: 10, tags: ['persona'] });
+        for (const scene of offer.scenes) await this.graphMemory.createEdge(scene.id, l3Node.id, 'distills', 0.8);
+        logger.info(`L3 persona created (${persona.length} chars)`);
+      }
+      this.l3Offers.delete(batchId);
+      await this.graphMemory.setMeta('l3_last_distill_at', String(Date.now()));
+      return { completed: true };
+    });
   }
 
   /** True when the L3 persona hasn't been distilled within l3RedistillIntervalMs. */
@@ -389,7 +328,7 @@ export class MemoryConsolidation {
 
     try {
       const since = Date.now() - this.config.weaveWindowMs;
-      const recent = await this.graphMemory.getRecentNodes(since, this.config.weaveMaxNodes);
+      const recent = await this.graphMemory.consolidationSources({since, limit: this.config.weaveMaxNodes});
       if (recent.length < 2) {
         logger.info(`Weave skip: only ${recent.length} recent node(s)`);
         return { candidates: 0, woven: 0 };
@@ -406,47 +345,28 @@ export class MemoryConsolidation {
       let woven = 0;
 
       for (const node of meaningful) {
-        // Recall candidates via hybrid search (degrades to ngram if embeddings empty).
-        // R04: candidates are recalled inside the node's lawful read scope — a
-        // session-scoped node recalls its own session plus personal, a personal
-        // node recalls personal. The default (no context) search reads personal
-        // only and would silently never see session material.
-        let related: { id: string; content: string }[] = [];
-        try {
-          const hits = await this.graphMemory.search({
-            query: node.content,
-            limit: 8,
-            minScore: 0.15, // low bar — let the LLM filter
-            ...(node.sessionId ? { sessionId: node.sessionId } : {}),
-          });
-          related = hits
-            .filter(h => h.node.id !== node.id)
-            .map(h => ({ id: h.node.id, content: h.node.content }));
-        } catch {
-          logger.warn(`Weave: search failed for node ${node.id.slice(0, 8)}, skipping recall`);
-        }
-
-        if (related.length === 0) continue;
+        const related = await this.weaveCandidates(node);
+        if (!related?.length) continue;
         candidates += related.length;
 
         // LLM judges which candidates deserve an edge, and what kind
         const prompt = this.buildWeavePrompt(node, related);
-        let response: any;
+        let raw: string;
         try {
-          response = await this.llmClient!.chat(
-            [{ role: 'user', content: prompt }],
-            { temperature: 0.1, maxTokens: 131072, maxThinkingTokens: 2000 }
-          );
+          raw = await this.ask(prompt);
         } catch (err) {
           logger.warn(`Weave: LLM call failed for node ${node.id.slice(0, 8)}: ${err}`);
           continue;
         }
 
-        const raw = response.choices?.[0]?.message?.content ?? '';
-        const links = this.parseWeaveResponse(raw, node.id, related.map(r => r.id));
+        const links = this.parseWeaveResponse(raw, related.map(r => r.id));
+        if (!links.length) continue;
+        const members = await this.graphMemory.membershipsByMemory([node.id, ...links.map(l => l.to)], true);
         for (const link of links) {
           try {
-            if (await this.applyContextualWeave(link.from, link.to, link)) woven++;
+            const result = await this.applyPlacement(this.placement(members, node.id, link), link);
+            if (result.reason) logger.info('Weave skip: ' + result.reason);
+            else woven++;
           } catch (err) {
             logger.warn(`Weave: edge create failed: ${err}`);
           }
@@ -461,52 +381,48 @@ export class MemoryConsolidation {
     }
   }
 
-  /**
-   * R04/T21: apply one judged link at an explicit location. A relation between
-   * two nodes sharing several (space, memoryType) memberships is legal — it is
-   * placed at the location the caller names, or deterministically at the oldest
-   * shared membership when no placement is supplied. It is never silently
-   * dropped as "ambiguous" and never judged invalid for being multi-dimensional.
-   */
-  private async applyWeaveLink(
-    fromId: string, toId: string,
-    link: { label: string; weight: number; reason?: string; context?: string; spaceId?: string; memoryType?: string },
-  ): Promise<{ status: 'applied'; spaceId: string; memoryType: string } | { status: 'skipped'; reason: string }> {
-    // The compatibility route cannot infer supersession from an apparent
-    // contradiction: differences may be conditional. Use the scoped organizer.
-    if (link.label === 'contradicts') {
-      return { status: 'skipped', reason: 'legacy weave route does not apply contradicts; use the organization flow for conditional supersession' };
+  private async weaveCandidates(node: MemoryNode) {
+    try {
+      const hits = await this.graphMemory.search({
+        query: node.content, limit: 8, minScore: 0.15,
+        ...(node.sessionId ? {sessionId: node.sessionId} : {}),
+      });
+      return hits.filter(h => h.node.id !== node.id).map(({node: {id, content}}) => ({id, content}));
+    } catch {
+      logger.warn(`Weave: search failed for node ${node.id.slice(0, 8)}, skipping recall`);
     }
-    this.graphMemory.validateAssociationBasis({ reason: link.reason!, context: link.context! });
-    const [a, b] = await Promise.all([
-      this.graphMemory.getMemberships(fromId, { activeOnly: true }),
-      this.graphMemory.getMemberships(toId, { activeOnly: true }),
-    ]);
-    const common = a.flatMap(x => b.filter(y => x.spaceId === y.spaceId && x.memoryType === y.memoryType).map(y => ({ x, y })));
-    if (common.length === 0) {
-      return { status: 'skipped', reason: 'no shared active membership in the same space and memory type' };
-    }
-    // getMemberships orders by created_at ASC — common[0] is the oldest, stable choice.
-    let chosen = common[0];
-    if (link.spaceId !== undefined || link.memoryType !== undefined) {
-      const match = common.find(c => c.x.spaceId === link.spaceId && c.x.memoryType === link.memoryType);
-      if (!match) {
-        throw new MindPondError('invalid_input',
-          `requested weave placement ${link.spaceId}/${link.memoryType} is not a shared membership of both nodes`, {
-          field: 'links.spaceId', nextAction: '从两个节点共同拥有的 space/memoryType 中选择位置，或省略位置字段由服务选择最旧的共同成员身份；批次仍被保留',
-        });
-      }
-      chosen = match;
-    }
-    await this.graphMemory.upsertAssociation(chosen.x.id, chosen.y.id, chosen.x.spaceId, chosen.x.memoryType, link.weight, { reason: link.reason!, context: link.context! });
-    return { status: 'applied', spaceId: chosen.x.spaceId, memoryType: chosen.x.memoryType };
   }
 
-  /** In-process weaveEdges shim: boolean view of applyWeaveLink. */
-  private async applyContextualWeave(fromId: string, toId: string, link: { label: string; weight: number; reason?: string; context?: string; spaceId?: string; memoryType?: string }): Promise<boolean> {
-    const outcome = await this.applyWeaveLink(fromId, toId, link);
-    if (outcome.status === 'skipped') logger.info(`Weave skip: ${outcome.reason}`);
-    return outcome.status === 'applied';
+  /** Resolve all placements before applying a host batch. The in-process
+   * organizer uses the same rule: prefer the earliest shared active placement. */
+  private placement(members: Map<string, MemoryMembership[]>, from: string,
+    link: {to: string; label: string; spaceId?: string; memoryType?: string}) {
+    if (link.label === 'contradicts')
+      return {skip: 'legacy weave route does not apply contradicts; use the organization flow for conditional supersession'};
+    let shared = false;
+    for (const a of members.get(from) ?? []) {
+      const b = members.get(link.to)?.find(m => m.spaceId === a.spaceId && m.memoryType === a.memoryType);
+      if (!b) continue;
+      shared = true;
+      if (link.spaceId === undefined || (link.spaceId === a.spaceId && link.memoryType === a.memoryType))
+        return {a, b};
+    }
+    if (!shared) return {skip: 'no shared active membership in the same space and memory type'};
+    throw new MindPondError('invalid_input',
+      `requested weave placement ${link.spaceId}/${link.memoryType} is not a shared membership of both nodes`, {
+        field: 'links.spaceId', nextAction: '从两个节点共同拥有的 space/memoryType 中选择位置，或同时省略两个字段。',
+      });
+  }
+
+  private async applyPlacement(place: ReturnType<MemoryConsolidation['placement']>,
+    link: {weight: number; reason: string; context: string}) {
+    if (!place.a) return {reason: place.skip};
+    const {a, b} = place;
+    const {spaceId, memoryType} = a;
+    await this.graphMemory.upsertAssociation(a.id, b.id, spaceId, memoryType, link.weight, {
+      reason: link.reason, context: link.context,
+    });
+    return {spaceId, memoryType};
   }
 
   private buildWeavePrompt(node: { content: string }, related: { id: string; content: string }[]): string {
@@ -532,7 +448,7 @@ ${relatedText}
 {"links":[{"idx":0,"label":"related","weight":0.5,"reason":"一起回想的具体价值","context":"完整适用条件及例外"}]}`;
   }
 
-  private parseWeaveResponse(raw: string, fromNodeId: string, candidateIds: string[]): { from: string; to: string; label: string; weight: number; reason: string; context: string }[] {
+  private parseWeaveResponse(raw: string, candidateIds: string[]): {to:string;label:string;weight:number;reason:string;context:string}[] {
     try {
       // 容错提取：思考模型可能输出解释文字+JSON 混合体，从中挖出第一个 {..} 块
       let cleaned = raw.replace(/```json?\n?/g, '').replace(/```\n?/g, '').trim();
@@ -547,16 +463,15 @@ ${relatedText}
       const links = parsed.links;
       if (!Array.isArray(links)) return [];
       return links
-        .filter((l: any) => typeof l.idx === 'number' && l.idx >= 0 && l.idx < candidateIds.length)
+        .filter((l: any) => Number.isInteger(l.idx) && l.idx >= 0 && l.idx < candidateIds.length)
         .filter((l: any) => typeof l.label === 'string' && Number.isFinite(l.weight) && typeof l.reason === 'string' && !!l.reason.trim() && typeof l.context === 'string' && !!l.context.trim())
         .map((l: any) => ({
-          from: fromNodeId,
           to: candidateIds[l.idx],
           label: l.label,
           weight: Math.max(0.1, Math.min(0.95, l.weight)), reason: l.reason, context: l.context,
         }));
     } catch {
-      logger.warn(`Weave response parse failed (raw head: ${raw.slice(0, 120)})`);
+      logger.warn('Weave response parse failed');
       return [];
     }
   }
@@ -573,52 +488,35 @@ ${relatedText}
     candidates: Array<{ idx: number; id: string; content: string }>;
     prompt: string;
   } | null> {
-    return this.withOfferLock(() => this.buildWeaveBatchUnlocked());
-  }
-
-  private async buildWeaveBatchUnlocked(): Promise<{
-    nodeId: string; nodeContent: string;
-    candidates: Array<{ idx: number; id: string; content: string }>;
-    prompt: string;
-  } | null> {
-    const now = Date.now();
-    for (const [id, offer] of this.weaveOffers) if (offer.expiresAt < now) this.weaveOffers.delete(id);
-    // Roll the processed-set with the weave window: keeps it bounded and lets
-    // nodes become eligible again in the next window.
-    if (Date.now() - this.weaveWindowStartedAt >= this.config.weaveWindowMs) {
-      this.weaveProcessed.clear();
-      this.weaveWindowStartedAt = Date.now();
-    }
-    const since = Date.now() - this.config.weaveWindowMs;
-    const recent = await this.graphMemory.getRecentNodes(since, this.config.weaveMaxNodes);
-    const meaningful = recent.filter(n => !this.isNoise(n.content));
-
-    for (const node of meaningful) {
-      // Skip nodes already processed by the two-phase flow this window
-      if (this.weaveProcessed.has(node.id) || this.weaveOffers.has(node.id)) continue;
-      let related: { id: string; content: string }[] = [];
-      try {
-        const hits = await this.graphMemory.search({
-          query: node.content, limit: 8, minScore: 0.15, // low bar — let the LLM filter
-          // R04: recall within the node's own domain context — session nodes
-          // must see their session siblings, not just personal defaults.
-          ...(node.sessionId ? { sessionId: node.sessionId } : {}),
-        });
-        related = hits.filter(h => h.node.id !== node.id).map(h => ({ id: h.node.id, content: h.node.content }));
-      } catch {
-        continue;
+    return this.withOfferLock(async () => {
+      const now = Date.now();
+      // Roll the processed-set with the weave window: keeps it bounded and lets
+      // nodes become eligible again in the next window.
+      if (now - this.weaveWindowStartedAt >= this.config.weaveWindowMs) {
+        this.weaveProcessed.clear();
+        this.weaveWindowStartedAt = now;
       }
-      if (related.length === 0) { this.weaveProcessed.add(node.id); continue; }
-      const prompt = this.buildWeavePrompt(node, related);
-      this.weaveOffers.set(node.id, { candidateIds: related.map(item => item.id), expiresAt: Date.now() + 10 * 60_000 });
-      return {
-        nodeId: node.id,
-        nodeContent: node.content,
-        candidates: related.map((r, idx) => ({ idx, id: r.id, content: r.content })),
-        prompt,
-      };
-    }
-    return null;
+      const since = now - this.config.weaveWindowMs;
+      const recent = await this.graphMemory.consolidationSources({since, limit: this.config.weaveMaxNodes});
+      const meaningful = recent.filter(n => !this.isNoise(n.content));
+
+      for (const node of meaningful) {
+        // Skip nodes already processed by the two-phase flow this window
+        if (this.weaveProcessed.has(node.id) || this.weaveOffers.has(node.id)) continue;
+        const related = await this.weaveCandidates(node);
+        if (!related) continue; // Failed reads must remain eligible for retry.
+        if (related.length === 0) { this.weaveProcessed.add(node.id); continue; }
+        const prompt = this.buildWeavePrompt(node, related);
+        this.weaveOffers.set(node.id, { candidateIds: related.map(item => item.id), expiresAt: Date.now() + offerTtl });
+        return {
+          nodeId: node.id,
+          nodeContent: node.content,
+          candidates: related.map(preview),
+          prompt,
+        };
+      }
+      return null;
+    });
   }
 
   /**
@@ -635,108 +533,70 @@ ${relatedText}
     links: Array<{ idx: number; label: string; weight: number; reason?: string; context?: string; spaceId?: string; memoryType?: string }>,
     candidateIds: string[],
   ): Promise<{ woven: number; applied: Array<{ idx: number; spaceId: string; memoryType: string }>; skipped: Array<{ idx: number; reason: string }> }> {
-    const offer = this.weaveOffers.get(nodeId);
-    if (!offer || offer.expiresAt < Date.now()) {
-      this.weaveOffers.delete(nodeId);
-      throw new MindPondError('stale_lease', 'weave batch is missing, expired, or does not match its issued candidates', {
-        retryable: true, nextAction: '重新 GET /api/weave/batch 领取新批次；不要复用旧 nodeId',
-      });
-    }
-    if (offer.candidateIds.length !== candidateIds.length ||
-      offer.candidateIds.some((id, index) => id !== candidateIds[index])) {
-      throw new MindPondError('invalid_input', 'candidateIds do not match the issued weave batch', {
-        field: 'candidateIds', nextAction: '原样回传批次签发的 candidateIds 后向同一 nodeId 重新提交；批次仍被保留',
-      });
-    }
-    // Pass 1 — validate every link before touching the graph.
-    const validated = links.map((link, position) => {
-      const field = `links[${position}]`;
-      if (typeof link?.idx !== 'number' || !Number.isInteger(link.idx) || link.idx < 0 || link.idx >= candidateIds.length) {
-        throw new MindPondError('invalid_input', `link idx must be an integer within 0..${candidateIds.length - 1}`, {
-          field: `${field}.idx`, nextAction: '按签发的 candidateIds 修正 idx 后向同一 nodeId 重新提交；批次仍被保留',
+    return this.withOfferLock(async () => {
+      const offer = this.weaveOffers.get(nodeId);
+      if (!offer) {
+        throw new MindPondError('stale_lease', 'weave batch is missing, expired, or does not match its issued candidates', {
+          retryable: true, nextAction: '重新 GET /api/weave/batch 领取新批次；不要复用旧 nodeId',
         });
       }
-      if (typeof link.label !== 'string' || !link.label.trim()) {
-        throw new MindPondError('invalid_input', 'label (non-empty string) required', { field: `${field}.label`, nextAction: '补充 label 后向同一 nodeId 重新提交；批次仍被保留' });
-      }
-      if (typeof link.weight !== 'number' || !Number.isFinite(link.weight)) {
-        throw new MindPondError('invalid_input', 'weight (finite number) required', { field: `${field}.weight`, nextAction: '补充 weight 后向同一 nodeId 重新提交；批次仍被保留' });
-      }
-      if (typeof link.reason !== 'string' || !link.reason.trim() || typeof link.context !== 'string' || !link.context.trim()) {
-        throw new MindPondError('invalid_input', 'association reason and context are required (1–2000 characters each)', {
-          field: `${field}.reason`, nextAction: '按共同回想价值补全 reason 与适用条件 context 后向同一 nodeId 重新提交；批次仍被保留',
+      if (offer.candidateIds.length !== candidateIds.length ||
+        offer.candidateIds.some((id, index) => id !== candidateIds[index])) {
+        throw new MindPondError('invalid_input', 'candidateIds do not match the issued weave batch', {
+          field: 'candidateIds', nextAction: '原样回传批次签发的 candidateIds 后向同一 nodeId 重新提交；批次仍被保留',
         });
       }
-      if ((link.spaceId !== undefined) !== (link.memoryType !== undefined)) {
-        throw new MindPondError('invalid_input', 'placement requires spaceId and memoryType together', {
-          field: `${field}.spaceId`, nextAction: '同时提供 spaceId 与 memoryType，或两者都省略；批次仍被保留',
-        });
-      }
-      return {
-        idx: link.idx,
-        to: candidateIds[link.idx],
-        label: link.label,
-        weight: Math.max(0.1, Math.min(0.95, link.weight)),
-        reason: link.reason,
-        context: link.context,
-        spaceId: link.spaceId,
-        memoryType: link.memoryType,
-      };
-    });
-    // Pass 2 — resolve placements read-only, so a bad placement rejects the
-    // verdict before any association is written.
-    const resolved: Array<{
-      v: typeof validated[number];
-      placement: { spaceId: string; memoryType: string; memberA: string; memberB: string } | null;
-      skipReason?: string;
-    }> = [];
-    for (const v of validated) {
-      if (v.label === 'contradicts') {
-        resolved.push({ v, placement: null, skipReason: 'legacy weave route does not apply contradicts; use the organization flow for conditional supersession' });
-        continue;
-      }
-      const [a, b] = await Promise.all([
-        this.graphMemory.getMemberships(nodeId, { activeOnly: true }),
-        this.graphMemory.getMemberships(v.to, { activeOnly: true }),
-      ]);
-      const common = a.flatMap(x => b.filter(y => x.spaceId === y.spaceId && x.memoryType === y.memoryType).map(y => ({ x, y })));
-      if (common.length === 0) {
-        resolved.push({ v, placement: null, skipReason: 'no shared active membership in the same space and memory type' });
-        continue;
-      }
-      let chosen = common[0]; // oldest shared membership — deterministic default
-      if (v.spaceId !== undefined && v.memoryType !== undefined) {
-        const match = common.find(c => c.x.spaceId === v.spaceId && c.x.memoryType === v.memoryType);
-        if (!match) {
-          throw new MindPondError('invalid_input',
-            `requested weave placement ${v.spaceId}/${v.memoryType} is not a shared membership of both nodes`, {
-            field: 'links.spaceId', nextAction: '从两个节点共同拥有的 space/memoryType 中选择位置，或省略位置字段由服务选择最旧的共同成员身份；批次仍被保留',
+      // Pass 1 — validate every link before touching the graph.
+      const validated = links.map((link, position) => {
+        const field = `links[${position}]`;
+        if (typeof link?.idx !== 'number' || !Number.isInteger(link.idx) || link.idx < 0 || link.idx >= candidateIds.length) {
+          throw new MindPondError('invalid_input', `link idx must be an integer within 0..${candidateIds.length - 1}`, {
+            field: `${field}.idx`, nextAction: '按签发的 candidateIds 修正 idx 后向同一 nodeId 重新提交；批次仍被保留',
           });
         }
-        chosen = match;
-      }
-      resolved.push({
-        v,
-        placement: { spaceId: chosen.x.spaceId, memoryType: chosen.x.memoryType, memberA: chosen.x.id, memberB: chosen.y.id },
+        if (typeof link.label !== 'string' || !link.label.trim()) {
+          throw new MindPondError('invalid_input', 'label (non-empty string) required', { field: `${field}.label`, nextAction: '补充 label 后向同一 nodeId 重新提交；批次仍被保留' });
+        }
+        if (typeof link.weight !== 'number' || !Number.isFinite(link.weight)) {
+          throw new MindPondError('invalid_input', 'weight (finite number) required', { field: `${field}.weight`, nextAction: '补充 weight 后向同一 nodeId 重新提交；批次仍被保留' });
+        }
+        if (typeof link.reason !== 'string' || !link.reason.trim() || link.reason.length > 2000 ||
+            typeof link.context !== 'string' || !link.context.trim() || link.context.length > 2000) {
+          throw new MindPondError('invalid_input', 'association reason and context are required (1–2000 characters each)', {
+            field: `${field}.reason`, nextAction: '按共同回想价值补全 reason 与适用条件 context 后向同一 nodeId 重新提交；批次仍被保留',
+          });
+        }
+        if ((link.spaceId !== undefined) !== (link.memoryType !== undefined)) {
+          throw new MindPondError('invalid_input', 'placement requires spaceId and memoryType together', {
+            field: `${field}.spaceId`, nextAction: '同时提供 spaceId 与 memoryType，或两者都省略；批次仍被保留',
+          });
+        }
+        return {
+          idx: link.idx,
+          to: candidateIds[link.idx],
+          label: link.label,
+          weight: Math.max(0.1, Math.min(0.95, link.weight)),
+          reason: link.reason,
+          context: link.context,
+          spaceId: link.spaceId,
+          memoryType: link.memoryType,
+        };
       });
-    }
-    // Pass 3 — apply. Only now may the offer be consumed.
-    const applied: Array<{ idx: number; spaceId: string; memoryType: string }> = [];
-    const skipped: Array<{ idx: number; reason: string }> = [];
-    for (const entry of resolved) {
-      if (!entry.placement) {
-        skipped.push({ idx: entry.v.idx, reason: entry.skipReason! });
-        continue;
+      const members = await this.graphMemory.membershipsByMemory(validated.length ? [nodeId, ...validated.map(v => v.to)] : [], true);
+      const resolved = validated.map(link => ({link, place: this.placement(members, nodeId, link)}));
+      const applied: Array<{ idx: number; spaceId: string; memoryType: string }> = [];
+      const skipped: Array<{ idx: number; reason: string }> = [];
+      for (const {link, place} of resolved) {
+        const result = await this.applyPlacement(place, link);
+        if (result.reason !== undefined) skipped.push({idx: link.idx, reason: result.reason});
+        else applied.push({idx: link.idx, spaceId: result.spaceId, memoryType: result.memoryType});
       }
-      const { memberA, memberB, ...placement } = entry.placement;
-      await this.graphMemory.upsertAssociation(memberA, memberB, placement.spaceId, placement.memoryType, entry.v.weight, { reason: entry.v.reason, context: entry.v.context });
-      applied.push({ idx: entry.v.idx, spaceId: placement.spaceId, memoryType: placement.memoryType });
-    }
-    this.weaveOffers.delete(nodeId);
-    this.weaveProcessed.add(nodeId);
-    this.lastWeaveAt = Date.now();
-    if (applied.length > 0) logger.info(`Weave commit: ${applied.length} applied, ${skipped.length} skipped for node ${nodeId.slice(0, 8)}`);
-    return { woven: applied.length, applied, skipped };
+      this.weaveOffers.delete(nodeId);
+      this.weaveProcessed.add(nodeId);
+      this.lastWeaveAt = Date.now();
+      if (applied.length > 0) logger.info(`Weave commit: ${applied.length} applied, ${skipped.length} skipped for node ${nodeId.slice(0, 8)}`);
+      return { woven: applied.length, applied, skipped };
+    });
   }
 
   /** @deprecated Scores without contextual evidence cannot change a link. */

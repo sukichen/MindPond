@@ -22,7 +22,7 @@ import { acceptsUnlabelledLegacyVectors, getEmbeddingService, legacyEmbeddingIde
 import { getErrorMessage, MindPondError } from './errors.js';
 import { asOfSchema, linkNotes, relationSchema, sourceWindows } from './evidence-context.js';
 import { RecallHistory } from './graph-recall-history.js';
-import { HUMAN_OWNED_NODE_SQL, bufferToVector, NODE_COLUMNS_NO_EMBEDDING, rowToEdge, rowToMembership, rowToNode, safeParse, storedDomain, type NodeRow } from './graph-records.js';
+import { HUMAN_OWNED_NODE_SQL, bufferToVector, NODE_COLUMNS_NO_EMBEDDING, readMemberships, rowToEdge, rowToMembership, rowToNode, safeParse, storedDomain, type NodeRow } from './graph-records.js';
 import { GraphRetrieval } from './graph-retrieval.js';
 import { initializeGraphSchema } from './graph-schema.js';
 import { type AssociationBasis, type AssociationEvidence, type Dimension, type ExtractionCaptureContext, type ExtractionJob, type MemoryAssociation, type MemoryEdge, type MemoryEditPatch, type MemoryFinishInput, type MemoryLayer, type MemoryMembership, type MemoryNode, type MemoryQuery, type MemoryUseReportInput, type MemoryWriteHooks, type OrganizationJob, type OrganizationOperation, type OrganizationPlan, type RecallFeedbackInput, type RecallFeedbackSummary, type RecallResult, type RelatedMemory, type SaveOptions, type SavePreview, type SearchResult, type SearchResults, type WorkContext, type WorkTask, type WorkTaskStatus } from './graph-types.js';
@@ -83,6 +83,7 @@ export * from './graph-types.js';
  * space, so migration never invents a cross-space relationship.
  */
 const logger = createModuleLogger('graph-memory');
+const personalProfile = "domain_kind='personal' AND domain_id='default' AND session_id IS NULL";
 
 // ============================================
 // Database
@@ -1542,13 +1543,11 @@ export class GraphMemory {
   }
 
   async getMemberships(memoryId: string, options: { activeOnly?: boolean } = {}): Promise<MemoryMembership[]> {
-    if (!this.db) return [];
-    const rows = await this.db.all<any>(
-      `SELECT * FROM memory_memberships WHERE memory_id = ? ${options.activeOnly ? 'AND active = 1' : ''}
-       ORDER BY created_at ASC`,
-      [memoryId]
-    );
-    return rows.map((row: any) => rowToMembership(row));
+    return (await this.membershipsByMemory([memoryId], options.activeOnly)).get(memoryId) ?? [];
+  }
+
+  async membershipsByMemory(ids: Iterable<string>, activeOnly = false): Promise<Map<string, MemoryMembership[]>> {
+    return this.db ? readMemberships(this.db, ids, activeOnly) : new Map();
   }
 
   async getMembershipById(id:string, context?:DomainReadContext):Promise<MemoryMembership> {
@@ -3057,21 +3056,6 @@ export class GraphMemory {
     });
   }
 
-  /**
-   * Recent nodes (L1/L2 only, L0 excluded) created after sinceMs, newest first.
-   * Feeds nightly edge weaving with "what happened today" material.
-   */
-  async getRecentNodes(sinceMs: number, limit = 100): Promise<MemoryNode[]> {
-    if (!this.db) throw new Error('Database not initialized');
-    const rows = await this.db.all<any>(
-      `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes
-       WHERE created_at > ? AND layer IN ('L1','L2') AND superseded_by IS NULL
-       ORDER BY created_at DESC LIMIT ?`,
-      [sinceMs, limit]
-    );
-    return rows.map((r: any) => rowToNode(r, false));
-  }
-
   async getNodeById(nodeId: string, opts: { trackAccess?: boolean; context?: DomainReadContext } = {}): Promise<MemoryNode | null> {
     if (!this.db) throw new Error('Database not initialized');
     const row = await this.db.get<any>(`SELECT * FROM nodes WHERE id = ?`, [nodeId]);
@@ -3186,37 +3170,45 @@ export class GraphMemory {
   // P3: Layer queries + maintenance (consolidation support)
   // ============================================
 
-  /** Get nodes by layer, ordered by created_at desc. Embeddings excluded. */
-  async getNodesByLayer(layer: MemoryLayer, limit = 100): Promise<MemoryNode[]> {
+  private async nodePage(clause: string, params: unknown[], limit: number): Promise<MemoryNode[]> {
     if (!this.db) throw new Error('Database not initialized');
-    const rows = await this.db.all<any>(
-      `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE layer = ? ORDER BY created_at DESC LIMIT ?`,
-      [layer, limit]
-    );
-    return rows.map((r: any) => rowToNode(r, false));
+    const rows = await this.db.all<NodeRow[]>(
+      `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes n WHERE ${clause} LIMIT ?`, [...params, limit]);
+    return rows.map(row => rowToNode(row));
   }
 
-  /** Global nodes only. Scoped memories must not silently become one shared
-   * persona merely because a background job has no session argument. */
-  async getUnscopedNodesByLayer(layer: MemoryLayer, limit = 100): Promise<MemoryNode[]> {
-    if (!this.db) throw new Error('Database not initialized');
-    const rows = await this.db.all<any>(
-      `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes
-        WHERE layer = ? AND session_id IS NULL AND superseded_by IS NULL
-        ORDER BY created_at DESC LIMIT ?`,
-      [layer, limit]
-    );
-    return rows.map((row: NodeRow) => rowToNode(row, false));
+  /** Raw SDK listings. Callers performing consolidation must use the scoped queries below. */
+  async getRecentNodes(sinceMs: number, limit = 100) {
+    return this.nodePage("created_at > ? AND layer IN ('L1','L2') AND superseded_by IS NULL ORDER BY created_at DESC", [sinceMs], limit);
   }
 
-  /** Get L1 nodes created since timestamp (for L2 aggregation). */
-  async getL1NodesSince(sinceMs: number, limit = 200): Promise<MemoryNode[]> {
-    if (!this.db) throw new Error('Database not initialized');
-    const rows = await this.db.all<any>(
-      `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE layer = 'L1' AND created_at >= ? ORDER BY created_at ASC LIMIT ?`,
-      [sinceMs, limit]
-    );
-    return rows.map((r: any) => rowToNode(r, false));
+  async getNodesByLayer(layer: MemoryLayer, limit = 100) {
+    return this.nodePage('layer = ? ORDER BY created_at DESC', [layer], limit);
+  }
+
+  async getL1NodesSince(sinceMs: number, limit = 200) {
+    return this.nodePage("layer = 'L1' AND created_at >= ? ORDER BY created_at ASC", [sinceMs], limit);
+  }
+
+  /** The global persona belongs exclusively to personal/default. Role and office
+   * nodes also have no session ID, but belong to their own domains. */
+  async getUnscopedNodesByLayer(layer: MemoryLayer, limit = 100) {
+    return this.nodePage(`${personalProfile} AND layer=? AND superseded_by IS NULL ORDER BY created_at DESC`, [layer], limit);
+  }
+
+  /** Apply scope and grouping before LIMIT. The compatibility organizer can
+   * write personal or per-session summaries, never scoped role/office data. */
+  async consolidationSources(request: {atoms: true} | {since: number; limit: number} | {ids: string[]}) {
+    const eligible = `superseded_by IS NULL AND ((${personalProfile}) OR
+      (domain_kind='session' AND session_id=domain_id AND EXISTS (
+        SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused'))))`;
+    if ('ids' in request)
+      return this.nodePage(`${eligible} AND id IN (SELECT value FROM json_each(?))`, [JSON.stringify(request.ids)], request.ids.length);
+    if ('since' in request)
+      return this.nodePage(`${eligible} AND layer IN ('L1','L2') AND created_at>? ORDER BY created_at DESC`, [request.since], request.limit);
+    return this.nodePage(`${eligible} AND layer='L1' AND NOT EXISTS
+      (SELECT 1 FROM edges e JOIN nodes target ON target.id=e.to_id AND target.layer='L2'
+       WHERE e.from_id=n.id AND e.label='aggregates') ORDER BY created_at ASC`, [], 2000);
   }
 
   /** Generic paged listing with optional filters. Embeddings excluded. */
