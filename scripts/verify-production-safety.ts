@@ -2,18 +2,16 @@
  * PASS means the reviewed failure is prevented by the current implementation.
  * Uses disposable SQLite databases and public fixture text; no model service.
  */
+import { testWeb } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { GraphMemory } from '../src/core/graph-memory.js';
 import { getEmbeddingService } from '../src/core/embedding.js';
 import { createOpenCodeMemoryPlugin } from '../src/integrations/opencode-plugin.js';
 import { open } from 'sqlite';
 import sqlite3 from 'sqlite3';
-import { spawn } from 'node:child_process';
-import net from 'node:net';
 import { signContextToken } from '../src/core/trust.js';
 
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-production-review-'));
@@ -225,15 +223,9 @@ try {
     await seed.saveMemory('Default personal fixture private marker');
     privateId = (await seed.saveMemory('Owner B protected personal fixture', { domain: { kind: 'personal', id: 'owner-b' } })).id;
   } finally { await seed.close(); }
-  const socket = net.createServer(); await new Promise<void>(r => socket.listen(0, '127.0.0.1', r));
-  const port = (socket.address() as net.AddressInfo).port; await new Promise<void>(r => socket.close(() => r()));
   const secret = 'review-context-only-fixture';
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../dist/server.js', import.meta.url))], {
-    env: { ...process.env, MEMORY_DB_PATH: httpPath, MEMORY_PORT: String(port), MEMORY_HOST: '127.0.0.1',
-      MEMORY_CONTEXT_SECRET: secret, MEMORY_API_KEY: '', MEMORY_OPERATOR_KEY: '', MEMORY_CORS_ORIGINS: '' }, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let logs = ''; child.stdout.on('data', x => logs += x); child.stderr.on('data', x => logs += x);
-  const url = 'http://127.0.0.1:' + port;
+  await using server = await testWeb(httpPath, { MEMORY_CONTEXT_SECRET: secret });
+  const url = server.base;
   const token = (owner: string) => signContextToken({ principal: owner, domains: [{ kind: 'personal', id: owner }] }, secret);
   const request = async (route: string, body?: unknown, contextToken?: string) => {
     const response = await fetch(url + route, { method: body === undefined ? 'GET' : 'POST',
@@ -241,9 +233,7 @@ try {
       body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20000) });
     return { status: response.status, body: await response.json() as any };
   };
-  try {
-    for (let i = 0; i < 100 && !logs.includes('listening'); i++) await new Promise(r => setTimeout(r, 100));
-    assert(logs.includes('listening'), logs);
+  {
     const denied = await request('/api/memory/node/' + privateId, undefined, token('owner-a'));
     assert.notEqual(denied.status, 200);
     const recalled = await request('/api/memory/search', { query: 'Owner B protected personal fixture', hostId: 'host-b', runId: 'run-b' }, token('owner-b'));
@@ -265,9 +255,6 @@ try {
     assert.equal(anonymous.status,403);assert.equal(anonymousSave.status,403);
     record('F12', { contextSecretConfigured: true, apiKeyConfigured: false, anonymousDefaultPersonalReadStatus: anonymous.status,
       anonymousDefaultPersonalWriteStatus: anonymousSave.status, deploymentCondition: 'Strict context signing alone is not authentication' });
-  } finally {
-    child.kill('SIGTERM');
-    await new Promise<void>(r => { if (child.exitCode !== null) r(); else { child.once('exit', () => r()); setTimeout(() => { child.kill('SIGKILL'); r(); }, 3000).unref(); } });
   }
 
   // The native adapter is role-only. Dedicated regression uses real worker

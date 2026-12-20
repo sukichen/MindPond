@@ -2,12 +2,11 @@
  * Covers fixture scenarios T01–T04 (see evals/fixtures/) through the real
  * GraphMemory service boundary, plus HTTP error-contract parity on a real
  * server process. Fails non-zero on any violation. */
+import { testWeb } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'url';
 import { GraphMemory } from '../src/core/graph-memory.js';
 import { MindPondError, toStructuredError } from '../src/core/errors.js';
 
@@ -123,18 +122,9 @@ try {
   ok('legacy error messages classify into the unified table');
 
   // ---- HTTP error-contract parity on a real server process ----
-  const distServer = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'server.js');
-  await fs.access(distServer);
-  const httpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-errors-http-'));
-  const port = 7923;
-  const child = spawn(process.execPath, [distServer], { env: { ...process.env, MEMORY_DB_PATH: path.join(httpDir, 'http.db'), MEMORY_PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'] });
-  let output = '';
-  child.stdout.on('data', (d: Buffer) => { output += d.toString(); });
-  try {
-    const base = `http://127.0.0.1:${port}`;
-    const deadline = Date.now() + 30000;
-    while (!output.includes('listening') && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
-    assert(output.includes('listening'), 'server did not start');
+  {
+    await using server = await testWeb(path.join(dir, 'http.db'));
+    const { base } = server;
     const post = async (url: string, body: unknown) => fetch(base + url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const saveFirst = await post('/api/memory/save', { content: 'HTTP T01 payload', idempotencyKey: 'http-key', memberships: [scope] });
     assert.equal(saveFirst.status, 200);
@@ -149,13 +139,13 @@ try {
     assert.equal(stale.status, 409);
     assert.equal((await stale.json() as any).code, 'stale_lease');
     ok('HTTP surfaces {ok:false,error,code,retryable,nextAction} with mapped statuses');
-  } finally {
-    child.kill('SIGTERM');
   }
 
   console.log(`\nverify:errors PASS (${passed} sections)`);
-  process.exit(0);
 } catch (err) {
   console.error('verify:errors FAIL', err);
-  process.exit(1);
+  process.exitCode = 1;
+} finally {
+  await g.close();
+  await fs.rm(dir, {recursive: true, force: true});
 }

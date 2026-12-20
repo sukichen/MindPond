@@ -2,47 +2,27 @@
  * receipts. Covers acceptance T12/T13 through the real HTTP service boundary,
  * plus the O02/T14 reference driver loop and restart recovery in-process.
  * Fails non-zero on any violation. */
+import { testWeb, jsonClient } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'url';
 import { GraphMemory as InProcessGraph } from '../src/core/graph-memory.js';
 import { organizationMaterial } from '../src/core/organization-material.js';
 import { driveOrganizationRequest } from '../src/core/organization-driver.js';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-orgreq-'));
-const distServer = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'server.js');
-const port = 7928;
-const child = spawn(process.execPath, [distServer], {
-  env: { ...process.env, MEMORY_DB_PATH: path.join(dir, 'pond.db'), MEMORY_PORT: String(port), EMBEDDING_ZH_ENABLED: 'false' },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-let output = '';
-child.stdout.on('data', (d: Buffer) => { output += d.toString(); });
-child.stderr.on('data', (d: Buffer) => { output += d.toString(); });
-const base = `http://127.0.0.1:${port}`;
-const deadline = Date.now() + 30000;
-while (!output.includes('listening') && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
-assert(output.includes('listening'), `server did not start: ${output.slice(-500)}`);
-
 let passed = 0;
 const ok = (label: string) => { passed += 1; console.log(`PASS ${label}`); };
-const post = async (url: string, body: unknown) => {
-  const res = await fetch(base + url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  return { status: res.status, body: await res.json() as any };
-};
-const get = async (url: string) => {
-  const res = await fetch(base + url);
-  return { status: res.status, body: await res.json() as any };
-};
-const save = async (content: string, spaceId: string) => {
-  const r = await post('/api/memory/save', { content, memberships: [{ spaceId, memoryType: 'fact' }] });
-  assert.equal(r.status, 200, `save failed: ${JSON.stringify(r.body)}`);
-};
 
 try {
+  await using server = await testWeb(path.join(dir, 'pond.db'));
+  const {get, post} = jsonClient(server.base);
+  const save = async (content: string, spaceId: string) => {
+    const r = await post('/api/memory/save', { content, memberships: [{ spaceId, memoryType: 'fact' }] });
+    assert.equal(r.status, 200, `save failed: ${JSON.stringify(r.body)}`);
+  };
+
   // ---- T12: fixed watermark — the request ends even while new memories keep arriving ----
   const S12 = 'verify/orgreq-t12';
   for (let i = 1; i <= 6; i += 1) await save(`ORGREQ-T12 item ${i}: calibration note ${i}`, S12);
@@ -421,7 +401,6 @@ try {
   await gd.close();
   ok('T17 named stats (proposals never count), seq-resumable events, terminal freeze and log scope isolation');
 } finally {
-  child.kill();
-  await new Promise<void>(resolve => child.once('exit', () => resolve()));
+  await fs.rm(dir, {recursive: true, force: true});
   console.log(`verify-organization-request: ${passed} section(s) passed`);
 }

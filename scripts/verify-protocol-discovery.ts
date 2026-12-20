@@ -1,3 +1,4 @@
+import { testWeb, jsonClient } from './helpers/web-fixture.js';
 import {ROLE_MEMORY_INSTRUCTIONS} from '../src/role-memory-service.js';
 /** A01/A02 gate: progressive protocol rule discovery. Covers acceptance
  * "无先验工具发现、规则版本、合法示例和纠错" (A02 later extends the 纠错 half)
@@ -28,34 +29,8 @@ import { prepareClientBundle, clientLaunch } from '../src/integrations/client-bu
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-proto-'));
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const port = 7928;
-const child = spawn(process.execPath, [path.join(root, 'dist', 'server.js')], {
-  env: { ...process.env, MEMORY_DB_PATH: path.join(dir, 'pond.db'), MEMORY_PORT: String(port), EMBEDDING_ZH_ENABLED: 'false' },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-let output = '';
-child.stdout.on('data', (d: Buffer) => { output += d.toString(); });
-child.stderr.on('data', (d: Buffer) => { output += d.toString(); });
-const base = `http://127.0.0.1:${port}`;
-const deadline = Date.now() + 30000;
-while (!output.includes('listening') && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
-assert(output.includes('listening'), `server did not start: ${output.slice(-500)}`);
-
 let passed = 0;
 const ok = (label: string) => { passed += 1; console.log(`PASS ${label}`); };
-const post = async (url: string, body: unknown) => {
-  const res = await fetch(base + url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  return { status: res.status, body: await res.json() as any };
-};
-const get = async (url: string) => {
-  const res = await fetch(base + url);
-  return { status: res.status, body: await res.json() as any };
-};
-const save = async (content: string, spaceId: string) => {
-  const r = await post('/api/memory/save', { content, memberships: [{ spaceId, memoryType: 'fact' }] });
-  assert.equal(r.status, 200, `save failed: ${JSON.stringify(r.body)}`);
-  return r.body as { id: string; memberships: Array<{ id: string }> };
-};
 
 /** Minimal MCP stdio client: initialize → notifications/initialized, then
  * newline-delimited JSON-RPC. Rejects on error responses and timeouts. */
@@ -93,6 +68,14 @@ async function withMcp(fn: (rpc: (method: string, params?: any) => Promise<any>,
 }
 
 try {
+  await using server = await testWeb(path.join(dir, 'pond.db'));
+  const {get, post} = jsonClient(server.base);
+  const save = async (content: string, spaceId: string) => {
+    const r = await post('/api/memory/save', { content, memberships: [{ spaceId, memoryType: 'fact' }] });
+    assert.equal(r.status, 200, `save failed: ${JSON.stringify(r.body)}`);
+    return r.body as { id: string; memberships: Array<{ id: string }> };
+  };
+
   // ---- A01: zero-prior discovery — a fresh host learns everything from the
   // capability list alone, no documentation or prior session required. ----
   const caps = await get('/api/host/capabilities');
@@ -298,7 +281,7 @@ try {
 
   // ---- A01: the generated export is drift-free — regenerated payload equals
   // the committed docs/protocol-rules.json byte-for-byte (modulo header). ----
-  child.kill();
+  await server.stop();
   const exported = JSON.parse((await fs.readFile(path.join(root, 'docs', 'protocol-rules.json'), 'utf8')).replace(/^<!--[\s\S]*?-->\s*/, ''));
   assert.deepEqual(exported, protocolRulesPayload(), 'docs/protocol-rules.json drifted from src/core/protocol.ts — run npm run docs:prompts');
   ok('A01 generated docs/protocol-rules.json is drift-free against the single source');
@@ -343,10 +326,9 @@ try {
   ok('A01 empty operations array parses as a checked no_change plan (schema matches runtime)');
 
   console.log(`\n${passed} checks passed (verify-protocol-discovery)`);
-  process.exit(0);
 } catch (err) {
   console.error(`FAIL verify-protocol-discovery: ${(err as Error).message}`);
-  if (output) console.error(`--- server tail ---\n${output.slice(-800)}`);
-  child.kill();
-  process.exit(1);
+  process.exitCode = 1;
+} finally {
+  await fs.rm(dir, {recursive: true, force: true});
 }

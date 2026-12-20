@@ -1,27 +1,19 @@
 /** Human REST / trusted SDK parity through a test-only stdio fixture with a disposable pond. Requires npm run build. */
+import { testWeb } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-api-check-'));
 const env = { ...process.env, MEMORY_DB_PATH: path.join(dir, 'pond.db'), MEMORY_PORT: '0',
   EMBEDDING_MODEL_DIR:path.join(dir,'missing-models'), MEMORY_HOST: '127.0.0.1', MEMORY_API_KEY: 'workbench-test-key', EMBEDDING_ZH_ENABLED: 'false' };
-const http = spawn(process.execPath, ['dist/server.js'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-let output = ''; http.stderr.on('data', () => {});
 const client = new Client({ name: 'api-parity-test', version: '1' });
 try {
-  const port = await new Promise<string>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('HTTP startup timeout: ' + output)), 20_000);
-    http.stdout.on('data', data => { output += data; const match = output.match(/listening on 127\.0\.0\.1:(\d+)/);
-      if (match) { clearTimeout(timer); resolve(match[1]); } });
-    http.on('exit', code => { clearTimeout(timer); reject(new Error('Server exited: ' + code)); });
-  });
-  const base = 'http://127.0.0.1:' + port;
+  await using server = await testWeb(env.MEMORY_DB_PATH, {MEMORY_API_KEY:env.MEMORY_API_KEY});
+  const {base} = server;
   const api = async (url: string, body?: unknown) => {
     const r = await fetch(base + url, { method: body === undefined ? 'GET' : 'POST',
       headers: { 'Content-Type': 'application/json', 'x-api-key': env.MEMORY_API_KEY }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -173,7 +165,5 @@ try {
   console.log('PASS authenticated APIs and frontend assets');
 } finally {
   await client.close().catch(() => {});
-  const stopped = once(http, 'exit').catch(() => {});
-  if (http.exitCode === null) { http.kill('SIGTERM'); await stopped; }
   await fs.rm(dir, { recursive: true, force: true });
 }

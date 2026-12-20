@@ -10,43 +10,18 @@
  * server pins single-user compatibility, an in-process section pins messageId
  * idempotency (same messageId replays, different messageIds stay separate
  * events), and a cross-domain dedupe merge is refused as scope_denied. */
+import { testWeb } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'url';
 import { MemoryConsolidation } from '../src/core/memory-consolidation.js';
 import { GraphMemory } from '../src/core/graph-memory.js';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-legacycons-'));
-const distServer = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'server.js');
-await fs.access(distServer);
-
 const CONTEXT_SECRET = 'verify-context-secret';
 const OPERATOR_KEY = 'verify-operator-key';
-const STRICT_PORT = 7926;
-const LEGACY_PORT = 7927;
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
-
-function startServer(port: number, extraEnv: Record<string, string>) {
-  const child = spawn(process.execPath, [distServer], {
-    env: { ...process.env, MEMORY_DB_PATH: path.join(dir, `pond-${port}.db`), MEMORY_PORT: String(port), EMBEDDING_ZH_ENABLED: 'false', ...extraEnv },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let output = '';
-  child.stdout.on('data', (d: Buffer) => { output += d.toString(); });
-  child.stderr.on('data', (d: Buffer) => { output += d.toString(); });
-  return {
-    child,
-    ready: async () => {
-      const deadline = Date.now() + 30000;
-      while (!output.includes('listening') && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
-      assert(output.includes('listening'), `server ${port} did not start: ${output}`);
-    },
-    stop: async () => { child.kill('SIGTERM'); await new Promise<void>(resolve => child.once('exit', () => resolve())); },
-  };
-}
 
 let passed = 0;
 const ok = (label: string) => { passed += 1; console.log(`PASS ${label}`); };
@@ -61,8 +36,6 @@ const call = (base: string) => ({
     fetch(base + url, { method: 'POST', headers: headers(ctx), body: JSON.stringify(body) }),
   get: async (url: string, ctx: Ctx = {}) => fetch(base + url, { headers: headers(ctx) }),
 });
-const strict = call(`http://127.0.0.1:${STRICT_PORT}`);
-const legacy = call(`http://127.0.0.1:${LEGACY_PORT}`);
 const OP: Ctx = { operatorKey: true };
 
 const expectError = async (label: string, res: Response, status: number, code: string) => {
@@ -72,22 +45,24 @@ const expectError = async (label: string, res: Response, status: number, code: s
   ok(label);
   return body;
 };
-const searchHits = async (query: string, marker: string) => {
-  const res = await strict.post('/api/memory/search', { query, limit: 30 }, OP);
-  const body = await res.json() as any;
-  assert.equal(res.status, 200, `search failed: ${JSON.stringify(body)}`);
-  return (body.results as Array<{ content: string }>).filter(r => r.content.includes(marker)).length;
-};
-
 const L2SCOPE = { spaceId: 'verify/consol', memoryType: 'knowledge' };
 const WEAVE_SCOPE = { spaceId: 'verify/weave', memoryType: 'fact' };
 const L2JSON = (summary: string, indices: number[]) => JSON.stringify({ scenes: [{ theme: 'verify', summary, atomIndices: indices }] });
 
 try {
-  const strictServer = startServer(STRICT_PORT, { MEMORY_CONTEXT_SECRET: CONTEXT_SECRET, MEMORY_OPERATOR_KEY: OPERATOR_KEY });
-  const legacyServer = startServer(LEGACY_PORT, {});
-  try {
-    await Promise.all([strictServer.ready(), legacyServer.ready()]);
+  {
+    await using strictServer = await testWeb(path.join(dir, 'strict.db'), {
+      MEMORY_CONTEXT_SECRET: CONTEXT_SECRET, MEMORY_OPERATOR_KEY: OPERATOR_KEY,
+    });
+    await using legacyServer = await testWeb(path.join(dir, 'legacy.db'));
+    const strict = call(strictServer.base);
+    const legacy = call(legacyServer.base);
+    const searchHits = async (query: string, marker: string) => {
+      const res = await strict.post('/api/memory/search', { query, limit: 30 }, OP);
+      const body = await res.json() as any;
+      assert.equal(res.status, 200, `search failed: ${JSON.stringify(body)}`);
+      return (body.results as Array<{ content: string }>).filter(r => r.content.includes(marker)).length;
+    };
 
     // ---- discovery catalog must not advertise legacy consolidation endpoints ----
     const caps = await (await strict.get('/api/host/capabilities', OP)).text();
@@ -329,8 +304,6 @@ try {
     const legacyIngest2 = await (await legacy.post('/api/memory/ingest', { transcript: '[user] 继续', sessionId: 's-t22-legacy', idempotencyKey: 'lg-2' })).json() as any;
     assert.notEqual(legacyIngest1.l0Id, legacyIngest2.l0Id, 'legacy mode keeps distinct events for distinct keys');
     ok('legacy mode: no-secret operator access, structured errors and messageId-scoped events intact');
-  } finally {
-    await Promise.all([strictServer.stop(), legacyServer.stop()]);
   }
 
   // ---- T22 in-process: saveMessage messageId semantics on a temp DB ----

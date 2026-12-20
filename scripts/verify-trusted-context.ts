@@ -7,60 +7,29 @@
  * → team references never leak content or rationale backwards; team writes
  * need a host-signed grant. A second legacy-mode server proves single-user
  * deployments (sample-agent) keep the pre-R03 parameter-supplied behavior. */
+import { testWeb } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'url';
 import { signContextToken } from '../src/core/trust.js';
 import { signTeamWriteGrant } from '../src/core/domain.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-trust-'));
-const distServer = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'server.js');
-await fs.access(distServer);
-
 const CONTEXT_SECRET = 'verify-context-secret';
 const OPERATOR_KEY = 'verify-operator-key';
 const TEAM_SECRET = 'verify-team-secret';
-const STRICT_PORT = 7924;
-const LEGACY_PORT = 7925;
-
-const fixtureChildren:ReturnType<typeof spawn>[]=[];
-function startServer(port: number, extraEnv: Record<string, string>) {
-  const child = spawn(process.execPath, [distServer], {
-    env: { ...process.env, MEMORY_DB_PATH: path.join(dir, `pond-${port}.db`), MEMORY_PORT: String(port), EMBEDDING_ZH_ENABLED: 'false', ...extraEnv },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  fixtureChildren.push(child);
-  let output = '';
-  child.stdout.on('data', (d: Buffer) => { output += d.toString(); });
-  child.stderr.on('data', (d: Buffer) => { output += d.toString(); });
-  return {
-    child,
-    ready: async () => {
-      const deadline = Date.now() + 30000;
-      while (!output.includes('listening') && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
-      assert(output.includes('listening'), `server ${port} did not start: ${output}`);
-    },
-  };
-}
-
 let passed = 0;
 const ok = (label: string) => { passed += 1; console.log(`PASS ${label}`); };
 
 type Ctx = { token?: string; operatorKey?: boolean };
-const strictBase = `http://127.0.0.1:${STRICT_PORT}`;
 const headers = (ctx: Ctx) => ({
   'Content-Type': 'application/json',
   ...(ctx.token ? { 'x-mindpond-context': ctx.token } : {}),
   ...(ctx.operatorKey ? { 'x-operator-key': OPERATOR_KEY } : {}),
 });
-const post = async (url: string, body: unknown, ctx: Ctx = {}) =>
-  fetch(strictBase + url, { method: 'POST', headers: headers(ctx), body: JSON.stringify(body) });
-const get = async (url: string, ctx: Ctx = {}) => fetch(strictBase + url, { headers: headers(ctx) });
 const deny = async (label: string, res: Response) => {
   const body = await res.json() as any;
   assert.equal(res.status, 403, `${label}: expected 403, got ${res.status}: ${JSON.stringify(body)}`);
@@ -71,9 +40,14 @@ const markerCount = async (body: any, marker: string) =>
   (body.results as Array<{ content: string }>).filter(r => r.content.includes(marker)).length;
 
 try {
-  const strict = startServer(STRICT_PORT, { MEMORY_CONTEXT_SECRET: CONTEXT_SECRET, MEMORY_OPERATOR_KEY: OPERATOR_KEY, MEMORY_TEAM_AUTH_SECRET: TEAM_SECRET });
-  const legacy = startServer(LEGACY_PORT, { MEMORY_TEAM_AUTH_SECRET: TEAM_SECRET });
-  await Promise.all([strict.ready(), legacy.ready()]);
+  const strictDb = path.join(dir, 'strict.db');
+  await using strict = await testWeb(strictDb, {
+    MEMORY_CONTEXT_SECRET: CONTEXT_SECRET, MEMORY_OPERATOR_KEY: OPERATOR_KEY, MEMORY_TEAM_AUTH_SECRET: TEAM_SECRET,
+  });
+  const strictBase = strict.base;
+  const post = async (url: string, body: unknown, ctx: Ctx = {}) =>
+    fetch(strictBase + url, { method: 'POST', headers: headers(ctx), body: JSON.stringify(body) });
+  const get = async (url: string, ctx: Ctx = {}) => fetch(strictBase + url, { headers: headers(ctx) });
 
   // ---- seed through the operator capability (x-operator-key) ----
   const OP: Ctx = { operatorKey: true };
@@ -169,7 +143,7 @@ try {
   const mcpClient = new Client({ name: 'verify-bound-mcp', version: '1' });
   await mcpClient.connect(new StdioClientTransport({ command: process.execPath,
     args: [path.resolve('scripts/helpers/library-mcp-entry.mjs')],
-    env: { ...process.env, MINDPOND_TOOL_PROFILE:'full', MEMORY_DB_PATH: path.join(dir, `pond-${STRICT_PORT}.db`),
+    env: { ...process.env, MINDPOND_TOOL_PROFILE:'full', MEMORY_DB_PATH: strictDb,
       MEMORY_TRUST_PRINCIPAL: 'verify/mcp', MEMORY_TRUST_DOMAINS: JSON.stringify([{ kind: 'personal', id: 'default' }]),
       MEMORY_TRUST_SESSION: '', MEMORY_TRUST_OPERATOR: '0', EMBEDDING_ZH_ENABLED: 'false' } as Record<string, string>, stderr: 'pipe' }));
   try {
@@ -380,7 +354,8 @@ try {
   await deny('save preview uses the same effective-domain guard', await post('/api/memory/save/validate', { content: 'implicit personal write' }, { token: tokTeam }));
 
   // ---- legacy mode (no MEMORY_CONTEXT_SECRET): sample-agent keeps working ----
-  const legacyBase = `http://127.0.0.1:${LEGACY_PORT}`;
+  await using legacy = await testWeb(path.join(dir, 'legacy.db'), { MEMORY_TEAM_AUTH_SECRET: TEAM_SECRET });
+  const legacyBase = legacy.base;
   const lpost = async (url: string, body: unknown) => fetch(legacyBase + url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const lget = async (url: string) => fetch(legacyBase + url);
   const legacySave = await lpost('/api/memory/save', { content: 'LEGACY-MARKER parameter-supplied context still works', sessionId: 's-legacy', memberships: [scope] });
@@ -393,15 +368,11 @@ try {
   assert.equal((await lpost('/api/memory/expand', { nodeId: legacyNode })).status, 400, 'legacy bounded entries still require a parameter context');
   ok('legacy mode (no secret) keeps the pre-R03 parameter-supplied behavior for sample-agent');
 
-  strict.child.kill('SIGTERM');
-  legacy.child.kill('SIGTERM');
   console.log(`\nverify:trusted-context PASS (${passed} sections)`);
 
 } catch (err) {
   console.error('verify:trusted-context FAIL', err);
   process.exitCode=1;
-}
-
-finally {
-  for(const child of fixtureChildren){if(child.exitCode!==null)continue;child.kill('SIGTERM');await new Promise<void>(r=>{child.once('exit',()=>r());setTimeout(()=>{child.kill('SIGKILL');r();},5000).unref();});}
+} finally {
+  await fs.rm(dir, {recursive: true, force: true});
 }

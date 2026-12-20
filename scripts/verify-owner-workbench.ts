@@ -1,10 +1,10 @@
 /** Exercise the human workbench against its actual HTTP server and stored
  * namespace mappings. No live database, credentials, models or external I/O. */
+import { testWeb } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {spawn,type ChildProcess} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {GraphMemory} from '../src/core/graph-memory.js';
 import {getEmbeddingService} from '../src/core/embedding.js';
@@ -13,7 +13,6 @@ const graph=new GraphMemory('.',{dbPath:path.join(dir,'fixture.db')});
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const embedding=getEmbeddingService(),original=embedding.generateEmbedding;
 embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];
-let child:ChildProcess|undefined;
 try{
  await graph.init();
  await graph.offices.configureAgent({id:'fixture-host',principal:'human',name:'Fictional host',host:'codex',state:'active',expectedRevision:0},admin);
@@ -40,10 +39,11 @@ try{
  assert.deepEqual(await graph.memoryOwners.domain({kind:'office',id:'fixture-office'}),officeDomain,'renaming an office must preserve its stored namespace');
  assert.equal((await db.get('SELECT title FROM memory_office_namespaces WHERE office_id=?',['fixture-office'])).title,'Renamed fictional room');
  await graph.roles.configure({roleId:role.roleId,name:'Fictional reviewer',introduction:'Fixture only',state:'disabled',expectedRevision:1},admin);
- child=spawn(process.execPath,['dist/server.js'],{env:{...process.env,DOTENV_CONFIG_PATH:path.join(dir,'absent.env'),MEMORY_DB_PATH:path.join(dir,'fixture.db'),MEMORY_HOST:'127.0.0.1',MEMORY_PORT:'0',MEMORY_API_KEY:'fixture-api',MEMORY_OPERATOR_KEY:'fixture-operator',MEMORY_CONTEXT_SECRET:'ctx-fixture',MEMORY_EMBEDDING_MODE:'text',EMBEDDING_ZH_ENABLED:'false',EMBEDDING_MODEL_DIR:path.join(dir,'absent-model')},stdio:['ignore','pipe','pipe']});
- let output='';child.stdout!.on('data',x=>output+=x);child.stderr!.on('data',x=>output+=x);
- const until=Date.now()+30000;while(!/listening on .*:(\d+)/.test(output)&&child.exitCode===null&&Date.now()<until)await new Promise(r=>setTimeout(r,40));
- const port=/listening on .*:(\d+)/.exec(output)?.[1];assert(port,output);const base='http://127.0.0.1:'+port;
+ await using server = await testWeb(path.join(dir, 'fixture.db'), {
+   MEMORY_API_KEY:'fixture-api', MEMORY_OPERATOR_KEY:'fixture-operator', MEMORY_CONTEXT_SECRET:'ctx-fixture',
+   MEMORY_EMBEDDING_MODE:'text',
+ });
+ const {base} = server;
  const request=(route:string,body?:unknown,operator=true)=>fetch(base+route,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','x-api-key':'fixture-api',...(operator?{'x-operator-key':'fixture-operator'}:{})},body:body===undefined?undefined:JSON.stringify(body)});
  const json=async(route:string,body?:unknown)=>{const r=await request(route,body),data=await r.json();assert.equal(r.status,200,JSON.stringify(data));return data;};
  const selected='ownerRoleId='+role.roleId;
@@ -90,6 +90,5 @@ try{
  assert.equal((await db.get('PRAGMA quick_check')).quick_check,'ok');
  console.log('PASS real workbench HTTP: stored namespace filtering, disabled-owner visibility, search locks/provenance, organization attribution, new-memory dimensions and operator-only owner selection');
 }finally{
- if(child&&child.exitCode===null){child.kill('SIGTERM');await new Promise<void>(r=>child!.once('exit',()=>r()));}
  await graph.close();embedding.generateEmbedding=original;await fs.rm(dir,{recursive:true,force:true});
 }

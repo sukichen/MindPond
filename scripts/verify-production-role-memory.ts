@@ -1,9 +1,9 @@
 /** Production regressions: real SQLite, MCP and HTTP; no model or live data. */
+import { testWeb } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {spawn,type ChildProcess} from 'node:child_process';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
@@ -16,13 +16,10 @@ const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:N
 const actor={v:1 as const,principal:'human',agentId:'host',runtimeId:'chat-a',transport:'http-mcp' as const,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const embedding=getEmbeddingService(),original=embedding.generateEmbedding;
 embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];
-const children:ChildProcess[]=[];let service:ReturnType<typeof createOwnerMemoryServer>|undefined,client:Client|undefined;
-async function web(extra:Record<string,string>={}){
-  const child=spawn(process.execPath,['dist/server.js'],{env:{...process.env,MEMORY_DB_PATH:path.join(dir,'fixture.db'),MEMORY_HOST:'127.0.0.1',MEMORY_PORT:'0',MEMORY_API_KEY:'fixture-api',MEMORY_OPERATOR_KEY:'fixture-operator',MEMORY_CONTEXT_SECRET:'',EMBEDDING_ZH_ENABLED:'false',EMBEDDING_MODEL_DIR:path.join(dir,'missing-model'),...extra},stdio:['ignore','pipe','pipe']});children.push(child);
-  let output='';child.stdout!.on('data',v=>output+=v);child.stderr!.on('data',v=>output+=v);
-  const until=Date.now()+30000;while(!/listening on .*:(\d+)/.test(output)&&child.exitCode===null&&Date.now()<until)await new Promise(r=>setTimeout(r,40));
-  const port=/listening on .*:(\d+)/.exec(output)?.[1];assert(port,output);return 'http://127.0.0.1:'+port;
-}
+let service:ReturnType<typeof createOwnerMemoryServer>|undefined,client:Client|undefined;
+const web = (extra: NodeJS.ProcessEnv = {}) => testWeb(path.join(dir, 'fixture.db'), {
+  MEMORY_API_KEY:'fixture-api', MEMORY_OPERATOR_KEY:'fixture-operator', ...extra,
+});
 try{
   await graph.init();await graph.offices.configureAgent({id:'host',principal:'human',name:'Fixture host',host:'opencode',state:'active',expectedRevision:0},admin);
   const app=await graph.roles.application({action:'submit',name:'Fixture role',introduction:'Fictional',reason:'Regression',key:'apply'},actor);
@@ -60,7 +57,8 @@ try{
   console.log('PASS writer-lock revocation, atomic copy/provenance rollback, one pending operation per chat and activation CAS');
   assert.equal(memoryMcpEndpoint('https://memory.example/mindpond/mcp'),'https://memory.example/mindpond/memory/mcp');
   for(const url of ['https://memory.example/not-mcp','https://memory.example/memory/mcp','https://user:secret@memory.example/mcp'])assert.throws(()=>memoryMcpEndpoint(url));
-  const base=await web();
+  await using server = await web();
+  const {base} = server;
   const request=(route:string,body?:unknown,headers:Record<string,string>={})=>fetch(base+route,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','x-api-key':'fixture-api',...headers},body:body===undefined?undefined:JSON.stringify(body)});
   assert.equal((await request('/api/memory/owners')).status,403,'a configured operator key must be enforced without CONTEXT_SECRET');
   for(const route of ['/api/memory/list?scope=operator','/api/memory/node/'+human.id+'?scope=operator','/api/memory/stats'])assert.equal((await request(route)).status,403,'service key alone must not enter the human memory workbench');
@@ -90,10 +88,11 @@ try{
   const authority=await graph.offices.registry(admin),host=authority.agents.find((a:any)=>a.id==='host');await graph.offices.configureAgent({...host,expectedRevision:host.revision,state:'disabled'},admin);assert.equal(await graph.memoryOwners.credential(replacement.token),null,'disabling the host revokes role credential use too');
   const loginBody={apiKey:'fixture-api',operatorKey:'fixture-operator',cookiePath:'/mindpond/api/office-admin'};
   assert.equal((await request('/api/office-admin/login',loginBody,{'X-Forwarded-Proto':'https',Origin:base.replace('http:','https:')})).status,403,'forwarded protocol is untrusted by default');
-  const proxy=await web({MEMORY_TRUST_PROXY:'loopback'});const login=await fetch(proxy+'/api/office-admin/login',{method:'POST',headers:{'Content-Type':'application/json','X-Forwarded-Proto':'https',Origin:proxy.replace('http:','https:')},body:JSON.stringify(loginBody)});
+  await using proxied = await web({MEMORY_TRUST_PROXY:'loopback'});
+  const proxy = proxied.base;
+  const login=await fetch(proxy+'/api/office-admin/login',{method:'POST',headers:{'Content-Type':'application/json','X-Forwarded-Proto':'https',Origin:proxy.replace('http:','https:')},body:JSON.stringify(loginBody)});
   assert.equal(login.status,200,await login.clone().text());assert.match(login.headers.get('set-cookie')??'',/Secure/);assert.match(login.headers.get('set-cookie')??'',/Path=\/mindpond\/api\/office-admin/);
   console.log('PASS management key enforcement, no-store, explicit credential rotation, configured public endpoints, host revocation and trusted local HTTPS proxy');
 }finally{
-  for(const child of children)if(child.exitCode===null){child.kill('SIGTERM');await new Promise<void>(r=>child.once('exit',()=>r()));}
   await client?.close();await service?.close();await graph.close();embedding.generateEmbedding=original;await fs.rm(dir,{recursive:true,force:true});
 }
