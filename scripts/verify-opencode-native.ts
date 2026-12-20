@@ -57,6 +57,12 @@ try{
  await assert.rejects(call('memory_get',{nodeId:saved.id},'b'),/not_found|scope_denied/);
  await assert.rejects(call('memory_action',{tool:'memory_save',arguments:{content:'Must deny',domain:{kind:'personal',id:'default'},idempotencyKey:'override'}}),/unrecognized|Unrecognized|invalid_input|invalid/i);
  await assert.rejects(call('memory_action',{tool:'memory_native_schema',describe:true}),/Unknown Memory tool/);
+ const beforeEdit=await call('memory_get',{nodeId:saved.id});
+ const edit={tool:'memory_update',arguments:{nodeId:saved.id,expectedUpdatedAt:beforeEdit.updatedAt,reason:'Native update',tags:['reviewed']}};
+ await assert.rejects(call('memory_action',{...edit,arguments:{...edit.arguments,context:{domains:[{kind:'personal',id:'default'}]}}}),/context/);
+ await call('memory_action',edit);
+ assert.deepEqual((await call('memory_get',{nodeId:saved.id})).tags,['reviewed']);
+ await assert.rejects(call('memory_action',edit),/stale_snapshot/);
  const wrong=await createOpenCodeMemoryPlugin(host,{...options,dbPath:path.join(dir,'wrong.db')});plugins.push(wrong);
  assert.equal(JSON.parse(await wrong.tool.memory_identity.execute({},{sessionID:'a'})).owner.kind,'user','identity is resolved against the configured server database; deployments must pair Office and Memory');
  assert.equal(JSON.parse(await wrong.tool.memory_directory.execute({},{sessionID:'a'})).total,0);

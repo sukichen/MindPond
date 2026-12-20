@@ -3,34 +3,25 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {Client} from '@modelcontextprotocol/sdk/client/index.js';
-import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
 import {getEmbeddingService} from '../src/core/embedding.js';
-import {scopedLibraryMcp} from './helpers/scoped-library-mcp.js';
-import {issueNetworkGrant,readNetworkConfiguration} from '../src/integrations/network-config.js';
+import {call,denied,decode,GrantedClients} from './helpers/scoped-library-mcp.js';
+import {issueNetworkGrant} from '../src/integrations/network-config.js';
 import type {ProblemReport} from '../src/core/collaboration.js';
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-collaboration-'));
 const configFile=path.join(dir,'accounts.json'),dbPath=path.join(dir,'central.db');
 const embedding=getEmbeddingService(),original=embedding.generateEmbedding;embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];
 let graph=new GraphMemory('.',{dbPath});
-const libraryServices:Array<Awaited<ReturnType<typeof scopedLibraryMcp>>['service']>=[];
-async function closeLibraryServices(){const all=libraryServices.splice(0);for(const s of all)s.beginShutdown();await Promise.all(all.map(s=>s.close()));}
-const clients:Client[]=[];const tokens=new Map<string,string>();
+const clients=new GrantedClients(configFile);
+const connect=(principal:string)=>clients.connect(graph,principal);
 const operator={v:1 as const,principal:'operator',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const workspace={id:'tool-project',teamId:'developers',title:'Tool development',expectedRevision:0,members:[{principal:'suki001',roles:['reporter','reviewer'] as const},{principal:'suki',roles:['worker'] as const},{principal:'helper',roles:['worker'] as const}]};
 const report:ProblemReport={summary:'Tool returns the wrong result with an empty config',project:'fixture-tool',version:'fixture-v1',environment:'Test OS; this is not a production observation',expected:'Empty config should return defaults',actual:'Throws fixture TypeError',reproduction:['Run fixture-tool with an empty JSON object'],evidence:[{label:'Observed output',content:'TypeError: missing fixture value',source:'account:suki001/private/error.log'}],attempts:['Nonempty config succeeds in this fixture'],unknowns:['Production behavior and exact cause are not verified'],acceptance:['Reporter repeats the empty-config case successfully']};
-const decode=(r:any)=>JSON.parse(r.content.find((c:any)=>c.type==='text').text);
-const call=async(c:Client,name:string,args:Record<string,unknown>={})=>{const r=await c.callTool({name,arguments:args});assert(!r.isError,JSON.stringify(r));return decode(r);};
-const denied=async(c:Client,name:string,args:Record<string,unknown>)=>{const r=await c.callTool({name,arguments:args});assert(r.isError,`${name} unexpectedly succeeded`);return decode(r);};
-const allowedHosts:string[]=['127.0.0.1:1'];
-async function start(){return new URL('http://library-fixture.invalid');}
-async function connect(_url:URL,principal:string){const {client,service}=await scopedLibraryMcp(graph,configFile,principal,tokens.get(principal)!);clients.push(client);libraryServices.push(service);return client;}
 try{
-  for(const principal of ['suki001','suki','helper','stranger']){const tokenFile=path.join(dir,principal+'.token');await issueNetworkGrant({configFile,tokenFile,principal,personalId:principal,toolProfile:'full'});tokens.set(principal,(await fs.readFile(tokenFile,'utf8')).trim());}
+  for(const principal of ['suki001','suki','helper','stranger']){const tokenFile=path.join(dir,principal+'.token');await issueNetworkGrant({configFile,tokenFile,principal,personalId:principal,toolProfile:'full'});clients.tokens.set(principal,(await fs.readFile(tokenFile,'utf8')).trim());}
   await graph.init();
   await graph.collaboration.configure({...workspace,members:workspace.members.map(m=>({...m,roles:[...m.roles]}))},operator);
-  const url=await start();const [reporter,developer,helper,stranger]=await Promise.all(['suki001','suki','helper','stranger'].map(p=>connect(url,p)));
+  const [reporter,developer,helper,stranger]=await Promise.all(['suki001','suki','helper','stranger'].map(connect));
   assert.equal((await call(developer,'work_workspaces')).principal,'suki');
   assert.equal((await call(stranger,'work_workspaces')).workspaces.length,0);
   await denied(reporter,'work_workspace_configure',{...workspace,expectedRevision:1,principal:'operator',operator:true});
@@ -73,7 +64,7 @@ try{
   db.all=async(sql:string,...args:any[])=>{const rows=await originalAll(sql,...args);if(sql.startsWith('SELECT * FROM work_collaboration_events WHERE task_id=?'))await db.run('UPDATE work_handoffs SET thread_revision=thread_revision+1 WHERE task_id=?',[published.taskId]);return rows;};
   try{await assert.rejects(graph.collaboration.get({taskId:published.taskId},operator),/changed while reading/);}finally{db.all=originalAll;}
   thread=await call(developer,'work_thread_get',{taskId:published.taskId});
-  const parallel=await Promise.all([developer,await connect(url,'suki')].map((c,index)=>c.callTool({name:'work_task_claim',arguments:{taskId:published.taskId,eventId:'claim-'+index,agentId:'spoofed-agent',expectedRevision:thread.task.revision}})));
+  const parallel=await Promise.all([developer,await connect('suki')].map((c,index)=>c.callTool({name:'work_task_claim',arguments:{taskId:published.taskId,eventId:'claim-'+index,agentId:'spoofed-agent',expectedRevision:thread.task.revision}})));
   assert.equal(parallel.filter(r=>!r.isError).length,1);const winner=parallel.findIndex(r=>!r.isError);const claim=decode(parallel[winner]);assert.equal(claim.task.assignee,'suki');assert.equal((await call(developer,'work_task_claim',{taskId:published.taskId,eventId:'claim-'+winner,agentId:'spoofed-agent',expectedRevision:thread.task.revision})).leaseToken,claim.leaseToken,'lost claim response recovers the same private lease receipt');
   await call(developer,'work_task_renew',{taskId:published.taskId,agentId:'suki001',leaseToken:claim.leaseToken});
   assert(!(JSON.stringify(await call(helper,'work_thread_get',{taskId:published.taskId}))).includes(claim.leaseToken));
@@ -92,9 +83,9 @@ try{
   assert.equal((await db.get('SELECT count(*) n FROM nodes')).n,1,'collaboration does not vectorize or become memory');
   await graph.collaboration.configure({...workspace,expectedRevision:1,members:workspace.members.filter(m=>m.principal!=='helper').map(m=>({...m,roles:[...m.roles]}))},operator);
   await denied(helper,'work_thread_get',{taskId:published.taskId});assert.equal((await call(helper,'work_inbox')).items.length,0);
-  await Promise.all(clients.splice(0).map(c=>c.close()));await closeLibraryServices();await graph.close();
-  graph=new GraphMemory('.',{dbPath});await graph.init();const restartUrl=await start();const resumed=await connect(restartUrl,'suki');
+  await clients.close();await graph.close();
+  graph=new GraphMemory('.',{dbPath});await graph.init();const resumed=await connect('suki');
   assert.equal((await call(resumed,'work_thread_get',{taskId:published.taskId})).task.status,'completed');assert((await call(resumed,'work_inbox')).items.some((v:any)=>v.kind==='completed'));
-  assert.equal((await call(await connect(restartUrl,'suki001'),'work_handoff',input)).taskId,published.taskId,'response loss/restart keeps original receipt');
+  assert.equal((await call(await connect('suki001'),'work_handoff',input)).taskId,published.taskId,'response loss/restart keeps original receipt');
   console.log('PASS collaboration: authenticated identities/roles; atomic rollback/idempotency; complete versioned evidence; inbox cursors and old ack; account isolation; exclusive leases and reviewer acceptance; revocation/restart; no graph-memory pollution');
-}finally{await Promise.allSettled(clients.map(c=>c.close()));await closeLibraryServices();await graph.close();embedding.generateEmbedding=original;await fs.rm(dir,{recursive:true,force:true});}
+}finally{await clients.close();await graph.close();embedding.generateEmbedding=original;await fs.rm(dir,{recursive:true,force:true});}

@@ -1,4 +1,4 @@
-/** Installed-style CLI, signed REST workbench and native host use the same ACLs. */
+/** Installed-style CLI, signed REST workbench and scoped MCP use the same ACLs. */
 import { testWeb } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -8,7 +8,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {HostSessionService} from '../src/integrations/host-session.js';
+import {libraryMcp} from './helpers/scoped-library-mcp.js';
 import {signContextToken} from '../src/core/trust.js';
 const exec=promisify(execFile),dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-collab-workbench-'));
 const root=fileURLToPath(new URL('../',import.meta.url)),dbPath=path.join(dir,'memory.db'),config=path.join(dir,'accounts.json');
@@ -37,18 +37,19 @@ try{
   const thread=await post('thread',{taskId:handoff.taskId},'developer-account');assert.equal(thread.creator,'reporter-account');assert.deepEqual(thread.report,report);
   assert.equal((await request('/api/work/thread',{taskId:handoff.taskId},'unrelated')).status,403);
   graph=new GraphMemory('.',{dbPath});await graph.init();
-  const native=new HostSessionService(graph,[{kind:'personal',id:'developer-account'}],'developer-account');
-  const inbox=await native.call('native-session','work_inbox') as any;assert(inbox.items.some((v:any)=>v.taskId===handoff.taskId));
-  const brief=await native.call('native-session','memory_brief',{task:'Check a fixture issue'}) as any;assert.equal(brief.collaboration.principal,'developer-account');assert(brief.collaboration.updates.some((v:any)=>v.taskId===handoff.taskId));
-  const claim=await native.call('native-session','work_task_claim',{taskId:handoff.taskId,eventId:'native-claim',agentId:'reporter-account',expectedRevision:thread.task.revision}) as any;assert.equal(claim.task.assignee,'developer-account');
-  const renewed=await native.call('native-session','work_task_renew',{taskId:handoff.taskId,agentId:'fake',leaseToken:claim.leaseToken}) as any;assert.equal(renewed.revision,claim.task.revision);
+  await using developer=await libraryMcp(graph,'developer-account','developer-session');
+  const inbox=await developer.call('work_inbox') as any;assert(inbox.items.some((v:any)=>v.taskId===handoff.taskId));
+  const brief=await developer.call('memory_brief',{task:'Check a fixture issue'}) as any;assert.equal(brief.collaboration.principal,'developer-account');assert(brief.collaboration.updates.some((v:any)=>v.taskId===handoff.taskId));
+  const claim=await developer.call('work_task_claim',{taskId:handoff.taskId,eventId:'native-claim',agentId:'reporter-account',expectedRevision:thread.task.revision}) as any;assert.equal(claim.task.assignee,'developer-account');
+  const renewed=await developer.call('work_task_renew',{taskId:handoff.taskId,agentId:'fake',leaseToken:claim.leaseToken}) as any;assert.equal(renewed.revision,claim.task.revision);
   const iteration=await post('iteration/submit',{taskId:handoff.taskId,eventId:'rest-iteration',expectedRevision:claim.task.revision,leaseToken:claim.leaseToken,codeVersion:'fixture-rest-sha',artifactRef:'fixture://commit/rest',summary:'REST fixture correction',resultRefs:['fixture://diff/rest']},'developer-account');
   const waiting=post('wait',{taskId:handoff.taskId,roundId:iteration.roundId,codeVersion:iteration.codeVersion,afterSeq:iteration.seq,until:'verification_result',waitMs:3000},'developer-account');
   const waitDeadline=Date.now()+3000;while(!(await graph.collaboration.activity({}, {v:1,principal:'operator',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER})).tasks[0].waits.length){assert(Date.now()<waitDeadline);await new Promise(r=>setTimeout(r,15));}
   const projection=await post('activity',{},'reporter-account');assert.equal(projection.tasks[0].currentIteration.codeVersion,iteration.codeVersion);assert.equal(projection.tasks[0].waits[0].principal,'developer-account');
   await post('verification/report',{taskId:handoff.taskId,roundId:iteration.roundId,codeVersion:iteration.codeVersion,expectedRevision:iteration.taskRevision,eventId:'rest-verified',verdict:'passed',summary:'Fixture REST cases pass',evidence:[{label:'Fixture output',content:'Fixture REST assertion passed'}]},'reporter-account');
   assert.equal((await waiting).iteration.state,'passed');
-  const reader=new HostSessionService(graph,[{kind:'personal',id:'unrelated'}],'unrelated');await assert.rejects(reader.call('another-session','work_thread_get',{taskId:handoff.taskId}));
+  await using reader=await libraryMcp(graph,'unrelated','another-session');
+  await assert.rejects(reader.call('work_thread_get',{taskId:handoff.taskId}));
   const log=await graph.actionLogPage({context:{domains:[{kind:'team',id:'developers'}]}});assert(!log.log.some((e:any)=>e.action.startsWith('collaboration_')),'memory-domain grants do not leak workspace audit metadata');
-  console.log('PASS collaboration CLI/workbench/native: registered members; signed account identity; anonymous/spoofed access rejected; complete report; task-start inbox hints; no legacy ACL bypass or scoped-log leakage');
+  console.log('PASS collaboration CLI/workbench/scoped MCP: registered members; signed account identity; anonymous/spoofed access rejected; complete report; task-start inbox hints; no legacy ACL bypass or scoped-log leakage');
 }finally{await graph?.close();await fs.rm(dir,{recursive:true,force:true});}

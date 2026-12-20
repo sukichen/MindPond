@@ -4,14 +4,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
-import readline from 'node:readline';
-import {fileURLToPath} from 'node:url';
-import {Client} from '@modelcontextprotocol/sdk/client/index.js';
-import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import {LATEST_PROTOCOL_VERSION} from '@modelcontextprotocol/sdk/types.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {HostSessionService} from '../src/integrations/host-session.js';
-import {scopedLibraryMcp} from './helpers/scoped-library-mcp.js';
+import {call,denied as deny,GrantedClients} from './helpers/scoped-library-mcp.js';
 import {issueNetworkGrant,readNetworkConfiguration} from '../src/integrations/network-config.js';
 import type {ProblemReport} from '../src/core/collaboration.js';
 const temp=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-loop-'));
@@ -20,25 +14,18 @@ const operator={v:1 as const,principal:'operator',operator:true,issuedAt:0,expir
 const actor=(principal:string)=>({...operator,principal,operator:false});
 const report:ProblemReport={summary:'Fixture code/verification loop',project:'fixture',version:'baseline',environment:'Synthetic test only',expected:'Fixture tests pass',actual:'One failing assertion',reproduction:['Run fixture test'],evidence:[{label:'Baseline',content:'Fixture assertion fails'}],attempts:[],unknowns:[],acceptance:['Fixture test passes']};
 let graph=new GraphMemory('.',{dbPath}),peer:GraphMemory|undefined;
-const libraryServices:Array<Awaited<ReturnType<typeof scopedLibraryMcp>>['service']>=[];
-async function closeLibraryServices(){const all=libraryServices.splice(0);for(const s of all)s.beginShutdown();await Promise.all(all.map(s=>s.close()));}
 let worker:ReturnType<typeof spawn>|undefined;
-const clients:Client[]=[],tokens=new Map<string,string>();
-const transports=new Map<string,StreamableHTTPClientTransport>();
-const decode=(r:any)=>JSON.parse(r.content.find((c:any)=>c.type==='text').text);
-const call=async(c:Client,name:string,args:Record<string,unknown>={})=>{const r=await c.callTool({name,arguments:args});assert(!r.isError,JSON.stringify(r));return decode(r);};
-const deny=async(c:Client,name:string,args:Record<string,unknown>)=>{const r=await c.callTool({name,arguments:args});assert(r.isError,`${name} unexpectedly succeeded`);return decode(r);};
+const clients=new GrantedClients(configFile);
+const connect=(principal:string)=>clients.connect(graph,principal);
 async function ready(predicate:()=>Promise<boolean>){const deadline=Date.now()+5000;while(!await predicate()){assert(Date.now()<deadline,'wait did not become active');await new Promise(r=>setTimeout(r,15));}}
-async function start(){return new URL('http://library-fixture.invalid');}
-async function connect(_url:URL,principal:string){const {client,service}=await scopedLibraryMcp(graph,configFile,principal,tokens.get(principal)!);clients.push(client);libraryServices.push(service);return client;}
 try{
   for(const principal of ['writer','verifier','outsider']){
-    const tokenFile=path.join(temp,principal+'.token');await issueNetworkGrant({configFile,tokenFile,principal,personalId:'shared-personal',toolProfile:'work'});tokens.set(principal,(await fs.readFile(tokenFile,'utf8')).trim());
+    const tokenFile=path.join(temp,principal+'.token');await issueNetworkGrant({configFile,tokenFile,principal,personalId:'shared-personal',toolProfile:'work'});clients.tokens.set(principal,(await fs.readFile(tokenFile,'utf8')).trim());
   }
   await graph.init();
   const workspace={id:'loop-project',teamId:'fixture-team',title:'Fixture loop',expectedRevision:0,members:[{principal:'writer',roles:['reporter','worker'] as Array<'reporter'|'worker'>},{principal:'verifier',roles:['reviewer'] as Array<'reviewer'>}]};
   await graph.collaboration.configure(workspace,operator);
-  const url=await start(),writer=await connect(url,'writer'),verifier=await connect(url,'verifier'),outsider=await connect(url,'outsider');
+  const writer=await connect('writer'),verifier=await connect('verifier'),outsider=await connect('outsider');
   assert((await writer.listTools()).tools.some(t=>t.name==='work_wait'));
   const idle=call(verifier,'work_wait',{until:'inbox_update',waitMs:3000});
   await ready(async()=>!!(await graph.collaboration.activity({},operator)).incomingWaits.length);
@@ -113,13 +100,12 @@ try{
   assert((await revoked).isError,'revocation is checked during outstanding wait');
   await fs.writeFile(configFile,JSON.stringify(config));
   console.log('PASS outstanding bearer revocation');
-  const native=new HostSessionService(graph,[{kind:'personal',id:'shared-personal'}],'writer');
-  assert.equal((await native.call('fixture-native','work_wait',{until:'inbox_update',afterSeq:1e9,waitMs:100}) as any).status,'timeout');
-  console.log('PASS native service wait');
+  assert.equal((await call(verifier,'work_wait',{until:'inbox_update',afterSeq:1e9,waitMs:100})).status,'timeout');
+  console.log('PASS MCP inbox timeout after a revoked grant was restored');
   const duringShutdown=call(writer,'work_wait',{until:'inbox_update',afterSeq:1e9,waitMs:5000});
   await ready(async()=>!!(await graph.collaboration.activity({},operator)).incomingWaits.some(w=>w.principal==='writer'));
-  for(const service of libraryServices)service.beginShutdown();assert.equal((await duringShutdown).status,'cancelled');await closeLibraryServices();
-  await Promise.all(clients.splice(0).map(c=>c.close()));await peer.close();peer=undefined;await graph.close();
+  clients.beginShutdown();assert.equal((await duringShutdown).status,'cancelled');await clients.close();
+  await peer.close();peer=undefined;await graph.close();
   graph=new GraphMemory('.',{dbPath});await graph.init();
   assert.equal((await graph.collaboration.wait({...waitInput,roundId:second.roundId,codeVersion:second.codeVersion,afterSeq:second.seq},actor('writer')) as any).iteration.state,'passed','restart preserves exact current-round result');
   assert.equal((await graph.collaboration.wait(waitInput,actor('writer')) as any).status,'superseded','old-round replies cannot drive a newer iteration after restart');
@@ -132,5 +118,5 @@ try{
   await ready(async()=>!!(await graph.collaboration.activity({},operator)).incomingWaits.length);await graph.close();assert.equal((await stopping).status,'cancelled');
   console.log('PASS collaboration wait: real MCP two-round loop; exact version/role/receipt guards; no DB lock while waiting; timeout/read separation; independent-connection fallback; evidence/history/restart; invalidation/budget; caps/cancellation/revocation/library/shutdown');
 }finally{
-  worker?.kill('SIGTERM');await Promise.allSettled(clients.map(c=>c.close()));await closeLibraryServices();await peer?.close();await graph.close();await fs.rm(temp,{recursive:true,force:true});
+  worker?.kill('SIGTERM');await clients.close();await peer?.close();await graph.close();await fs.rm(temp,{recursive:true,force:true});
 }
