@@ -11,20 +11,20 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
 import {getEmbeddingService} from '../src/core/embedding.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {officeWorkbench} from '../src/integrations/office-workbench.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-office-resources-')),file=path.join(dir,'fixture.db');
 const graph=new GraphMemory('.',{dbPath:file}),admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const token=randomBytes(32).toString('base64url'),embedding=getEmbeddingService(),generate=embedding.generateEmbedding;
 embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];
-let listener:any,network:ReturnType<typeof createNetworkMcpApp>|undefined,workbench:ReturnType<typeof officeWorkbench>|undefined,reopened:GraphMemory|undefined;const clients:Client[]=[];
+let network: TestGateway | undefined,workbench:ReturnType<typeof officeWorkbench>|undefined,reopened:GraphMemory|undefined;const clients:Client[]=[];
 try{
  await graph.init();const db=(graph as any).db;
  await graph.offices.configureAgent({id:'fixture-host',principal:'human',name:'Fixture Codex',host:'codex',state:'active',expectedRevision:0},admin);
- const hosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{allowedHosts:hosts,maxPerAccount:20,configuration:async()=>({version:2,grants:[{principal:'human',agentId:'fixture-host',credentialId:'fixture-host',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}]})});
- workbench=officeWorkbench(graph,{apiKey:'',operatorKey:'fixture-control',contextSecret:''});const app=express();app.use('/api/office-admin',express.json({limit:'1mb'}),workbench);app.use(network.app);
- listener=app.listen(0,'127.0.0.1');await new Promise<void>(r=>listener.once('listening',r));const base='http://127.0.0.1:'+listener.address().port;hosts.push(new URL(base).host);
+ workbench=officeWorkbench(graph,{apiKey:'',operatorKey:'fixture-control',contextSecret:''});const app=express();app.use('/api/office-admin',express.json({limit:'1mb'}),workbench);
+ network = await testGateway(graph,{maxPerAccount:20,configuration:async()=>({version:2,grants:[{principal:'human',agentId:'fixture-host',credentialId:'fixture-host',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}]})}, app);
+ const {base} = network;
  const client=new Client({name:'fixture-office',version:'1'});clients.push(client);await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
  const raw=(name:string,args:any={},chat='a')=>client.callTool({name,arguments:args,_meta:{threadId:chat}});
  const call=async(name:string,args:any={},chat='a')=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
@@ -185,4 +185,4 @@ try{
  console.log('PASS leaving/deleting an office preserves private role scripts and editing access; switching chats preserves the same role-owned library');
  const deleting=(await graph.roles.registry(admin)).roles.find((r:any)=>r.id===roleNow.id)!;await graph.roles.deleteRole({roleId:roleNow.id,expectedRevision:deleting.revision},admin);assert.equal((await db.get('SELECT COUNT(*) n FROM office_scripts WHERE role_id=?',[roleNow.id])).n,0);assert.deepEqual(await db.all('PRAGMA foreign_key_check'),[]);
  console.log('PASS revocation, expiry cleanup, restart, scoped deletion cascades, independent memory retention and SQLite integrity');
-}finally{for(const c of clients)await c.close();(workbench as any)?.closeObservers?.();await network?.close();if(listener)await new Promise<void>(r=>listener.close(r));await reopened?.close();await graph.close();embedding.generateEmbedding=generate;await fs.rm(dir,{recursive:true,force:true});}
+}finally{for(const c of clients)await c.close();(workbench as any)?.closeObservers?.();await network?.close();await reopened?.close();await graph.close();embedding.generateEmbedding=generate;await fs.rm(dir,{recursive:true,force:true});}

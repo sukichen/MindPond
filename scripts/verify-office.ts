@@ -8,7 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { GraphMemory } from '../src/core/graph-memory.js';
 import { getEmbeddingService } from '../src/core/embedding.js';
-import { createNetworkMcpApp } from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import { issueNetworkGrant, readNetworkConfiguration } from '../src/integrations/network-config.js';
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-office-')),
   configFile = path.join(dir, 'accounts.json');
@@ -23,8 +23,7 @@ const admin = {
   issuedAt: 0,
   expiresAt: Number.MAX_SAFE_INTEGER
 };
-let network: ReturnType<typeof createNetworkMcpApp> | undefined,
-  listener: import('node:http').Server | undefined;
+let network: TestGateway | undefined;
 const clients: Client[] = [],
   tokens: Record<string, string> = {};
 const decode = (r: any) => JSON.parse(r.content.find((c: any) => c.type === 'text').text);
@@ -73,17 +72,11 @@ try {
     ]
   };
   await graph.offices.configureOffice(office, admin);
-  const hosts: string[] = ['127.0.0.1:7904'];
-  network = createNetworkMcpApp(graph, {
+  network = await testGateway(graph, {
     configuration: () => readNetworkConfiguration(configFile),
-    allowedHosts: hosts,
     maxPerAccount: 16
   });
-  hosts.push('127.0.0.1:7904');
-  listener = network.app.listen(0, '127.0.0.1');
-  await new Promise<void>((r) => listener!.once('listening', r));
-  const port = (listener.address() as any).port;
-  hosts.push('127.0.0.1:' + port);
+  const {port} = network;
   const connect = async (id: string) => {
     const c = new Client({ name: id, version: 'test' });
     clients.push(c);
@@ -495,7 +488,7 @@ try {
   );
 } finally {
   await Promise.allSettled(clients.map((c) => c.close()));
-  await network?.close(listener);
+  await network?.close();
   await graph.close();
   embedding.generateEmbedding = generate;
   await fs.rm(dir, { recursive: true, force: true });

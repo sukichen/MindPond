@@ -12,7 +12,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { GraphMemory } from '../src/core/graph-memory.js';
 import { getEmbeddingService } from '../src/core/embedding.js';
-import { createNetworkMcpApp } from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import { officeWorkbench } from '../src/integrations/office-workbench.js';
 import { issueNetworkGrant, readNetworkConfiguration } from '../src/integrations/network-config.js';
 import { prepareRoleClientBundle, roleClientLaunch } from '../src/integrations/role-client-bundle.js';
@@ -21,7 +21,7 @@ const configFile = path.join(dir, 'accounts.json'), graph = new GraphMemory('.',
 const emb = getEmbeddingService(), original = emb.generateEmbedding;
 emb.generateEmbedding = async () => [1, ...Array(383).fill(0)];
 const clients: Client[] = [], servers: import('node:http').Server[] = [];
-let network: ReturnType<typeof createNetworkMcpApp> | undefined;
+let network: TestGateway | undefined;
 const decode = (r: any) => JSON.parse(r.content.find((x: any) => x.type === 'text').text);
 const admin = { v: 1 as const, principal: 'operator', operator: true, issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
 async function probeCodexSkill(binary:string,directory:string) {
@@ -63,11 +63,8 @@ try {
     await issueNetworkGrant({ configFile, tokenFile, principal, agentId: id, toolProfile:'full' });
     tokens[id] = (await fs.readFile(tokenFile, 'utf8')).trim();
   }
-  const allowedHosts: string[] = ['127.0.0.1'];
-  network = createNetworkMcpApp(graph, { configuration: () => readNetworkConfiguration(configFile), allowedHosts, maxPerAccount: 12 });
-  const server = network.app.listen(0, '127.0.0.1');servers.push(server);
-  await new Promise<void>(r => server.once('listening', r));
-  const port = (server.address() as any).port;allowedHosts.push(`127.0.0.1:${port}`);
+  network = await testGateway(graph, { configuration: () => readNetworkConfiguration(configFile), maxPerAccount: 12 });
+  const {port} = network;
   const url = new URL(`http://127.0.0.1:${port}/mcp`);
   const connect = async (connector: string, session?: string) => {
     const c = new Client({ name: 'synthetic-' + connector, version: '1' });clients.push(c);
@@ -192,7 +189,7 @@ try {
   console.log('PASS role workflow: authenticated HTTP session labels, browser approval, distinct/reconnected/native contexts, implicit profile refresh, pending/processing/archived feedback semantics, directional contacts, role office binding/fencing, audited no-secret bundles. Native CLI model behavior NOT_RUN.');
 } finally {
   await Promise.allSettled(clients.map(c => c.close()));
-  if (network) await network.close();
+  await network?.close();
   await Promise.all(servers.map(s => new Promise<void>(r => s.close(() => r()))));
   await graph.close();emb.generateEmbedding = original;
   await fs.rm(dir, { recursive: true, force: true });

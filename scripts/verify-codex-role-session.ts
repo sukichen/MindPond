@@ -8,14 +8,14 @@ import os from 'node:os';
 import {spawn,type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 const binary=process.env.MINDPOND_TEST_CODEX_BIN;
 if(!binary)throw Error('Set MINDPOND_TEST_CODEX_BIN to an installed Codex executable');
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-codex-roles-'));
 const graph=new GraphMemory('.',{dbPath:path.join(dir,'fixture.db')});
 const token='fixture-codex-host-'.repeat(3).slice(0,43),admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
-let network:any,listener:any,child:ChildProcessWithoutNullStreams|undefined,logs='',sequence=0;
+let network: TestGateway | undefined,child:ChildProcessWithoutNullStreams|undefined,logs='',sequence=0;
 const pending=new Map<number,{resolve:(v:any)=>void,reject:(e:Error)=>void,timer:ReturnType<typeof setTimeout>}>();
 async function stop(){
   if(!child)return;const old=child;child=undefined;
@@ -47,8 +47,8 @@ async function tool(threadId:string,server:string,name:string,args:any={}){
 }
 try{
   await graph.init();await graph.offices.configureAgent({id:'codex-fixture',principal:'human',name:'Codex fixture',host:'codex',state:'active',expectedRevision:0},admin);
-  const hosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{allowedHosts:hosts,maxPerAccount:32,configuration:async()=>({version:2,grants:[{principal:'human',agentId:'codex-fixture',credentialId:'fixture',tokenHash:tokenDigest(token),domains:[{kind:'personal',id:'default'}],toolProfile:'office'}]})});
-  listener=network.app.listen(0,'127.0.0.1');await new Promise<void>(r=>listener.once('listening',r));const port=listener.address().port;hosts.push('127.0.0.1:'+port);
+  network = await testGateway(graph,{maxPerAccount:32,configuration:async()=>({version:2,grants:[{principal:'human',agentId:'codex-fixture',credentialId:'fixture',tokenHash:tokenDigest(token),domains:[{kind:'personal',id:'default'}],toolProfile:'office'}]})});
+  const {port} = network;
   const config=['mindpond_office','mindpond_memory'].map((name,i)=>`[mcp_servers.${name}]\nurl = "http://127.0.0.1:${port}/${i?'memory/mcp':'mcp'}"\nbearer_token_env_var = "MINDPOND_FIXTURE_CODEX_TOKEN"\nhttp_headers = { "X-MindPond-Session" = "old-shared-installation" }\ntool_timeout_sec = 60\n`).join('\n')+`\n[mcp_servers.mindpond_local]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(path.resolve('dist/mcp.js'))}]\ntool_timeout_sec = 90\n[mcp_servers.mindpond_local.env]\nMEMORY_DB_PATH = ${JSON.stringify(path.join(dir,'fixture.db'))}\nMINDPOND_TOOL_PROFILE = \"full\"\nMEMORY_TRUST_OPERATOR = \"1\"\n`;
   const isolatedProvider=`model = "fixture-no-inference"\nmodel_provider = "fixture"\n[model_providers.fixture]\nname = "Disabled inference fixture"\nbase_url = "http://127.0.0.1:${port}/disabled-model"\nwire_api = "responses"\nrequires_openai_auth = false\n`;
   await fs.writeFile(path.join(dir,'config.toml'),isolatedProvider+'\n'+config,{mode:0o600});await start();
@@ -70,4 +70,4 @@ try{
   assert.equal((await tool(threads[0],'mindpond_memory','memory_get',{nodeId:saved.id})).content,'Fictional Codex A private knowledge');
   console.log('PASS installed Codex: two real threads over one configuration, native per-call threadId beats old header, separate Office/Memory and local stdio identities, local-save attribution, private knowledge fencing and real MCP reload; no model inference');
 }catch(error){console.error('Codex fixture diagnostics:',logs.replaceAll(token,'[fixture credential]'));throw error;}
-finally{await stop();await network?.close();if(listener)await new Promise<void>(r=>listener.close(r));await graph.close();await fs.rm(dir,{recursive:true,force:true});}
+finally{await stop();await network?.close();await graph.close();await fs.rm(dir,{recursive:true,force:true});}

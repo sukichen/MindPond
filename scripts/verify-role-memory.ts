@@ -8,7 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { GraphMemory } from '../src/core/graph-memory.js';
-import { createNetworkMcpApp } from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import { tokenDigest } from '../src/integrations/network-config.js';
 import { createOwnerMemoryServer } from '../src/role-memory-service.js';
 import { verifiedHostCall,renderReminderPlugin,renderOpenCodeSessionPlugin } from '../src/integrations/host-correlation.js';
@@ -19,21 +19,13 @@ const graph = new GraphMemory('.', { clock:()=>Date.now()+offset, dbPath: path.j
 const admin = { v: 1 as const, principal: 'human', operator: true, issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
 const hostToken = 'fixture-host-'.repeat(5).slice(0, 43);
 const clients: Client[] = [];
-let server: any, network: any, userService: any;
+let network: TestGateway | undefined, userService: any;
 try {
     await graph.init();
     await graph.offices.configureAgent({ id: 'host', principal: 'human', name: 'Fixture OpenCode', host: 'opencode', state: 'active', expectedRevision: 0 }, admin);
     const grant = { principal: 'human', agentId: 'host', credentialId: 'fixture', tokenHash: tokenDigest(hostToken), domains: [{ kind: 'personal' as const, id: 'default' }], toolProfile: 'work' as const };
-    network = createNetworkMcpApp(graph, { configuration: async () => ({ version: 2, grants: [grant] }), allowedHosts: ['127.0.0.1'], maxPerAccount: 32, idleMs: 100 });
-    // Listen before pinning the exact Host header.
-    server = network.app.listen(0, '127.0.0.1');
-    await new Promise<void>(r => server.once('listening', r));
-    const port = server.address().port;
-    await network.close();
-    await new Promise<void>(r => server.close(r));
-    network = createNetworkMcpApp(graph, { configuration: async () => ({ version: 2, grants: [grant] }), allowedHosts: ['127.0.0.1:' + port], maxPerAccount: 32, idleMs: 300000 });
-    server = network.app.listen(port, '127.0.0.1');
-    await new Promise<void>(r => server.once('listening', r));
+    network = await testGateway(graph, { configuration: async () => ({ version: 2, grants: [grant] }), maxPerAccount: 32, idleMs: 300000 });
+    const {port} = network;
     async function connect(endpoint: string, token = hostToken, fixed = 'same-installation') {
         const client = new Client({ name: 'fixture', version: '1' });
         clients.push(client);
@@ -368,8 +360,6 @@ finally {
         await c.close().catch(() => { });
     await userService?.close();
     await network?.close();
-    if (server)
-        await new Promise<void>(r => server.close(r));
     await graph.close();
     await fs.rm(dir, { recursive: true, force: true });
 }

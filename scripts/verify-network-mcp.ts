@@ -8,20 +8,20 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {issueNetworkGrant,readNetworkConfiguration} from '../src/integrations/network-config.js';
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-network-role-')),configFile=path.join(dir,'accounts.json');
 const graph=new GraphMemory('.',{dbPath:path.join(dir,'fixture.db')}),clients:Client[]=[],tokens=new Map<string,string>();
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
-let network:any,listener:any;
+let network: TestGateway | undefined;
 try{
  await graph.init();
  for(const id of ['unbound-account','one','two']){
   const tokenFile=path.join(dir,id+'.token');await issueNetworkGrant({configFile,tokenFile,principal:id,...(id==='unbound-account'?{}:{agentId:id})});tokens.set(id,(await fs.readFile(tokenFile,'utf8')).trim());
   if(id!=='unbound-account')await graph.offices.configureAgent({id,principal:id,name:id,host:'codex',state:'active',expectedRevision:0},admin);
  }
- const allowedHosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{configuration:()=>readNetworkConfiguration(configFile),allowedHosts,maxPerAccount:12});
- listener=network.app.listen(0,'127.0.0.1');await new Promise<void>(r=>listener.once('listening',r));const base='http://127.0.0.1:'+listener.address().port;allowedHosts.push(new URL(base).host);
+ network = await testGateway(graph,{configuration:()=>readNetworkConfiguration(configFile),maxPerAccount:12});
+ const {base} = network;
  const connect=async(id:string,endpoint='/mcp',credential=tokens.get(id)!)=>{const c=new Client({name:'fixture',version:'1'});clients.push(c);await c.connect(new StreamableHTTPClientTransport(new URL(base+endpoint),{requestInit:{headers:{Authorization:'Bearer '+credential,'X-MindPond-Session':'same-installation'}}}));return c;};
  for(const endpoint of ['/mcp','/memory/mcp'])await assert.rejects(connect('unbound-account',endpoint),(e:any)=>e.code===403,'account-domain credentials cannot enter either role MCP endpoint');
  const call=async(c:Client,name:string,args:any={},threadId?:string)=>{const r:any=await c.callTool({name,arguments:args,...(threadId?{_meta:{threadId}}:{})});let data;try{data=JSON.parse(r.content[0].text);}catch{data={message:r.content[0].text};}return {r,data};};
@@ -47,4 +47,4 @@ try{
  tokens.set('one',(await fs.readFile(rotated,'utf8')).trim());const reconnected=await connect('one','/memory/mcp');assert.equal((await call(reconnected,'memory_get',{nodeId:saved.data.id},'chat')).data.owner.id,roles[0].roleId);
  assert.equal((await (graph as any).db.get("SELECT COUNT(*) n FROM nodes WHERE content='Must not save as a human'")).n,0);
  console.log('PASS public role-only HTTP/bridge: account-only and missing-native rejection, Office/Memory same binding, isolation, SDK/HTTP budgets, Origin/session guards, dedicated role credentials and hot rotation');
-}finally{await Promise.allSettled(clients.map(c=>c.close()));if(network)await network.close(listener);await graph.close();await fs.rm(dir,{recursive:true,force:true});}
+}finally{await Promise.allSettled(clients.map(c=>c.close()));await network?.close();await graph.close();await fs.rm(dir,{recursive:true,force:true});}

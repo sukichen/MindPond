@@ -15,7 +15,7 @@ import {OfficeArtifacts} from '../src/core/office-artifacts.js';
 import sqlite3 from 'sqlite3';
 import {open,type Database} from 'sqlite';
 import {roleRuntimeId} from '../src/core/roles.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {tokenDigest,type NetworkConfiguration} from '../src/integrations/network-config.js';
 import {signHostSession} from '../src/integrations/host-correlation.js';
 process.env.MINDPOND_ARTIFACT_MAX_FILE_BYTES=String(1024*1024);process.env.MINDPOND_ARTIFACT_MAX_TOTAL_BYTES=String(8*1024*1024);
@@ -24,7 +24,7 @@ let now=Date.now();const graph=new GraphMemory('.',{dbPath,clock:()=>now});
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const token=randomBytes(32).toString('base64url'),otherToken=randomBytes(32).toString('base64url');
 const configuration:NetworkConfiguration={version:2,grants:[{principal:'human',agentId:'host',credentialId:'host',tokenHash:tokenDigest(token),domains:[],toolProfile:'office'},{principal:'human',agentId:'generic',credentialId:'generic',tokenHash:tokenDigest(otherToken),domains:[],toolProfile:'office'}]};
-let network:ReturnType<typeof createNetworkMcpApp>|undefined,listener:any,reopened:GraphMemory|undefined;
+let network: TestGateway | undefined,reopened:GraphMemory|undefined;
 const clients:Client[]=[];
 const actor=(chat:string)=>({v:1 as const,principal:'human',agentId:'host',transport:'http-mcp' as const,runtimeId:roleRuntimeId('human','host','codex',chat),runtimeMode:'codex_metadata' as const,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER});
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -45,7 +45,8 @@ try{
  console.log('PASS concurrent migration: separate SQLite connections serialize schema checks and additions');
  await graph.init();const db=(graph as any).db;
  for(const id of ['host','generic'])await graph.offices.configureAgent({id,principal:'human',name:'Synthetic '+id,host:'generic-http-mcp',state:'active',expectedRevision:0},admin);
- const hosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{allowedHosts:hosts,maxPerAccount:3,configuration:async()=>configuration});listener=network.app.listen(0,'127.0.0.1');await new Promise<void>(r=>listener.once('listening',r));const base='http://127.0.0.1:'+listener.address().port;hosts.push(new URL(base).host);
+ network = await testGateway(graph,{maxPerAccount:3,configuration:async()=>configuration});
+ const {base} = network;
  const transport=new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}});const client=new Client({name:'synthetic-artifacts',version:'1'});clients.push(client);await client.connect(transport);
  const raw=(name:string,args:any={},chat='a')=>client.callTool({name,arguments:args,_meta:{threadId:chat}});
  const call=async(name:string,args:any={},chat='a')=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
@@ -199,7 +200,7 @@ try{
  const snapshot=await graph.officeCollaboration.operations({action:'backup'},admin);assert.equal(snapshot.artifactBytesIncluded,false);assert.match(snapshot.notice,/Artifact bytes.*not included/);
  console.log('PASS role portability and recovery notice: changing harness/session retains immutable artifacts, detached chats lose access and database snapshots explicitly exclude file bytes');
  const stalled=await prepare(Buffer.from('1234')),shutdown=begin(stalled.artifact.artifactId);void shutdown.response.catch(()=>{});shutdown.request.write('1');await waitFor(async()=>!!(await db.get('SELECT lease_id FROM office_artifacts WHERE id=?',[stalled.artifact.artifactId])).lease_id);
- for(const c of clients)await c.close();await Promise.race([network.close(listener),new Promise((_,reject)=>setTimeout(()=>reject(Error('Shutdown waited for a stalled body')),4000))]);network=undefined;listener=undefined;await graph.close();
+ for(const c of clients)await c.close();await Promise.race([network.close(),new Promise((_,reject)=>setTimeout(()=>reject(Error('Shutdown waited for a stalled body')),4000))]);network=undefined;await graph.close();
  reopened=new GraphMemory('.',{dbPath,clock:()=>now});await reopened.init();const restored=await reopened.artifacts.download(id,actor('a'));const chunks=[];for await(const chunk of restored.stream)chunks.push(chunk);assert.deepEqual(Buffer.concat(chunks),bytes);assert.equal((await reopened.artifacts.run({action:'get',artifactId:sharedId},actor('b'))).artifact.state,'deleted');
  console.log('PASS restart and shutdown: original bytes survive reopen; stalled transfers cancel and release leases without holding SQLite');
 
@@ -260,5 +261,5 @@ try{
  assert.equal((await reopened.artifacts.run({action:'get',artifactId:sharedId},actor('b'))).artifact.state,'deleted');
  console.log('PASS offline backup set: stopped-writer confirmation, complete catalog/hash verification, no overwrite, failed-copy cleanup and restored artifact ACL/bytes');
 
-}finally{for(const c of clients)await c.close().catch(()=>{});await network?.close(listener);await reopened?.close();await graph.close();await fs.rm(dir,{recursive:true,force:true});}
+}finally{for(const c of clients)await c.close().catch(()=>{});await network?.close();await reopened?.close();await graph.close();await fs.rm(dir,{recursive:true,force:true});}
 function Authorization(value:string){return {Authorization:'Bearer '+value};}

@@ -13,17 +13,18 @@ import {GraphMemory} from '../src/core/graph-memory.js';
 import {roleRuntimeId} from '../src/core/roles.js';
 import {DEFAULT_MEMORY_RULE} from '../src/core/office-rules.js';
 import {officeWorkbench} from '../src/integrations/office-workbench.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {tokenDigest,type NetworkConfiguration} from '../src/integrations/network-config.js';
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-rules-')),dbPath=path.join(dir,'fixture.db'),graph=new GraphMemory('.',{dbPath});
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const token=randomBytes(32).toString('base64url'),configuration:NetworkConfiguration={version:2,grants:[{principal:'human',agentId:'host',credentialId:'host',tokenHash:tokenDigest(token),domains:[],toolProfile:'office'}]};
 const actor=(chat='a')=>({v:1 as const,principal:'human',agentId:'host',transport:'http-mcp' as const,runtimeId:roleRuntimeId('human','host','codex',chat),runtimeMode:'codex_metadata' as const,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER});
-let network:ReturnType<typeof createNetworkMcpApp>|undefined,listener:any,web:any,peer:GraphMemory|undefined;const clients:Client[]=[];
+let network: TestGateway | undefined,web:any,peer:GraphMemory|undefined;const clients:Client[]=[];
 try{
  await graph.init();const db=(graph as any).db;
  await graph.offices.configureAgent({id:'host',principal:'human',name:'Synthetic host',host:'generic-http-mcp',state:'active',expectedRevision:0},admin);
- const allowedHosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{allowedHosts,configuration:async()=>configuration});listener=network.app.listen(0,'127.0.0.1');await new Promise<void>(r=>listener.once('listening',r));const base='http://127.0.0.1:'+listener.address().port;allowedHosts.push(new URL(base).host);
+ network = await testGateway(graph,{configuration:async()=>configuration});
+ const {base} = network;
  const client=new Client({name:'synthetic-office-rules',version:'1'});clients.push(client);await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
  const raw=(name:string,args:any={},chat='a')=>client.callTool({name,arguments:args,_meta:{threadId:chat}});
  const payload=(r:any)=>JSON.parse(r.content.find((c:any)=>c.type==='text').text);
@@ -152,4 +153,4 @@ try{
  const departing=await db.get('SELECT revision FROM character_roles WHERE id=?',[roles[0].roleId]);await graph.roles.deleteRole({roleId:roles[0].roleId,expectedRevision:departing.revision},admin);assert.equal((await db.get('SELECT COUNT(*) n FROM office_rule_delivery WHERE role_id=?',[roles[0].roleId])).n,0);assert.equal((await db.all('PRAGMA foreign_key_check')).length,0);
  console.log('PASS lifecycle: archived rules are read-only; office policies and per-role counters cascade without orphan records');
 
-}finally{await peer?.close();await Promise.allSettled(clients.map(c=>c.close()));if(network)await network.close(listener);if(web)await new Promise<void>(r=>web.close(()=>r()));await graph.close();await fs.rm(dir,{recursive:true,force:true});}
+}finally{await peer?.close();await Promise.allSettled(clients.map(c=>c.close()));await network?.close();if(web)await new Promise<void>(r=>web.close(()=>r()));await graph.close();await fs.rm(dir,{recursive:true,force:true});}

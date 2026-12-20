@@ -10,7 +10,7 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {DiscussionObservations} from '../src/core/office-discussion-observations.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {officeWorkbench} from '../src/integrations/office-workbench.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 import {MindPondError,toStructuredError,type MindPondErrorCode} from '../src/core/errors.js';
@@ -19,16 +19,15 @@ const priorMode=process.env.MINDPOND_EMBEDDING_MODE;process.env.MINDPOND_EMBEDDI
 const file=path.join(temp,'fixture.db'),graph=new GraphMemory('.',{dbPath:file});
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const token=randomBytes(32).toString('base64url'),clients:Client[]=[];
-let listener:any,network:ReturnType<typeof createNetworkMcpApp>|undefined,workbench:ReturnType<typeof officeWorkbench>|undefined;
+let network: TestGateway | undefined,workbench:ReturnType<typeof officeWorkbench>|undefined;
 const pause=(ms:number)=>new Promise<void>(r=>setTimeout(r,ms));
 try{
  await graph.init();const db=(graph as any).db;
  await graph.offices.configureAgent({id:'fixture',principal:'human',name:'Synthetic harness',host:'codex',state:'active',expectedRevision:0},admin);
- const hosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{allowedHosts:hosts,maxPerAccount:20,configuration:async()=>({version:2,grants:[{principal:'human',agentId:'fixture',credentialId:'fixture',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}]})});
  workbench=officeWorkbench(graph,{apiKey:'',operatorKey:'synthetic-control',contextSecret:''});
- const app=express();app.use('/api/office-admin',express.json(),workbench);app.use(network.app);
- listener=app.listen(0,'127.0.0.1');await new Promise<void>(r=>listener.once('listening',r));
- const base='http://127.0.0.1:'+listener.address().port;hosts.push(new URL(base).host);
+ const app=express();app.use('/api/office-admin',express.json(),workbench);
+ network = await testGateway(graph,{maxPerAccount:20,configuration:async()=>({version:2,grants:[{principal:'human',agentId:'fixture',credentialId:'fixture',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}]})}, app);
+ const {base} = network;
  const client=new Client({name:'synthetic-review',version:'1'});clients.push(client);
  await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
  let authorChat='a';
@@ -198,7 +197,7 @@ try{
  assert.deepEqual(await db.all('PRAGMA foreign_key_check'),[]);assert.equal((await db.get('PRAGMA quick_check')).quick_check,'ok');
  console.log('PASS restart/close cleanup, selected-draft retention/cancellation, SQLite integrity and corrective error contracts');
 }finally{
- for(const c of clients)await c.close();(workbench as any)?.closeObservers?.();await network?.close();if(listener)await new Promise<void>(r=>listener.close(r));await graph.close();
+ for(const c of clients)await c.close();(workbench as any)?.closeObservers?.();await network?.close();await graph.close();
  if(priorMode===undefined)delete process.env.MINDPOND_EMBEDDING_MODE;else process.env.MINDPOND_EMBEDDING_MODE=priorMode;
  await fs.rm(temp,{recursive:true,force:true});
 }

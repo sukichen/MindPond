@@ -8,22 +8,22 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {createOwnerMemoryServer} from '../src/role-memory-service.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 import {getEmbeddingService} from '../src/core/embedding.js';
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-session-memory-')),graph=new GraphMemory('.',{dbPath:path.join(dir,'fixture.db')});
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const clients:Client[]=[],local=createOwnerMemoryServer(graph),embedding=getEmbeddingService(),original=embedding.generateEmbedding;
-embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];let network:any,server:any;
+embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];let network: TestGateway | undefined;
 const call=async(c:Client,name:string,args:any={},chat='chat-a',source='codex')=>{const r:any=await c.callTool({name,arguments:args,_meta:{[source==='codex'?'threadId':'ai.opencode/sessionID']:chat}});return {r,data:JSON.parse(r.content[0].text)};};
 const ok=async(c:Client,name:string,args:any={},chat='chat-a',source='codex')=>{const {r,data}=await call(c,name,args,chat,source);assert(!r.isError,JSON.stringify(data));return data;};
 try{
  await graph.init();const db=(graph as any).db;
  await graph.offices.configureAgent({id:'host',principal:'human',name:'My development machine',host:'codex',state:'active',expectedRevision:0},admin);
- const token='a'.repeat(43),grant={principal:'human',agentId:'host',tokenHash:tokenDigest(token),domains:[{kind:'personal' as const,id:'default'}]};
- network=createNetworkMcpApp(graph,{configuration:async()=>({grants:[grant]}),allowedHosts:['127.0.0.1']});server=network.app.listen(0,'127.0.0.1');await new Promise<void>(r=>server.once('listening',r));const port=server.address().port;
- await network.close();await new Promise<void>(r=>server.close(r));network=createNetworkMcpApp(graph,{configuration:async()=>({grants:[grant]}),allowedHosts:['127.0.0.1:'+port]});server=network.app.listen(port,'127.0.0.1');await new Promise<void>(r=>server.once('listening',r));
+ const token='a'.repeat(43),grant={principal:'human',agentId:'host',toolProfile:'work' as const,tokenHash:tokenDigest(token),domains:[{kind:'personal' as const,id:'default'}]};
+ network = await testGateway(graph,{configuration:async()=>({version:2,grants:[grant]})});
+ const {port} = network;
  async function remote(endpoint:string){const c=new Client({name:'fixture',version:'1'});clients.push(c);await c.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:'+port+endpoint),{requestInit:{headers:{Authorization:'Bearer '+token}}}));return c;}
  const office=await remote('/mcp'),memory=await remote('/memory/mcp'),stdio=new Client({name:'local-fixture',version:'1'});clients.push(stdio);const [x,y]=InMemoryTransport.createLinkedPair();await Promise.all([local.server.connect(x),stdio.connect(y)]);
  const personal=await ok(memory,'memory_save',{content:'Shared keyword human production lesson',idempotencyKey:'human-save'},'human-chat');assert.deepEqual(personal.owner,{kind:'user',id:'default'});
@@ -93,4 +93,4 @@ try{
  assert.equal(denied.data.error.code,'scope_denied');
  assert(!(await graph.listNodes({operatorAll:true,limit:100})).nodes.some(n=>n.content===body));
  console.log('PASS identified unbound human all-owner read/search/write, in-place approval to role, private fencing, current-office move, human locked-memory edits, native chat locators, rejected/deleted request suppression without slots, real application deletion and human-to-role save fence');
-}finally{embedding.generateEmbedding=original;for(const c of clients)await c.close().catch(()=>{});await local.close();await network?.close();if(server)await new Promise<void>(r=>server.close(()=>r()));await graph.close();await fs.rm(dir,{recursive:true,force:true});}
+}finally{embedding.generateEmbedding=original;for(const c of clients)await c.close().catch(()=>{});await local.close();await network?.close();await graph.close();await fs.rm(dir,{recursive:true,force:true});}

@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { GraphMemory } from '../src/core/graph-memory.js';
 import { roleRuntimeId } from '../src/core/roles.js';
-import { createNetworkMcpApp } from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import { issueNetworkGrant, readNetworkConfiguration } from '../src/integrations/network-config.js';
 import { officeConnection } from '../src/integrations/office-connection.js';
 const { values } = parseArgs({ options: { client: { type: 'string', default: 'doctor' }, 'wait-ms': { type: 'string', default: '100' }, report: { type: 'string' } } });
@@ -16,7 +16,7 @@ if (!['doctor', 'codex', 'claude', 'opencode'].includes(values.client!) || ![100
     throw Error('Choose client doctor|codex|claude|opencode and wait-ms 100|300000');
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-native-host-')), graph = new GraphMemory('.', { dbPath: path.join(dir, 'fixture.db') });
 const admin = { v: 1 as const, principal: 'fixture-human', operator: true, issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
-let network: ReturnType<typeof createNetworkMcpApp> | undefined, server: ReturnType<ReturnType<typeof createNetworkMcpApp>['app']['listen']> | undefined;
+let network: TestGateway | undefined;
 try {
     await graph.init();
     await graph.offices.configureAgent({ id: 'fixture', principal: 'owner', name: 'Disposable transport test', host: values.client === 'doctor' ? 'generic-http-mcp' : values.client, state: 'active', expectedRevision: 0 }, admin);
@@ -24,12 +24,8 @@ try {
     await issueNetworkGrant({ configFile, tokenFile, principal: 'owner', agentId: 'fixture' });
     const label = 'native-' + values.client, actor = { v: 1 as const, principal: 'owner', agentId: 'fixture', transport: 'http-mcp' as const, runtimeId: roleRuntimeId('owner', 'fixture', 'header', label), issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
     const application: any = await graph.roles.application({ action: 'submit', name: 'Native transport fixture', introduction: 'Disposable test only', reason: 'Explicit long-call verification', key: 'apply' }, actor), approved = await approveRole(graph, application, admin);
-    const allowedHosts = ['127.0.0.1'];
-    network = createNetworkMcpApp(graph, { configuration: () => readNetworkConfiguration(configFile), allowedHosts });
-    server = network.app.listen(0, '127.0.0.1');
-    await new Promise<void>(r => server!.once('listening', r));
-    const port = (server.address() as any).port;
-    allowedHosts.push('127.0.0.1:' + port);
+    network = await testGateway(graph, { configuration: () => readNetworkConfiguration(configFile) });
+    const {port} = network;
     const url = `http://127.0.0.1:${port}/mcp`, env = { ...process.env, MINDPOND_FIXTURE_TOKEN: (await fs.readFile(tokenFile, 'utf8')).trim() };
     const prompt = `This is a user-authorized native MCP transport test in a disposable fictional database. Use only mindpond_fixture office_host. Your role is already approved and bound to this host session. Do not process inbox mail or save routine memories. Call office_host action=probe,waitMs=${waitMs},client=${values.client},toolTimeoutMs=360000. Wait for this exact call to return; then call office_host action=confirm with its probeId and clientRoundTripMs equal to the measuredWaitMs returned. Only after confirm succeeds reply VERIFIED. Do not end while the probe is pending.`;
     let command = values.client!, args: string[] = [];
@@ -72,8 +68,6 @@ try {
 }
 finally {
     await network?.close();
-    if (server)
-        await new Promise<void>(r => server!.close(() => r()));
     await graph.close();
     await fs.rm(dir, { recursive: true, force: true });
 }

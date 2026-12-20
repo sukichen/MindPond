@@ -9,7 +9,7 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {roleRuntimeId} from '../src/core/roles.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import express from 'express';
 import {officeWorkbench} from '../src/integrations/office-workbench.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
@@ -19,22 +19,18 @@ process.env.MINDPOND_EMBEDDING_MODE='text';
 const graph=new GraphMemory('.',{dbPath:path.join(dir,'fixture.db')});
 const human={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const token=randomBytes(32).toString('base64url');
-let network:ReturnType<typeof createNetworkMcpApp>|undefined,listener:any,client:Client|undefined,memory:Client|undefined;
+let network: TestGateway | undefined,client:Client|undefined,memory:Client|undefined;
 try{
   await graph.init();
   await graph.offices.configureAgent({id:'fixture',principal:'human',name:'Synthetic',host:'codex',state:'active',expectedRevision:0},human);
-  const hosts=['127.0.0.1'];
-  network=createNetworkMcpApp(graph,{allowedHosts:hosts,configuration:async()=>({version:2,grants:[
-    {principal:'human',agentId:'fixture',credentialId:'fixture',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}
-  ]})});
   const web=express();
   web.use(express.json());
   const admin=officeWorkbench(graph,{apiKey:'',operatorKey:'fixture-operator-key',contextSecret:''});
   web.use('/api/office-admin',admin);
-  web.use(network.app);
-  listener=web.listen(0,'127.0.0.1');
-  await new Promise<void>((resolve,reject)=>listener.once('listening',resolve).once('error',reject));
-  const base=new URL('http://127.0.0.1:'+listener.address().port);hosts.push(base.host);
+  network = await testGateway(graph,{configuration:async()=>({version:2,grants:[
+    {principal:'human',agentId:'fixture',credentialId:'fixture',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}
+  ]})}, web);
+  const base=new URL(network.base);
   client=new Client({name:'guided-task-fixture',version:'1'});
   await client.connect(new StreamableHTTPClientTransport(new URL('/mcp',base),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
   async function call(chat:string,name:string,args:Record<string,unknown>,errorCode?:string) {
@@ -1051,7 +1047,7 @@ try{
   console.log('PASS guided tasks: task wait and cursor, direct claim, progress recovery, structured blocking, review evidence access, meeting outcome and exact retry, authority revocation');
 }finally{
   await memory?.close();await client?.close();
-  if(listener?.listening)await network?.close(listener);
+  await network?.close();
   await graph.close();
   await fs.rm(dir,{recursive:true,force:true});
 }

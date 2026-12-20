@@ -10,7 +10,7 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 
 const directory=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-transitions-'));
@@ -18,12 +18,12 @@ const oldMode=process.env.MINDPOND_EMBEDDING_MODE;process.env.MINDPOND_EMBEDDING
 const graph=new GraphMemory('.',{dbPath:path.join(directory,'fixture.db')});
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const token=randomBytes(32).toString('base64url'),clients:Client[]=[];
-let network:ReturnType<typeof createNetworkMcpApp>|undefined,listener:any;
+let network: TestGateway | undefined;
 try{
  await graph.init();const db=(graph as any).db;
  await graph.offices.configureAgent({id:'host',principal:'human',name:'Synthetic host',host:'generic-http-mcp',state:'active',expectedRevision:0},admin);
- const hosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{allowedHosts:hosts,configuration:async()=>({version:2,grants:[{principal:'human',agentId:'host',credentialId:'host',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}]})});
- listener=network.app.listen(0,'127.0.0.1');await new Promise<void>(r=>listener.once('listening',r));const base='http://127.0.0.1:'+listener.address().port;hosts.push(new URL(base).host);
+ network = await testGateway(graph,{configuration:async()=>({version:2,grants:[{principal:'human',agentId:'host',credentialId:'host',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}]})});
+ const {base} = network;
  async function connect(endpoint:string){const client=new Client({name:'synthetic-transition',version:'1'});clients.push(client);await client.connect(new StreamableHTTPClientTransport(new URL(base+endpoint),{requestInit:{headers:{Authorization:'Bearer '+token}}}));return client;}
  const office=await connect('/mcp'),memory=await connect('/memory/mcp');
  const raw=(client:Client,name:string,args:any={},chat='worker')=>client.callTool({name,arguments:args,_meta:{threadId:chat}});
@@ -132,6 +132,6 @@ try{
  assert(await graph.getNodeById(selected.id));assert.deepEqual(await db.all('PRAGMA foreign_key_check'),[]);
  console.log('PASS chat handoff: pending role wait loses authority, the same role resumes private/current-office knowledge on the target, and identified unbound human access remains available');
 }finally{
- await Promise.allSettled(clients.map(c=>c.close()));await network?.close(listener);await graph.close();await fs.rm(directory,{recursive:true,force:true});
+ await Promise.allSettled(clients.map(c=>c.close()));await network?.close();await graph.close();await fs.rm(directory,{recursive:true,force:true});
  if(oldMode===undefined)delete process.env.MINDPOND_EMBEDDING_MODE;else process.env.MINDPOND_EMBEDDING_MODE=oldMode;
 }

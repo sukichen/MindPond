@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { GraphMemory } from '../src/core/graph-memory.js';
-import { createNetworkMcpApp } from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import { tokenDigest } from '../src/integrations/network-config.js';
 import { renderReminderPlugin,renderOpenCodeSessionPlugin, verifyHostSession } from '../src/integrations/host-correlation.js';
 if (!process.env.MINDPOND_TEST_OPENCODE_BIN)
@@ -22,7 +22,7 @@ await fs.chmod(dir, 0o700);
 const graph = new GraphMemory('.', { dbPath: path.join(dir, 'fixture.db') }), token = 'fixture-host-'.repeat(5).slice(0, 43);
 const admin = { v: 1 as const, principal: 'human', operator: true, issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
 let logs = '';
-let network: any, listener: any, child: ReturnType<typeof spawn> | undefined;
+let network: TestGateway | undefined, child: ReturnType<typeof spawn> | undefined;
 const clients: Client[] = [];
 const requests:string[]=[];
 const mock=createServer(async(req,res)=>{
@@ -39,12 +39,8 @@ const mock=createServer(async(req,res)=>{
 try {
     await graph.init();
     await graph.offices.configureAgent({ id: 'fixture', principal: 'human', name: 'Native fixture', host: 'opencode', state: 'active', expectedRevision: 0 }, admin);
-    const hosts = ['127.0.0.1'];
-    network = createNetworkMcpApp(graph, { allowedHosts: hosts, maxPerAccount: 32, configuration: async () => ({ version: 2, grants: [{ principal: 'human', agentId: 'fixture', credentialId: 'fixture', tokenHash: tokenDigest(token), domains: [{ kind: 'personal', id: 'default' }], toolProfile: 'work' }] }) });
-    listener = network.app.listen(0, '127.0.0.1');
-    await new Promise<void>(r => listener.once('listening', r));
-    const port = listener.address().port;
-    hosts.push('127.0.0.1:' + port);
+    network = await testGateway(graph, { maxPerAccount: 32, configuration: async () => ({ version: 2, grants: [{ principal: 'human', agentId: 'fixture', credentialId: 'fixture', tokenHash: tokenDigest(token), domains: [{ kind: 'personal', id: 'default' }], toolProfile: 'work' }] }) });
+    const {port} = network;
     const pluginDir = path.join(dir, '.opencode/plugins');
     await fs.mkdir(pluginDir, { recursive: true });
     const helper = path.join(dir, 'host-session.mjs');
@@ -163,8 +159,6 @@ finally {
     for (const c of clients)
         await c.close().catch(() => { });
     await network?.close();
-    if (listener)
-        await new Promise<void>(r => listener.close(r));
     await graph.close();
     await fs.rm(dir, { recursive: true, force: true });
 }

@@ -9,19 +9,19 @@ import {randomBytes} from 'node:crypto';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {officeWorkbench} from '../src/integrations/office-workbench.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-discussion-lifecycle-'));
 const graph=new GraphMemory('.',{dbPath:path.join(dir,'fixture.db')}),token=randomBytes(32).toString('base64url');
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
-let network:ReturnType<typeof createNetworkMcpApp>|undefined,server:any,client:Client|undefined;
+let network: TestGateway | undefined,client:Client|undefined;
 try{
  await graph.init();const db=(graph as any).db;
  await graph.offices.configureAgent({id:'host',principal:'human',name:'Synthetic host',host:'codex',state:'active',expectedRevision:0},admin);
- const hosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{allowedHosts:hosts,configuration:async()=>({version:2,grants:[{principal:'human',agentId:'host',credentialId:'host',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}]})});
- const app=express();app.use('/api/office-admin',express.json(),officeWorkbench(graph,{apiKey:'',operatorKey:'fixture-control',contextSecret:''}));app.use(network.app);
- server=app.listen(0,'127.0.0.1');await new Promise<void>(r=>server.once('listening',r));const base='http://127.0.0.1:'+server.address().port;hosts.push(new URL(base).host);
+ const app=express();app.use('/api/office-admin',express.json(),officeWorkbench(graph,{apiKey:'',operatorKey:'fixture-control',contextSecret:''}));
+ network = await testGateway(graph,{configuration:async()=>({version:2,grants:[{principal:'human',agentId:'host',credentialId:'host',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}]})}, app);
+ const {base} = network;
  client=new Client({name:'synthetic-lifecycle',version:'1'});await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
  const raw=(args:any,chat='a',name='office_discussion')=>client!.callTool({name,arguments:args,_meta:{threadId:chat}});
  const call=async(args:any,chat='a',name='office_discussion')=>{const r:any=await raw(args,chat,name);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
@@ -79,4 +79,4 @@ try{
  const closed=await fetch(base+'/api/office-admin/discussions',{method:'POST',headers:{'Content-Type':'application/json',Origin:base,Cookie:cookie},body:JSON.stringify({action:'close',id:second,expectedRevision:lastLock.revision})});assert.equal(closed.status,200);assert.equal((await closed.json() as any).closed,true);
  assert.deepEqual(await ids(),[]);assert.equal((await db.get('PRAGMA quick_check')).quick_check,'ok');assert.deepEqual(await db.all('PRAGMA foreign_key_check'),[]);
  console.log('PASS outside last-decline retention, explicit rejoin/final exit, human locked-room close and database integrity');
-}finally{await client?.close();await network?.close();if(server)await new Promise<void>(r=>server.close(r));await graph.close();await fs.rm(dir,{recursive:true,force:true});}
+}finally{await client?.close();await network?.close();await graph.close();await fs.rm(dir,{recursive:true,force:true});}

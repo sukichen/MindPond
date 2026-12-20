@@ -8,7 +8,7 @@ import express from 'express';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { GraphMemory } from '../src/core/graph-memory.js';
-import { createNetworkMcpApp } from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import { officeWorkbench } from '../src/integrations/office-workbench.js';
 import { issueNetworkGrant, readNetworkConfiguration } from '../src/integrations/network-config.js';
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-review-edges-'));
@@ -21,7 +21,7 @@ const admin = {
   expiresAt: Number.MAX_SAFE_INTEGER
 };
 const clients: any[] = [];
-let network: any, listener: any, web: any;
+let network: TestGateway | undefined, web: any;
 let key = 0;
 const result = (r: any) => JSON.parse(r.content.find((c: any) => c.type === 'text').text);
 const call = async (c: any, name: string, args: any = {}) => {
@@ -61,15 +61,11 @@ try {
     },
     admin
   );
-  const hosts: string[] = ['127.0.0.1:7904'];
-  network = createNetworkMcpApp(graph, {
+  network = await testGateway(graph, {
     configuration: () => readNetworkConfiguration(configFile),
-    allowedHosts: hosts,
     maxPerAccount: 16
   });
-  listener = network.app.listen(0, '127.0.0.1');
-  await new Promise((r) => listener.once('listening', r));
-  hosts.push('127.0.0.1:' + listener.address().port);
+  const {base: gatewayUrl} = network;
   const cs: any = {},
     sessions: any = {};
   for (const [id, seat] of [
@@ -81,7 +77,7 @@ try {
     clients.push(c);
     cs[id] = c;
     await c.connect(
-      new StreamableHTTPClientTransport(new URL(`http://${hosts[1]}/mcp`), {
+      new StreamableHTTPClientTransport(new URL(`${gatewayUrl}/mcp`), {
         requestInit: { headers: { Authorization: 'Bearer ' + tokens[id] } }
       })
     );
@@ -433,8 +429,7 @@ try {
   );
 } finally {
   for (const c of clients) await c.close().catch(() => {});
-  if (network) await network.close();
-  if (listener) await new Promise<void>((r) => listener.close(() => r()));
+  await network?.close();
   if (web) await new Promise<void>((r) => web.close(() => r()));
   await graph.close();
   await fs.rm(dir, { recursive: true, force: true });

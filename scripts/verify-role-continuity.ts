@@ -7,19 +7,19 @@ import path from 'node:path';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 import {signHostSession} from '../src/integrations/host-correlation.js';
 import {roleRuntimeId} from '../src/core/roles.js';
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-role-continuity-')),file=path.join(dir,'fixture.db');
 const graph=new GraphMemory('.',{dbPath:file}),admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const tokens={codex:('fixture-codex-'.repeat(4)).slice(0,43),opencode:('fixture-opencode-'.repeat(4)).slice(0,43)};
-const clients:Client[]=[];let listener:any,network:ReturnType<typeof createNetworkMcpApp>|undefined,reopened:GraphMemory|undefined;
+const clients:Client[]=[];let network: TestGateway | undefined,reopened:GraphMemory|undefined;
 try{
  await graph.init();const db=(graph as any).db;
  for(const host of ['codex','opencode'])await graph.offices.configureAgent({id:host,principal:'human',name:'Fictional '+host,host:host as 'codex'|'opencode',state:'active',expectedRevision:0},admin);
- const hosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{allowedHosts:hosts,configuration:async()=>({version:2,grants:Object.entries(tokens).map(([agentId,token])=>({principal:'human',agentId,credentialId:agentId,tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}))})});
- listener=network.app.listen(0,'127.0.0.1');await new Promise<void>(r=>listener.once('listening',r));const port=listener.address().port;hosts.push('127.0.0.1:'+port);
+ network = await testGateway(graph,{configuration:async()=>({version:2,grants:Object.entries(tokens).map(([agentId,token])=>({principal:'human',agentId,credentialId:agentId,tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}))})});
+ const {port} = network;
  const connect=async(host:keyof typeof tokens,memory=true)=>{const c=new Client({name:'fictional-'+host,version:'1'});clients.push(c);await c.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:'+port+(memory?'/memory/mcp':'/mcp')),{requestInit:{headers:{Authorization:'Bearer '+tokens[host]}}}));return c;};
  const memory=await connect('codex'),office=await connect('codex',false),target=await connect('opencode'),targetOffice=await connect('opencode',false);
  const raw=(name:string,args:any={},chat='worker',c=memory,host='codex')=>c.callTool({name,arguments:args,_meta:{[host==='codex'?'threadId':'ai.opencode/sessionID']:chat}});
@@ -224,4 +224,4 @@ try{
  assert(await graph.getNodeById(evidence.id),'Deleting working state must not delete independent canonical knowledge');
  assert.deepEqual(await db.all('PRAGMA foreign_key_check'),[]);
  console.log('PASS office source scoping, paused read-only state, deleted-office ID fences, human retained work, deletion preview and explicit role-deletion cascade');
-}finally{for(const c of clients)await c.close();await network?.close();if(listener)await new Promise<void>(r=>listener.close(r));await reopened?.close();await graph.close();await fs.rm(dir,{recursive:true,force:true});}
+}finally{for(const c of clients)await c.close();await network?.close();await reopened?.close();await graph.close();await fs.rm(dir,{recursive:true,force:true});}

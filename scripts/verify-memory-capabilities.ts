@@ -12,7 +12,7 @@ import {GraphMemory} from '../src/core/graph-memory.js';
 import {getEmbeddingService} from '../src/core/embedding.js';
 import {roleRuntimeId} from '../src/core/roles.js';
 import {createMemoryMcpServer} from '../src/mcp-service.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 import {MEMORY_CAPABILITY_CONTRACT} from '../src/core/memory-capability-contract.js';
 
@@ -21,7 +21,7 @@ const graph=new GraphMemory('.',{dbPath:path.join(dir,'fixture.db')});
 const embedding=getEmbeddingService(),originalEmbedding=embedding.generateEmbedding;
 embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
-const clients:Client[]=[];let http:any,network:any,library:any;
+const clients:Client[]=[];let network: TestGateway | undefined,library:any;
 try{
  await graph.init();await graph.offices.configureAgent({id:'host',principal:'human',name:'Fixture Codex',host:'codex',state:'active',expectedRevision:0},admin);
  const roles=[];
@@ -34,9 +34,8 @@ try{
  await graph.roles.configureOffice({id:'room',title:'Fixture room',state:'active',expectedRevision:0,seats},admin);
  const token=('fixture-'+ 'c'.repeat(40)).slice(0,43);
  const configuration=async()=>({version:2 as const,grants:[{principal:'human',agentId:'host',credentialId:'fixture',tokenHash:tokenDigest(token),domains:[{kind:'personal' as const,id:'default'}],toolProfile:'work' as const}]});
- network=createNetworkMcpApp(graph,{configuration,allowedHosts:['127.0.0.1']});http=network.app.listen(0,'127.0.0.1');await new Promise<void>(r=>http.once('listening',r));
- const port=http.address().port;await network.close();await new Promise<void>(r=>http.close(r));
- network=createNetworkMcpApp(graph,{configuration,allowedHosts:['127.0.0.1:'+port]});http=network.app.listen(port,'127.0.0.1');await new Promise<void>(r=>http.once('listening',r));
+ network = await testGateway(graph,{configuration});
+ const {port} = network;
  const client=new Client({name:'capability-fixture',version:'1'});clients.push(client);
  await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:'+port+'/memory/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
  const raw=(name:string,args:any={},chat='worker')=>client.callTool({name,arguments:args,_meta:{threadId:chat}});
@@ -250,5 +249,5 @@ try{
  console.log('PASS office revocation fences advanced reads and cached milestone receipts; private knowledge and SQLite integrity retained');
 }finally{
  embedding.generateEmbedding=originalEmbedding;
- for(const c of clients)await c.close();await library?.close();await network?.close();if(http)await new Promise<void>(r=>http.close(r));await graph.close();await fs.rm(dir,{recursive:true,force:true});
+ for(const c of clients)await c.close();await library?.close();await network?.close();await graph.close();await fs.rm(dir,{recursive:true,force:true});
 }

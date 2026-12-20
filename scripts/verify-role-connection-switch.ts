@@ -8,20 +8,20 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
 import {getEmbeddingService} from '../src/core/embedding.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 import {roleRuntimeId} from '../src/core/roles.js';
 import {roleConnectionDownload} from '../src/integrations/office-connection.js';
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-role-switch-')),file=path.join(dir,'fixture.db');
 const graph=new GraphMemory('.',{dbPath:file}),admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const embedding=getEmbeddingService(),generate=embedding.generateEmbedding;embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];
-const clients:Client[]=[];let listener:any,network:ReturnType<typeof createNetworkMcpApp>|undefined,reopened:GraphMemory|undefined;
+const clients:Client[]=[];let network: TestGateway | undefined,reopened:GraphMemory|undefined;
 const tokens=Object.fromEntries(['codex','opencode','other'].map(id=>[id,('fictional-'+id+'-').repeat(4).slice(0,43)]));
 try{
  await graph.init();const db=(graph as any).db;
  for(const id of ['codex','opencode','other'])await graph.offices.configureAgent({id,principal:id==='other'?'another-human':'human',name:id+' fixture',host:id==='codex'?'codex':'opencode',state:'active',expectedRevision:0},admin);
- const allowedHosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{allowedHosts,maxPerAccount:20,configuration:async()=>({version:2,grants:Object.keys(tokens).map(id=>({principal:id==='other'?'another-human':'human',agentId:id,credentialId:id,tokenHash:tokenDigest(tokens[id]),domains:[],toolProfile:'office' as const}))})});
- listener=network.app.listen(0,'127.0.0.1');await new Promise<void>(r=>listener.once('listening',r));const port=listener.address().port;allowedHosts.push('127.0.0.1:'+port);
+ network = await testGateway(graph,{maxPerAccount:20,configuration:async()=>({version:2,grants:Object.keys(tokens).map(id=>({principal:id==='other'?'another-human':'human',agentId:id,credentialId:id,tokenHash:tokenDigest(tokens[id]),domains:[],toolProfile:'office' as const}))})});
+ const {port} = network;
  const connect=async(id:string,memory=false,token=tokens[id])=>{const client=new Client({name:'fixture-'+id,version:'1'});clients.push(client);await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}${memory?'/memory/mcp':'/mcp'}`),{requestInit:{headers:{Authorization:'Bearer '+token}}}));return client;};
  console.log('PASS fixture registered hosts');
  const a=await connect('codex'),b=await connect('opencode'),am=await connect('codex',true),bm=await connect('opencode',true),foreign=await connect('other');
@@ -109,4 +109,4 @@ try{
  assert.equal((await db.all('PRAGMA foreign_key_check')).length,0);
  for(const host of ['codex','opencode','claude']){const config=roleConnectionDownload({host,connectorId:'fixture',roleId:role.roleId,url:'https://memory.example/mcp',token:'synthetic-'.repeat(4)});assert(config.text.includes('Bearer synthetic-'));if(host==='codex'){assert(config.filename.endsWith('.toml'));assert(!config.text.includes('bearer_token_env_var'));}else{const c=JSON.parse(config.text);assert.equal(Object.keys(c.mcp??c.mcpServers).length,2);}}
  console.log('PASS portable roles: real HTTP Codex↔OpenCode, current connection projection, same knowledge/copies/materials/processing mail/offices, project/account guards, rollback, fenced wait/leases/credentials, single active binding, schema migration and host-correct downloads');
-}finally{await Promise.allSettled(clients.map(c=>c.close()));await network?.close(listener);await reopened?.close();await graph.close();embedding.generateEmbedding=generate;await fs.rm(dir,{recursive:true,force:true});}
+}finally{await Promise.allSettled(clients.map(c=>c.close()));await network?.close();await reopened?.close();await graph.close();embedding.generateEmbedding=generate;await fs.rm(dir,{recursive:true,force:true});}

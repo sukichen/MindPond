@@ -8,18 +8,17 @@ import {createHash,randomBytes} from 'node:crypto';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 const temp=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-discussion-defaults-'));
 const priorMode=process.env.MINDPOND_EMBEDDING_MODE;process.env.MINDPOND_EMBEDDING_MODE='text';
 const graph=new GraphMemory('.',{dbPath:path.join(temp,'fixture.db')}),admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
-const token=randomBytes(32).toString('base64url');let listener:any,network:ReturnType<typeof createNetworkMcpApp>|undefined,client:Client|undefined;
+const token=randomBytes(32).toString('base64url');let network: TestGateway | undefined,client:Client|undefined;
 try{
  await graph.init();
  await graph.offices.configureAgent({id:'fixture',principal:'human',name:'Synthetic harness',host:'codex',state:'active',expectedRevision:0},admin);
- const hosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{allowedHosts:hosts,configuration:async()=>({version:2,grants:[{principal:'human',agentId:'fixture',credentialId:'fixture',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}]})});
- listener=network.app.listen(0,'127.0.0.1');await new Promise<void>(r=>listener.once('listening',r));
- const base='http://127.0.0.1:'+listener.address().port;hosts.push(new URL(base).host);
+ network = await testGateway(graph,{configuration:async()=>({version:2,grants:[{principal:'human',agentId:'fixture',credentialId:'fixture',tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const}]})});
+ const {base} = network;
  client=new Client({name:'synthetic-defaults',version:'1'});await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
  let author='b';
  const raw=(name:string,args:any={},chat=author)=>client!.callTool({name,arguments:args,_meta:{threadId:chat}});
@@ -118,7 +117,7 @@ try{
  assert.equal(chunks,page.manifest.chunks);assert(chunks>1);assert(responseSnapshots>0,'exercise generic oversized response recovery too');assert.equal(createHash('sha256').update(materialText).digest('hex'),page.manifest.sha256);
  console.log('PASS pagination commands: complete script/message/material reads without cursor arithmetic, Unicode-safe source, pinned revisions and stale-version rejection');
 }finally{
- await client?.close();await network?.close();if(listener)await new Promise<void>(r=>listener.close(()=>r()));await graph.close();
+ await client?.close();await network?.close();await graph.close();
  if(priorMode===undefined)delete process.env.MINDPOND_EMBEDDING_MODE;else process.env.MINDPOND_EMBEDDING_MODE=priorMode;
  await fs.rm(temp,{recursive:true,force:true});
 }

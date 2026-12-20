@@ -10,7 +10,7 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
-import {createNetworkMcpApp} from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 
 const directory=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-network-lifecycle-'));
@@ -18,12 +18,12 @@ const oldMode=process.env.MINDPOND_EMBEDDING_MODE;process.env.MINDPOND_EMBEDDING
 const graph=new GraphMemory('.',{dbPath:path.join(directory,'fixture.db')});
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const tokens=[randomBytes(32).toString('base64url'),randomBytes(32).toString('base64url')];
-const clients:Client[]=[];let network:ReturnType<typeof createNetworkMcpApp>|undefined,listener:any;
+const clients:Client[]=[];let network: TestGateway | undefined;
 const pause=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
 try{
  await graph.init();await graph.offices.configureAgent({id:'host',principal:'human',name:'Synthetic host',host:'generic-http-mcp',state:'active',expectedRevision:0},admin);
- const hosts=['127.0.0.1'];network=createNetworkMcpApp(graph,{allowedHosts:hosts,configuration:async()=>({version:2,grants:tokens.map((token,i)=>({principal:'human',agentId:'host',credentialId:'credential-'+i,tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const,...(i?{assignmentIds:['seat-a']}:{})}))})});
- listener=network.app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>listener.once('listening',resolve));const base='http://127.0.0.1:'+listener.address().port;hosts.push(new URL(base).host);
+ network = await testGateway(graph,{configuration:async()=>({version:2,grants:tokens.map((token,i)=>({principal:'human',agentId:'host',credentialId:'credential-'+i,tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const,...(i?{assignmentIds:['seat-a']}:{})}))})});
+ const {base} = network;
  async function connect(endpoint:string,index=0){const client=new Client({name:'synthetic-client',version:'1'}),transport=new StreamableHTTPClientTransport(new URL(base+endpoint),{requestInit:{headers:{Authorization:'Bearer '+tokens[index]}}});clients.push(client);await client.connect(transport);return {client,transport};}
  async function call(client:Client,name:string,args:any={},chat='worker'){const result:any=await client.callTool({name,arguments:args,_meta:{threadId:chat}});assert(!result.isError,JSON.stringify(result));return JSON.parse(result.content[0].text);}
  async function denied(client:Client,name:string,args:any={}){const result:any=await client.callTool({name,arguments:args,_meta:{threadId:'worker'}});assert(result.isError,'Expected restricted credential denial: '+name);const data=JSON.parse(result.content[0].text);assert(['scope_denied','not_found'].includes(data.error?.code),'Must deny access rather than fail schema validation: '+JSON.stringify(data));return data;}
@@ -99,4 +99,4 @@ try{
  await graph.roles.disconnect({roleId:role.id,expectedRevision:role.revision,bindingId:role.binding_id},admin);
  assert.equal((await call(restricted.client,'memory_identity')).owner.kind,'user','an explicitly disconnected chat retains ordinary human access as designed');
  assert.equal((await call(restricted.client,'memory_get',{nodeId:hidden.id})).owner.kind,'office');
-}finally{await Promise.allSettled(clients.map(client=>client.close()));await network?.close(listener);await graph.close();await fs.rm(directory,{recursive:true,force:true});if(oldMode===undefined)delete process.env.MINDPOND_EMBEDDING_MODE;else process.env.MINDPOND_EMBEDDING_MODE=oldMode;}
+}finally{await Promise.allSettled(clients.map(client=>client.close()));await network?.close();await graph.close();await fs.rm(directory,{recursive:true,force:true});if(oldMode===undefined)delete process.env.MINDPOND_EMBEDDING_MODE;else process.env.MINDPOND_EMBEDDING_MODE=oldMode;}

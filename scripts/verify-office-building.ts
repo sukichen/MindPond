@@ -11,7 +11,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { GraphMemory } from '../src/core/graph-memory.js';
 import { roleRuntimeId } from '../src/core/roles.js';
-import { createNetworkMcpApp } from '../src/integrations/network-server.js';
+import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import { officeWorkbench } from '../src/integrations/office-workbench.js';
 import { issueNetworkGrant, readNetworkConfiguration } from '../src/integrations/network-config.js';
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-building-'));
@@ -19,7 +19,7 @@ const graph = new GraphMemory('.', { dbPath: path.join(dir, 'test.db') });
 const admin = { v: 1 as const, principal: 'operator', operator: true, issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
 const clients: Client[] = [];
 const servers: import('node:http').Server[] = [];
-let network: ReturnType<typeof createNetworkMcpApp> | undefined;
+let network: TestGateway | undefined;
 try {
     await graph.init();
     assert.equal((await graph.offices.registry(admin)).offices.length, 0, 'no rooms or workflow seeded');
@@ -50,13 +50,8 @@ try {
         await issueNetworkGrant({ configFile, tokenFile, principal, agentId: id });
         tokens[id] = (await fs.readFile(tokenFile, 'utf8')).trim();
     }
-    const allowedHosts = ['127.0.0.1'];
-    network = createNetworkMcpApp(graph, { configuration: () => readNetworkConfiguration(configFile), allowedHosts });
-    const server = network.app.listen(0, '127.0.0.1');
-    servers.push(server);
-    await new Promise<void>(r => server.once('listening', r));
-    const port = (server.address() as any).port;
-    allowedHosts.push('127.0.0.1:' + port);
+    network = await testGateway(graph, { configuration: () => readNetworkConfiguration(configFile) });
+    const {port} = network;
     const sessionLabels=new Map<Client,string>();
     async function connect(id: string) { const c = new Client({ name: 'generic-fixture', version: '1' }); clients.push(c);sessionLabels.set(c,'fixture-chat-'+clients.length); await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit: { headers: { Authorization: 'Bearer ' + tokens[id],'X-MindPond-Session':sessionLabels.get(c)! } } })); return c; }
     const a = await connect('cli'), b = await connect('cli'), c = await connect('other');
@@ -233,8 +228,7 @@ try {
 }
 finally {
     await Promise.allSettled(clients.map(c => c.close()));
-    if (network)
-        await network.close();
+    await network?.close();
     await Promise.all(servers.map(s => new Promise<void>(r => s.close(() => r()))));
     await graph.close();
     await fs.rm(dir, { recursive: true, force: true });
