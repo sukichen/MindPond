@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { nativeOperationSchema, nativeOperationNames, nativeUpdateSchema } from './native-operation-schemas.js';
 import { GraphMemory } from '../core/graph-memory.js';
 import { MemoryPipelineManager } from '../core/memory-pipeline.js';
-import { hostOperations, organizationPlanSchema } from '../core/host-contract.js';
+import { capabilities, hostOperations, organizationPlanSchema } from '../core/host-contract.js';
 import { memorySavePolicyPayload } from '../core/save-policy.js';
 import { organizationTask, organizationPolicyPayload } from '../core/organization-policy.js';
 import {layeredRecallShape} from '../core/memory-recall-schema.js';
@@ -46,7 +46,7 @@ export class HostSessionService {
     const op=this.operations.find(op=>op.name===tool);
     if(tool.startsWith('memory_organization_'))await authorizeOrganizationAccess(this.graph,a,trusted);
     if(op && tool==='memory_capabilities')return {
-      ...await op.run(op.schema.parse({})),
+      ...capabilities(),
       hostConnection:{
         kind:'opencode-native',sessionId,domains:this.domains,toolProfile:'work',identitySuppliedBy:'runtime',
         availableOperations:nativeOperationNames(this.operations).filter(name=>exposesMcpTool('work',name)&&name!=='memory_session_state'),
