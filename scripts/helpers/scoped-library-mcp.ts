@@ -27,6 +27,7 @@ export async function libraryMcp(graph:GraphMemory,principal:string,sessionId:st
   const client=await connect(service);
   return {
     call:(name:string,args?:Record<string,unknown>)=>call(client,name,args),
+    denied:(name:string,args:Record<string,unknown>)=>denied(client,name,args),
     async [Symbol.asyncDispose](){await service.close();await client.close();},
   };
 }

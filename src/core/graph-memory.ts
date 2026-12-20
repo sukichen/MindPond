@@ -3798,7 +3798,7 @@ export class GraphMemory {
       get textIndexReady() { return graph.textIndexReady; },
     });
     this.history = new RecallHistory(db, {
-      getNodeById, assertNodeInReadableDomains,
+      assertNodeInReadableDomains,
       logAction: entry => this.logAction(entry), growthWrite: work => this.growthWrite(work),
     });
     this.views = new GraphViews(db, {

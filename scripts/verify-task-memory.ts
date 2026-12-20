@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { GraphMemory } from '../src/core/graph-memory.js';
 import { getEmbeddingService } from '../src/core/embedding.js';
-import { hostOperations } from '../src/core/host-contract.js';
+import { libraryMcp } from './helpers/scoped-library-mcp.js';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-task-memory-'));
 const oldDb = process.env.MEMORY_DB_PATH;
@@ -20,8 +20,8 @@ try {
   const a = await graph.saveMemory('Proxy listens on localhost for the development setup.', {memberships:placement});
   const b = await graph.saveMemory('Deployment settings are unknown until the deployment manifest is checked.', {memberships:placement});
   await graph.saveMemory('Another session secret.', {memberships:placement,sessionId:'other'});
-  const ops = new Map(hostOperations(graph).map(op => [op.name,op]));
-  const run = (name:string, args:unknown) => {const op=ops.get(name)!;return op.run(op.schema.parse(args));};
+  await using host = await libraryMcp(graph, 'test-host', 'test-run', 'default');
+  const run = host.call;
   const brief = await run('memory_brief',{task:'Review the proxy deployment',domains:[{kind:'personal',id:'default'}],spaceId:'project',hostId:'test-host',runId:'test-run',limit:8,contextBudgetBytes:12000});
   assert.ok(brief.recallId);
   const ids = new Set(brief.results.map((r:any)=>r.id));
@@ -32,6 +32,14 @@ try {
     observations:[{memoryId:a.id,disposition:'used',reason:'Explained the local bind',issue:'incomplete',context:'Production deployment remains unknown'},
       {memoryId:b.id,disposition:'used',reason:'Prevented a production claim'}],
     coUses:[{memoryIds:[a.id,b.id],spaceId:'project',memoryType:'fact',reason:'Needed together to distinguish development from deployment',context:'Proxy deployment review'}]};
+  // Fail on the second signal, after feedback and the first signal were written.
+  const db=graph['db']!;
+  await db.exec(`CREATE TEMP TRIGGER fail_signal BEFORE INSERT ON memory_improvement_signals
+    WHEN NEW.kind='review_association' BEGIN SELECT RAISE(ABORT,'fixture failure'); END`);
+  await host.denied('memory_use_report',input);
+  await db.exec('DROP TRIGGER fail_signal');
+  for(const table of ['memory_recall_feedback','memory_use_reports','memory_improvement_signals'])
+    assert.equal((await db.get(`SELECT COUNT(*) n FROM ${table}`)).n,0,table+' must roll back');
   const receipt = await run('memory_use_report',input);
   assert.equal(receipt.feedback.recorded,2);
   assert.equal(receipt.signals.length,2);
@@ -41,11 +49,15 @@ try {
   assert.equal((await graph.graphNeighborhood(a.id,{domains:[{kind:'personal',id:'default'}]})).associations?.length??0,0,'feedback must not create edges');
   const signals=(await run('memory_improvement_list',{domains:[{kind:'personal',id:'default'}]})).signals;
   assert.equal(signals.length,2);
-  assert.equal((await run('memory_improvement_list',{sessionId:'other',domains:[{kind:'session',id:'other'}]})).signals.length,0);
+  await using other = await libraryMcp(graph, 'other-host', 'other');
+  assert.equal((await other.denied('memory_use_report',input)).error.code,'scope_denied','replays recheck the entire recall');
+  assert.equal((await other.call('memory_improvement_list',{sessionId:'other',domains:[{kind:'session',id:'other'}]})).signals.length,0);
   const resolved=await run('memory_improvement_resolve',{signalId:signals[0].id,status:'deferred',reason:'Await manifest',domains:[{kind:'personal',id:'default'}]});
   assert.equal(resolved.status,'deferred');
   assert.equal((await run('memory_improvement_list',{domains:[{kind:'personal',id:'default'}]})).signals.length,1);
-  await assert.rejects(run('memory_use_report',{...input,reportId:'wrong-space',coUses:[{...input.coUses[0],spaceId:'another-project'}]}),/one active domain\/space\/type/);
+  const {error}=await host.denied('memory_use_report',{...input,reportId:'wrong-space',coUses:[{...input.coUses[0],spaceId:'another-project'}]});
+  assert.equal(error.code,'invalid_input');assert.equal(error.field,'coUses');
+  assert.match(error.message,/one active domain\/space\/type/);assert.match(error.nextAction,/same domain/);
   assert.equal((await run('memory_improvement_list',{domains:[{kind:'personal',id:'default'}]})).signals.length,1,'failed report must leave no signal');
   const reopened = new GraphMemory();
   try {
