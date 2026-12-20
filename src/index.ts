@@ -1,28 +1,5 @@
-/**
- * MindPond — standalone layered graph memory system
- *
- * A memory "pond": scoped knowledge with independent memberships, contextual
- * ripple associations, optional support profiles, and an action audit log.
- *
- * Design rule (user mandate): MindPond NEVER owns an LLM API key.
- * All LLM judgment (extraction, clustering, distillation, edge weaving) is
- * supplied by the HOST AGENT in one of two ways:
- *
- *   ① Programmatic: inject your own LLM function at construction.
- *        const pond = new MindPond({ llm: myLLMFn, dbPath });
- *        await pond.init();
- *      myLLMFn(prompt, system?) => Promise<string> returns raw text;
- *      MindPond parses JSON defensively from the reply.
- *
- *   ② Service mode: `mindpond-server` exposes two-phase endpoints —
- *      MindPond proposes (GET pending/candidates + prompt), the host agent's
- *      LLM judges, the host commits (POST commit). Zero LLM inside the pond.
- *
- * Associations are explicit, scoped and contextual. Model budgets are chosen
- * by the host for its actual model; the request driver bounds total execution.
- */
-
-import { GraphMemory, MemoryNode, Dimension, MemoryLayer, SearchResult, RecallFeedbackInput, MemoryUseReportInput } from './core/graph-memory.js';
+/** Embedded SDK. Model-driven extraction and consolidation use the caller's callback. */
+import { GraphMemory, MemoryNode, Dimension, MemoryLayer, type MemoryQuery, SearchResult, RecallFeedbackInput, MemoryUseReportInput } from './core/graph-memory.js';
 import { MemoryPipelineManager } from './core/memory-pipeline.js';
 import { MemoryConsolidation } from './core/memory-consolidation.js';
 import { LLMClient } from './core/llm.js';
@@ -60,12 +37,9 @@ function llmFnToClient(fn: LLMFn): LLMClient {
 export interface MindPondOptions {
   retrieval?:import('./core/embedding-profiles.js').RetrievalConfigInput;
   retrievalDependencies?:import('./core/profile-retrieval.js').ProfileRetrievalDependencies;
-  /** SQLite database file path (default: ./data/mindpond.db) */
+  /** SQLite file. Defaults to MEMORY_DB_PATH or the user data directory. */
   dbPath?: string;
-  /**
-   * Host-supplied LLM function. Omit it in pure service mode (two-phase HTTP
-   * endpoints) — MindPond itself never holds a key.
-   */
+  /** Optional callback for embedded model operations. */
   llm?: LLMFn;
   /** Max distinct associative neighbours per canonical memory, both directions (default 6). */
   maxDegree?: number;
@@ -97,6 +71,22 @@ export interface SaveResult {
   edgesRejected: number;
 }
 
+type SearchOptions = Pick<MemoryQuery,
+  'retrievalProfile' | 'vectorAlgorithm' | 'reranker' | 'candidateLimit' | 'queries' |
+  'useAnchors' | 'includeEvents' | 'spaceId' | 'memoryType' | 'sourceContext' |
+  'limit' | 'sessionId' | 'domains' | 'minScore' | 'maxDepth'
+> & { dimension?: Dimension; layer?: MemoryLayer };
+
+type RecallOptions = SearchOptions & { contextBudgetBytes?: number; runId?: string; hostId?: string };
+
+// Only pass SDK search fields. MemoryQuery also has operator-only switches.
+function searchQuery(query: string, options?: SearchOptions): MemoryQuery {
+  const { retrievalProfile, vectorAlgorithm, reranker, candidateLimit, queries, useAnchors, includeEvents,
+    spaceId, memoryType, sourceContext, limit, sessionId, domains, dimension, layer, minScore, maxDepth } = options ?? {};
+  return { query, retrievalProfile, vectorAlgorithm, reranker, candidateLimit, queries, useAnchors, includeEvents,
+    spaceId, memoryType, sourceContext, limit: limit ?? 10, sessionId, domains, dimension, layer, minScore, maxDepth };
+}
+
 /**
  * The public interface any agent installs. Three integration modes:
  *   1. In-process:   `const pond = new MindPond({ llm }); await pond.init();`
@@ -105,16 +95,20 @@ export interface SaveResult {
  */
 export class MindPond {
   readonly graph: GraphMemory;
-  private pipeline: MemoryPipelineManager;
-  private consolidation: MemoryConsolidation;
-  private llm?: LLMFn;
+  private readonly model?: { pipeline: MemoryPipelineManager; consolidation: MemoryConsolidation };
 
   constructor(opts: MindPondOptions = {}) {
-    this.llm = opts.llm;
-    this.graph = new GraphMemory('.', { maxDegree: opts.maxDegree, dbPath: opts.dbPath ?? defaultDatabasePath(),retrieval:opts.retrieval,retrievalDependencies:opts.retrievalDependencies });
-    const client = this.llm ? llmFnToClient(this.llm) : undefined;
-    this.pipeline = new MemoryPipelineManager(this.graph, client as LLMClient);
-    this.consolidation = new MemoryConsolidation(this.graph, client as LLMClient);
+    this.graph = new GraphMemory('.', {
+      maxDegree: opts.maxDegree, dbPath: opts.dbPath ?? defaultDatabasePath(),
+      retrieval: opts.retrieval, retrievalDependencies: opts.retrievalDependencies,
+    });
+    if (opts.llm) {
+      const client = llmFnToClient(opts.llm);
+      this.model = {
+        pipeline: new MemoryPipelineManager(this.graph, client),
+        consolidation: new MemoryConsolidation(this.graph, client),
+      };
+    }
   }
 
   /** Open DB, warm embedding model. Call once before anything else. */
@@ -127,8 +121,8 @@ export class MindPond {
   async activateRetrievalProfile(id:string){return this.graph.activateRetrievalProfile(id);}
 
   async close(): Promise<void> {
-    this.pipeline.stop();
-    await this.pipeline.drain();
+    this.model?.pipeline.stop();
+    await this.model?.pipeline.drain();
     await this.graph.close();
   }
 
@@ -138,54 +132,23 @@ export class MindPond {
    * Search: keyword + vector + graph traversal with scoring.
    * Results carry node.id — the host LLM uses them to fill related[] on save.
    */
-  async search(query: string, opts?: {
-    retrievalProfile?:string;vectorAlgorithm?:'exact'|'hnsw';reranker?:string;
-    candidateLimit?:number; queries?:string[]; useAnchors?:boolean; includeEvents?:boolean;
-    limit?: number;
-    sessionId?: string;
-    domains?: MemoryDomainRef[];
-    spaceId?: string | string[];
-    memoryType?: string | string[];
-    sourceContext?: string;
-    dimension?: Dimension;
-    layer?: MemoryLayer;
-    minScore?: number;
-    maxDepth?: number;
-  }): Promise<SearchResult[]> {
-    return this.graph.search({reranker:opts?.reranker,retrievalProfile:opts?.retrievalProfile,vectorAlgorithm:opts?.vectorAlgorithm,queries:opts?.queries,useAnchors:opts?.useAnchors,includeEvents:opts?.includeEvents,
-      query,candidateLimit:opts?.candidateLimit,
-      spaceId: opts?.spaceId, memoryType: opts?.memoryType,
-      sourceContext: opts?.sourceContext,
-      limit: opts?.limit ?? 10,
-      sessionId: opts?.sessionId,
-      domains: opts?.domains,
-      dimension: opts?.dimension,
-      layer: opts?.layer,
-      minScore: opts?.minScore,
-      maxDepth: opts?.maxDepth,
-    });
+  async search(query: string, opts?: SearchOptions): Promise<SearchResult[]> {
+    return this.graph.search(searchQuery(query, opts));
   }
 
   /** Search plus a durable recallId for host adoption feedback. */
-  async recall(query: string, opts?: {
-    retrievalProfile?:string;vectorAlgorithm?:'exact'|'hnsw';reranker?:string;
-    contextBudgetBytes?:number;
-    candidateLimit?:number; queries?:string[]; useAnchors?:boolean; includeEvents?:boolean;
-    limit?: number; sessionId?: string; domains?: MemoryDomainRef[]; spaceId?: string | string[];
-    memoryType?: string | string[]; sourceContext?: string; dimension?: Dimension; layer?: MemoryLayer;
-    minScore?: number; maxDepth?: number; runId?: string; hostId?: string;
-  }) {
-    return this.graph.recall({ query,retrievalProfile:opts?.retrievalProfile,vectorAlgorithm:opts?.vectorAlgorithm,reranker:opts?.reranker,candidateLimit:opts?.candidateLimit,queries:opts?.queries,contextBudgetBytes:opts?.contextBudgetBytes,useAnchors:opts?.useAnchors,includeEvents:opts?.includeEvents, spaceId: opts?.spaceId, memoryType: opts?.memoryType,
-      sourceContext: opts?.sourceContext, limit: opts?.limit ?? 10, sessionId: opts?.sessionId,
-      domains: opts?.domains, dimension: opts?.dimension, layer: opts?.layer,
-      minScore: opts?.minScore, maxDepth: opts?.maxDepth, runId: opts?.runId, hostId: opts?.hostId });
+  async recall(query: string, opts?: RecallOptions) {
+    return this.graph.recall({
+      ...searchQuery(query, opts), contextBudgetBytes: opts?.contextBudgetBytes,
+      runId: opts?.runId, hostId: opts?.hostId,
+    });
   }
 
-  /** A bounded task recall for host agents; full records are never truncated. */
-  async directory(context?:import('./core/domain.js').DomainReadContext,limit?:number) {return this.graph.memoryDirectory(context,limit);}
-  async history(nodeId:string,context?:import('./core/domain.js').DomainReadContext,before?:number,limit?:number,includeContent=false) {return this.graph.memoryHistory(nodeId,context,before,limit,includeContent);}
+  async directory(context?:DomainReadContext,limit?:number) {return this.graph.memoryDirectory(context,limit);}
+  async history(nodeId:string,context?:DomainReadContext,before?:number,limit?:number,includeContent=false) {return this.graph.memoryHistory(nodeId,context,before,limit,includeContent);}
   async events(query:import('./core/graph-memory.js').MemoryQuery) {return this.graph.eventRecall(query);}
   async finish(input:import('./core/graph-memory.js').MemoryFinishInput) {return this.graph.finishMemoryStage(input);}
+  /** Bounded task recall without truncating stored records. */
   async brief(task:string, opts?:{retrievalProfile?:string;vectorAlgorithm?:'exact'|'hnsw';reranker?:string;candidateLimit?:number;includeDirectory?:boolean;queries?:string[];sinceDimensionRevision?:number;query?:string;contextBudgetBytes?:number;limit?:number;sessionId?:string;domains?:MemoryDomainRef[];
     spaceId?:string|string[];memoryType?:string|string[];sourceContext?:string;runId?:string;hostId?:string}) {
     return this.graph.taskBrief(task,opts);
@@ -202,7 +165,7 @@ export class MindPond {
   }
 
   /** Explicit evidence traversal is separate from ordinary ripple. */
-  async trace(nodeId:string,context:import('./core/domain.js').DomainReadContext,maxDepth=3,limit=50) { return this.graph.traceMemory(nodeId,context,maxDepth,limit); }
+  async trace(nodeId:string,context:DomainReadContext,maxDepth=3,limit=50) { return this.graph.traceMemory(nodeId,context,maxDepth,limit); }
 
   async reportRecallFeedback(input: RecallFeedbackInput) { return this.graph.reportRecallFeedback(input); }
   async recallFeedbackSummary() { return this.graph.recallFeedbackSummary(); }
@@ -303,8 +266,7 @@ export class MindPond {
 
   /** One-shot programmatic L1 extraction (requires injected llm). */
   async extract(): Promise<void> {
-    this.requireLLM();
-    await this.pipeline.extractL1();
+    await this.requireLLM().pipeline.extractL1();
   }
 
   /**
@@ -312,22 +274,20 @@ export class MindPond {
    * Service-mode hosts use GET /api/weave/candidates → POST /api/weave/commit.
    */
   async weave(force = false): Promise<{ candidates: number; woven: number }> {
-    this.requireLLM();
-    return this.consolidation.weaveEdges(force);
+    return this.requireLLM().consolidation.weaveEdges(force);
   }
 
   /** @deprecated Legacy scene/persona recipe. Use organization synthesize for generic profiles. */
   async consolidate(): Promise<{ scenes: number; persona: boolean }> {
-    this.requireLLM();
-    const scenes = await this.consolidation.aggregateL2();
-    const persona = await this.consolidation.distillL3();
+    const { consolidation } = this.requireLLM();
+    const scenes = await consolidation.aggregateL2();
+    const persona = await consolidation.distillL3();
     return { scenes, persona };
   }
 
   /** Full maintenance cycle: decay + archive + weave (requires injected llm). */
   async maintenance(): Promise<{ decayed: number; archived: number; woven: number }> {
-    this.requireLLM();
-    const r = await this.consolidation.runMaintenance();
+    const r = await this.requireLLM().consolidation.runMaintenance();
     return { decayed: r.decayed, archived: r.archived, woven: r.woven };
   }
 
@@ -343,14 +303,9 @@ export class MindPond {
     return this.graph.getActionLog(limit);
   }
 
-  private requireLLM(): void {
-    if (!this.llm) {
-      throw new Error(
-        'MindPond has no LLM (by design — it never holds an API key). ' +
-        'Either inject { llm } at construction, or drive the two-phase ' +
-        'service endpoints with your agent\'s own LLM.'
-      );
-    }
+  private requireLLM() {
+    if (!this.model) throw new Error('MindPond has no LLM. Pass { llm } to the constructor or use the two-phase service endpoints.');
+    return this.model;
   }
 }
 
