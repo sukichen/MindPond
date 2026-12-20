@@ -1,6 +1,6 @@
 import * as crypto from 'crypto';
 import { type Database } from 'sqlite';
-import { resolveReadDomains, sameDomain, type DomainReadContext, type MemoryDomainRef } from './domain.js';
+import { OPEN_SESSION_SQL, READABLE_DOMAIN_SQL, resolveReadDomains, sameDomain, type DomainReadContext, type MemoryDomainRef } from './domain.js';
 import { MindPondError } from './errors.js';
 import { readMemberships, storedDomain, type NodeRow } from './graph-records.js';
 import type { GraphMemory } from './graph-memory.js';
@@ -200,11 +200,10 @@ export class RecallHistory {
     if (!Number.isInteger(limit) || limit<1 || limit>50) throw new MindPondError('invalid_input','limit must be 1..50');
     const domains=context?resolveReadDomains(context):undefined;
     if (domains&&!domains.length) return [];
-    const where=domains?domains.map(()=>'(s.domain_kind=? AND s.domain_id=?)').join(' OR '):'1=1';
-    const rows=await this.db.all<any>(`SELECT s.* FROM memory_improvement_signals s WHERE s.status='pending' AND (${where})
-      AND (s.domain_kind!='session' OR EXISTS(SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=s.domain_id AND d.status IN ('active','paused')))
-      ORDER BY CASE s.kind WHEN 'review_memory' THEN 0 ELSE 1 END,s.created_at,s.id LIMIT ?`,
-      [...(domains?.flatMap(d=>[d.kind,d.id])??[]),limit]);
+    const rows=await this.db.all<any>(`SELECT n.* FROM memory_improvement_signals n WHERE n.status='pending'
+      AND ${domains?READABLE_DOMAIN_SQL:OPEN_SESSION_SQL}
+      ORDER BY CASE n.kind WHEN 'review_memory' THEN 0 ELSE 1 END,n.created_at,n.id LIMIT ?`,
+      domains ? [JSON.stringify(domains),limit] : [limit]);
     return rows.map((row:any)=>({id:row.id,kind:row.kind,domain:{kind:row.domain_kind,id:row.domain_id},
       spaceId:row.space_id??undefined,memoryType:row.memory_type??undefined,memoryIds:[row.memory_a_id,...(row.memory_b_id?[row.memory_b_id]:[])],
       reason:row.reason,context:row.context,sourceRefs:JSON.parse(row.source_refs),createdAt:row.created_at,

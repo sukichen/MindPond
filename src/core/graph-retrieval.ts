@@ -2,7 +2,7 @@ import * as crypto from 'crypto';
 import { type Database } from 'sqlite';
 import { createModuleLogger } from '../infra/logger.js';
 import { AnchorStore, type AnchorMatch } from './anchors.js';
-import { resolveReadDomains, sameDomain, type MemoryDomainRef } from './domain.js';
+import { READABLE_DOMAIN_SQL, resolveReadDomains, sameDomain, type MemoryDomainRef } from './domain.js';
 import { embeddingRuntimeSchema } from './embedding-profiles.js';
 import { getZhEmbeddingService, isChineseText } from './embedding-zh.js';
 import { getEmbeddingService } from './embedding.js';
@@ -325,8 +325,7 @@ export class GraphRetrieval {
     const clauses: string[] = [];
     const params: string[] = [];
     if (!query.operatorAll) {
-      clauses.push(`(n.domain_kind,n.domain_id) IN (SELECT json_extract(value,'$.kind'),json_extract(value,'$.id') FROM json_each(?))`,
-        "(n.domain_kind!='session' OR EXISTS (SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused')))");
+      clauses.push(READABLE_DOMAIN_SQL);
       params.push(JSON.stringify(domains));
     }
     if (!query.includeSuperseded) clauses.push('n.superseded_by IS NULL');

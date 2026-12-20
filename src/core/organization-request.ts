@@ -22,7 +22,7 @@ import { reviewBatch } from './link-review.js';
 import { randomUUID } from 'node:crypto';
 import { MindPondError } from './errors.js';
 import { stableJSON, textField, digest } from './growth.js';
-import { normalizeDomain, domainKey, resolveReadDomains, type DomainReadContext } from './domain.js';
+import { normalizeDomain, domainKey, READABLE_DOMAIN_SQL, resolveReadDomains, type DomainReadContext } from './domain.js';
 import { ORGANIZATION_POLICY_VERSION } from './organization-policy.js';
 import type { MemoryDomainRef } from './domain.js';
 import type { OrganizationJob } from './graph-memory.js';
@@ -223,12 +223,9 @@ export class OrganizationRequestStore {
   /** A scoped, bounded index for host/workbench recovery; undefined is operator-only. */
   async listRequests(context: DomainReadContext | undefined, limit=50): Promise<OrganizationRequestProgress[]> {
     if(!Number.isInteger(limit)||limit<1||limit>100)throw new MindPondError('invalid_input','request list limit must be 1–100');
-    const domains=context ? (context.domains?.length===0?[]:resolveReadDomains(context)) : undefined;
-    if(domains?.length===0)return [];
-    const where=domains ? domains.map(()=>'(r.domain_kind=? AND r.domain_id=?)').join(' OR ') : '1';
-    const rows=await this.db.all<{id:string}[]>(`SELECT r.id FROM organization_requests r WHERE (${where})
-      ${context ? "AND (r.domain_kind!='session' OR EXISTS(SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=r.domain_id AND d.status IN ('active','paused')))" : ''}
-      ORDER BY r.updated_at DESC, r.id DESC LIMIT ?`,[...(domains?.flatMap(d=>[d.kind,d.id])??[]),limit]);
+    const rows=await this.db.all<{id:string}[]>(`SELECT n.id FROM organization_requests n
+      ${context?'WHERE '+READABLE_DOMAIN_SQL:''}
+      ORDER BY n.updated_at DESC, n.id DESC LIMIT ?`,context?[JSON.stringify(resolveReadDomains(context)),limit]:[limit]);
     const values=await Promise.all(rows.map(r=>this.getRequest(r.id)));
     return values.filter((v):v is OrganizationRequestProgress=>v!==null);
   }

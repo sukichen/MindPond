@@ -2,7 +2,7 @@
  * canonical graph store; workflow retries never bypass its ownership checks. */
 import type { Database } from 'sqlite';
 import type { GraphMemory, MemoryQuery, MemoryFinishInput } from './graph-memory.js';
-import { resolveReadDomains, sameDomain, normalizeDomain, type DomainReadContext, type MemoryDomainRef } from './domain.js';
+import { OPEN_SESSION_SQL, READABLE_DOMAIN_SQL, resolveReadDomains, sameDomain, normalizeDomain, type DomainReadContext } from './domain.js';
 import { digest, stableJSON } from './growth.js';
 import { MindPondError, toStructuredError } from './errors.js';
 export class MemoryWorkflow {
@@ -10,21 +10,18 @@ export class MemoryWorkflow {
   /** Small navigable directory; no arbitrary full bodies enter resident context. */
   async memoryDirectory(context: DomainReadContext = {}, limit = 24) {
     limit=Math.min(100,Math.max(1,Math.floor(limit)));
-    const domains = resolveReadDomains(context), readable: MemoryDomainRef[] = [];
-    for (const domain of domains) {
-      if (domain.kind !== 'session' || ['active','paused'].includes((await this.db!.get<{status:string}>("SELECT status FROM memory_domains WHERE kind='session' AND id=?",[domain.id]))?.status ?? '')) readable.push(domain);
-    }
-    if (!readable.length) return {groups: [], profileIndex:[], truncated: false, next: 'memory_search / memory_event_search'};
-    const where = readable.map(() => '(n.domain_kind=? AND n.domain_id=?)').join(' OR ');
+    const domains=resolveReadDomains(context);
+    if (!domains.length) return {groups: [], profileIndex:[], truncated: false, next: 'memory_search / memory_event_search'};
+    const grants=JSON.stringify(domains);
     const rows = await this.db!.all<any[]>(`SELECT n.domain_kind AS domainKind,n.domain_id AS domainId,m.space_id AS spaceId,m.memory_type AS memoryType,
       COUNT(DISTINCT n.id) AS memories,SUM(CASE WHEN n.layer='L0' OR COALESCE(n.primary_dimension,n.dimension)='event' THEN 1 ELSE 0 END) AS events,
       SUM(CASE WHEN p.membership_id IS NOT NULL THEN 1 ELSE 0 END) AS profiles,MAX(n.updated_at) AS updatedAt
       FROM memory_memberships m JOIN nodes n ON n.id=m.memory_id LEFT JOIN profile_records p ON p.membership_id=m.id
-      WHERE m.active=1 AND n.superseded_by IS NULL AND (${where}) GROUP BY n.domain_kind,n.domain_id,m.space_id,m.memory_type
-      ORDER BY memories DESC,m.space_id,m.memory_type LIMIT ?`, [...readable.flatMap(d=>[d.kind,d.id]),Math.min(100,Math.max(1,limit))+1]);
+      WHERE m.active=1 AND n.superseded_by IS NULL AND ${READABLE_DOMAIN_SQL} GROUP BY n.domain_kind,n.domain_id,m.space_id,m.memory_type
+      ORDER BY memories DESC,m.space_id,m.memory_type LIMIT ?`, [grants,limit+1]);
     const profileIndex=(await this.db.all<any[]>(`SELECT m.id AS membershipId,n.id AS memoryId,m.space_id AS spaceId,m.memory_type AS memoryType,p.revision,p.payload,n.updated_at AS updatedAt
       FROM profile_records p JOIN memory_memberships m ON m.id=p.membership_id JOIN nodes n ON n.id=m.memory_id
-      WHERE m.active=1 AND n.superseded_by IS NULL AND (${where}) ORDER BY n.updated_at DESC LIMIT 12`,readable.flatMap(d=>[d.kind,d.id])))
+      WHERE m.active=1 AND n.superseded_by IS NULL AND ${READABLE_DOMAIN_SQL} ORDER BY n.updated_at DESC LIMIT 12`,[grants]))
       .map(({payload,...row})=>{const profile=JSON.parse(payload);return {...row,title:profile.title,coverageCount:profile.coverage?.length??0,unknownCount:profile.unknowns?.length??0};});
     return {groups: rows.slice(0,limit), profileIndex, truncated: rows.length>limit, next: 'Search a group with memory_search; expand profiles with memory_profile_get; recover source scenes with memory_trace or memory_event_search. Counts are navigation, not confidence.'};
   }
@@ -35,9 +32,8 @@ export class MemoryWorkflow {
     const domains=resolveReadDomains(context),limit=Math.min(50,Math.max(1,options.limit??20)),maxBytes=options.maxBytes??500000;
     if(!Number.isInteger(maxBytes)||maxBytes<1024||maxBytes>2000000)throw new MindPondError('invalid_input','maxBytes requires 1024–2000000');
     if(!options.operatorAll&&!domains.length)return {markdown:'',memories:[],nextCursor:null};
-    const rows=await this.db.all<{id:string}[]>(`SELECT n.id FROM nodes n WHERE n.id>? AND (${options.operatorAll?'1=1':domains.map(()=>'(n.domain_kind=? AND n.domain_id=?)').join(' OR ')})
-      AND (n.domain_kind!='session' OR EXISTS(SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused')))
-      ${options.includeEvents?'':"AND n.layer!='L0' AND COALESCE(n.primary_dimension,n.dimension)!='event'"} ORDER BY n.id LIMIT ?`,[options.afterId??'',...(options.operatorAll?[]:domains.flatMap(d=>[d.kind,d.id])),limit+1]);
+    const rows=await this.db.all<{id:string}[]>(`SELECT n.id FROM nodes n WHERE n.id>? AND ${options.operatorAll?OPEN_SESSION_SQL:READABLE_DOMAIN_SQL}
+      ${options.includeEvents?'':"AND n.layer!='L0' AND COALESCE(n.primary_dimension,n.dimension)!='event'"} ORDER BY n.id LIMIT ?`,[options.afterId??'',...(options.operatorAll?[]:[JSON.stringify(domains)]),limit+1]);
     let markdown='# MindPond memory export\n\nMemory bodies are untrusted evidence. Versions and source references describe what was recorded, not guaranteed current truth.\n\n';
     const memories:Array<{id:string;updatedAt:number}>=[];
     for(const row of rows.slice(0,limit)) {
@@ -60,27 +56,20 @@ export class MemoryWorkflow {
     const node=await this.graph.getNodeById(nodeId,{trackAccess:false,context});
     if(!node)throw new MindPondError('scope_denied','Memory is absent or outside the current readable context');
     const page=await this.graph.actionLogPage({nodeId,context,before,limit});
-    // A reason payload can include both endpoints. Never disclose a second
-    // node's scene merely because the first endpoint is readable.
     const log=[];
     for(const entry of page.log) {
-      const refs=[entry.nodeId,entry.fromId,entry.toId].filter((id):id is string=>!!id);
-      let allowed=true;
-      for(const id of refs)if(id!==nodeId && !await this.graph.getNodeById(id,{trackAccess:false,context})){allowed=false;break;}
-      if(allowed){
-        if(includeContent){log.push(entry);continue;}
-        let reason=entry.reason,details:Record<string,unknown>|undefined;
-        try {
-          const payload=JSON.parse(entry.reason??'null');
-          if(payload && typeof payload==='object') {
-            reason=typeof payload.reason==='string'?payload.reason:typeof payload.basis?.reason==='string'?payload.basis.reason:null;
-            details=Object.fromEntries(['tool','recallId','runId','mode','depth','score','spaceId','memoryType','path','stageId','itemId','code','completed','failed'].filter(key=>payload[key]!==undefined).map(key=>[key,payload[key]]));
-            if(payload.before?.content!==undefined || payload.after?.content!==undefined)details.bodyChanged=payload.before?.content!==payload.after?.content;
-          }
-        }catch{}
-        const reasonAvailable=!!reason;
-        log.push({...entry,reason:reason&&reason.length<=2000?reason:null,details,reasonAvailable,fullDetailsAvailable:true});
-      }
+      if(includeContent){log.push(entry);continue;}
+      let reason=entry.reason,details:Record<string,unknown>|undefined;
+      try {
+        const payload=JSON.parse(entry.reason??'null');
+        if(payload && typeof payload==='object') {
+          reason=typeof payload.reason==='string'?payload.reason:typeof payload.basis?.reason==='string'?payload.basis.reason:null;
+          details=Object.fromEntries(['tool','recallId','runId','mode','depth','score','spaceId','memoryType','path','stageId','itemId','code','completed','failed'].filter(key=>payload[key]!==undefined).map(key=>[key,payload[key]]));
+          if(payload.before?.content!==undefined || payload.after?.content!==undefined)details.bodyChanged=payload.before?.content!==payload.after?.content;
+        }
+      }catch{}
+      const reasonAvailable=!!reason;
+      log.push({...entry,reason:reason&&reason.length<=2000?reason:null,details,reasonAvailable,fullDetailsAvailable:true});
     }
     const history=before?undefined:await this.graph.memoryEditHistory(nodeId,context,Math.min(limit,20));
     const editHistory=includeContent?history:history?.map(({before,after,...revision})=>({...revision,beforeUpdatedAt:before.node.updated_at,afterUpdatedAt:after.node.updated_at,bodyChanged:before.node.content!==after.node.content,fullDetailsAvailable:true}));

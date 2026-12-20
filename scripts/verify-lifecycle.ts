@@ -87,10 +87,29 @@ try {
 
   const closing=await prepareLifecycleEvent(g,{...event,checkpointId:'checkpoint-2'});
   const closingJob=await pipeline.getExtractionJob(context);assert.equal(closingJob!.id,(closing as any).extractionJobId);
+  const source=profileReceipt.createdMemoryIds[0];
+  const note=await g.createNode({dimension:'fact',content:'Visible outside the review session'});
+  const edge=await g.createEdge(note.id,source,'derived_from');
+  const both={sessionId},personal={domains:[{kind:'personal' as const,id:'default'}]};
+  assert((await g.getConnections(note.id,both)).some(link=>link.node.id===source));
+  assert(!(await g.getConnections(note.id,personal)).length);
+  assert((await g.memoryHistory(note.id,both)).log.some(entry=>entry.edgeId===edge.id));
+  assert(!(await g.memoryHistory(note.id,personal)).log.some(entry=>entry.edgeId===edge.id));
   await g.setSessionState(sessionId,'closed');
+  assert.deepEqual(await g.getConnections(note.id,both),[]);
+  assert(!(await g.actionLogPage({nodeId:note.id,context:both})).log.some(entry=>entry.edgeId===edge.id));
+  assert((await g.actionLogPage({nodeId:note.id})).log.some(entry=>entry.edgeId===edge.id),'operator audit retained');
   await assert.rejects(pipeline.commitExtraction(closingJob!.id,reply,closingJob!.attempts,context),/closed/);
   await assert.rejects(g.commitExtractedMemories(closingJob!.id,[],closingJob!.attempts),/closed/);
   assert.equal(await pipeline.getExtractionJob(context),null);
   assert(hostOperations(g).some(op=>op.name==='memory_lifecycle_policy'));
   console.log('PASS session closure fences pending lifecycle commits and claims');
+  const none={domains:[]};
+  assert.equal((await g.getStats(none)).total,0);
+  assert.deepEqual((await g.listNodes(none)).nodes,[]);
+  assert.deepEqual(await g.pendingOrganizationScopes(none),[]);
+  const many={domains:[...Array.from({length:1100},(_,i)=>({kind:'personal' as const,id:'other-'+i})),...personal.domains]};
+  assert.deepEqual(await g.getStats(many),await g.getStats(personal));
+  assert.deepEqual(await g.listNodes(many),await g.listNodes(personal));
+  console.log('PASS scoped history checks both endpoints and session lifetime, empty and large grants retain exact visibility');
 } finally {pipeline?.stop();await pipeline?.drain();await g.close();embedding.generateEmbedding=generate;await fs.rm(temp,{recursive:true,force:true});}

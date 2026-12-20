@@ -15,7 +15,7 @@ import { ConnectionCoordinator } from './connection-coordinator.js';
 import { assemblePresentedRecall, assembleRecall, EXPANSION_HINT, recallEntry, validateContextBudget } from './context-assembly.js';
 import { Curation } from './curation.js';
 import { DEFAULT_DIMENSION_CONFIGURATION, dimensionPolicy, LEGACY_DIMENSION_CONFIGURATION, migrateDimensionPresentation, validateDimensionConfiguration, type DimensionConfiguration } from './dimension-config.js';
-import { domainKey, normalizeDomain, resolveReadDomains, sameDomain, verifyTeamWriteGrant, type DomainReadContext, type MemoryDomainRef, type TeamOperation } from './domain.js';
+import { domainKey, normalizeDomain, DOMAIN_GRANT_SQL, READABLE_DOMAIN_SQL, resolveReadDomains, sameDomain, verifyTeamWriteGrant, type DomainReadContext, type MemoryDomainRef, type TeamOperation } from './domain.js';
 import type { RetrievalConfigInput } from './embedding-profiles.js';
 import { acceptsUnlabelledZhVectors, getZhEmbeddingService, isChineseText, legacyZhEmbeddingIdentity, zhDims, zhEnabled } from './embedding-zh.js';
 import { acceptsUnlabelledLegacyVectors, getEmbeddingService, legacyEmbeddingIdentity } from './embedding.js';
@@ -85,7 +85,7 @@ export * from './graph-types.js';
 const logger = createModuleLogger('graph-memory');
 const personalProfile = "domain_kind='personal' AND domain_id='default' AND session_id IS NULL";
 
-const actionLogSelect='SELECT id,ts,action,node_id AS nodeId,edge_id AS edgeId,from_id AS fromId,to_id AS toId,weight,reason FROM memory_action_log';
+const actionLogSelect='SELECT id,ts,action,node_id AS nodeId,edge_id AS edgeId,from_id AS fromId,to_id AS toId,weight,reason FROM memory_action_log n';
 type LogEntry = {
   id:number; ts:number; action:string; nodeId:string|null; edgeId:string|null;
   fromId:string|null; toId:string|null; weight:number|null; reason:string|null;
@@ -1333,11 +1333,11 @@ export class GraphMemory {
 
   async pendingOrganizationScopes(context?:DomainReadContext) {
     const domains=context?resolveReadDomains(context):undefined;
-    const scope=domains?' AND ('+domains.map(()=>'(domain_kind=? AND domain_id=?)').join(' OR ')+')':'';
+    const scope=domains?' AND '+DOMAIN_GRANT_SQL:'';
     const rows=await this.db!.all<any[]>(`SELECT domain_kind,domain_id,space_id,memory_type,MIN(available_at) next
-      FROM host_work w WHERE status IN ('pending','leased') AND domain_kind!='team'
-      AND (domain_kind!='session' OR EXISTS(SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=w.domain_id AND d.status='active'))
-      ${scope} GROUP BY domain_kind,domain_id,space_id,memory_type ORDER BY next LIMIT 64`,domains?.flatMap(d=>[d.kind,d.id])??[]);
+      FROM host_work n WHERE status IN ('pending','leased') AND domain_kind!='team'
+      AND (domain_kind!='session' OR EXISTS(SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status='active'))
+      ${scope} GROUP BY domain_kind,domain_id,space_id,memory_type ORDER BY next LIMIT 64`,domains?[JSON.stringify(domains)]:[]);
     return rows.map(r=>({domain:{kind:r.domain_kind,id:r.domain_id} as MemoryDomainRef,spaceId:r.space_id,memoryType:r.memory_type}));
   }
   async getProfileHistory(membershipId:string, context?:DomainReadContext) {
@@ -1385,9 +1385,9 @@ export class GraphMemory {
   async listWorkContexts(domains?: MemoryDomainRef[]): Promise<WorkContext[]> {
     const readable = this.workDomains(domains);
     if (!readable.length) return [];
-    const where=readable.map(()=>'(domain_kind=? AND domain_id=?)').join(' OR ');
-    const params=readable.flatMap(domain=>[domain.kind,domain.id]);
-    const rows=await this.db!.all<any>(`SELECT * FROM work_contexts WHERE (${where}) AND NOT EXISTS(SELECT 1 FROM work_collaboration_workspaces w WHERE w.context_id=work_contexts.id) AND (domain_kind != 'session' OR EXISTS (SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=work_contexts.domain_id AND d.status IN ('active','paused'))) ORDER BY updated_at DESC LIMIT 200`,params);
+    const rows=await this.db!.all<any[]>(`SELECT * FROM work_contexts n WHERE ${READABLE_DOMAIN_SQL}
+      AND NOT EXISTS(SELECT 1 FROM work_collaboration_workspaces w WHERE w.context_id=n.id)
+      ORDER BY updated_at DESC LIMIT 200`,[JSON.stringify(readable)]);
     return rows.map((row:any)=>this.workContextRow(row));
   }
   private async readableWorkContext(contextId: string, domains?: MemoryDomainRef[]) {
@@ -1758,14 +1758,10 @@ export class GraphMemory {
     if (readable && !readable.length) return [];
     const where: string[] = [];
     if (humanOnly) where.push(HUMAN_OWNED_NODE_SQL);
-    if (readable) {
-      where.push('(' + readable.map(() => '(n.domain_kind = ? AND n.domain_id = ?)').join(' OR ') + ')');
-      where.push(`(n.domain_kind != 'session' OR EXISTS (
-        SELECT 1 FROM memory_domains d WHERE d.kind = 'session' AND d.id = n.domain_id AND d.status IN ('active','paused')))`);
-    }
+    if (readable) where.push(READABLE_DOMAIN_SQL);
     return this.db!.all('SELECT m.space_id AS spaceId, m.memory_type AS memoryType, SUM(m.active) AS active, COUNT(*) AS total FROM memory_memberships m JOIN nodes n ON n.id = m.memory_id '
       + (where.length ? 'WHERE ' + where.join(' AND ') : '') + ' GROUP BY m.space_id, m.memory_type ORDER BY m.space_id, m.memory_type',
-      readable?.flatMap(d => [d.kind, d.id]) ?? []);
+      readable ? [JSON.stringify(readable)] : []);
   }
 
   async actionLogPage(opts: { before?: number; action?: string; nodeId?: string; limit?: number; context?: DomainReadContext }) {
@@ -1777,13 +1773,14 @@ export class GraphMemory {
       // O04/T17: bounded readers see only entries inside their readable
       // domains — other scopes' content/reasons and unattributed legacy rows
       // are never surfaced. Operators (no context) keep the full audit trail.
-      const readable = resolveReadDomains(opts.context);
-      // Workspace ACLs are independent of memory-domain grants. Ordinary
-      // memory history cannot disclose other collaboration workspaces;
-      // their participants read the authenticated thread event stream.
-      where.push("action NOT LIKE 'collaboration_%'");
-      where.push(readable.length ? '(' + readable.map(() => '(domain_kind = ? AND domain_id = ?)').join(' OR ') + ')' : '0');
-      for (const d of readable) params.push(d.kind, d.id);
+      const grants = JSON.stringify(resolveReadDomains(opts.context));
+      // An edge log is attributed to one endpoint. Its reason can describe both.
+      // Apply access to every reference before LIMIT, so visible pages cannot have gaps.
+      where.push("action NOT LIKE 'collaboration_%'", READABLE_DOMAIN_SQL,
+        `NOT EXISTS (SELECT 1 FROM json_each(json_array(node_id,from_id,to_id)) ref
+         WHERE ref.value IS NOT NULL AND NOT EXISTS (
+           SELECT 1 FROM nodes n WHERE n.id=ref.value AND ${READABLE_DOMAIN_SQL}))`);
+      params.push(grants,grants);
     }
     const limit = Math.min(200, Math.max(1, opts.limit ?? 50));
     const log = await this.db!.all<LogEntry[]>(actionLogSelect + (where.length ? ' WHERE ' + where.join(' AND ') : '') + ' ORDER BY id DESC LIMIT ?', [...params, limit + 1]);
@@ -1962,7 +1959,7 @@ export class GraphMemory {
   async listAssociations(memoryId?: string, options: { context?: DomainReadContext; membershipIds?: string[]; id?:string; includeInactive?:boolean } = {}): Promise<MemoryAssociation[]> {
     const readable = options.context ? resolveReadDomains(options.context) : undefined;
     if ((readable && !readable.length) || (options.membershipIds && !options.membershipIds.length)) return [];
-    const where = [...(options.includeInactive?[]:['x.active = 1', 'y.active = 1']), 'nx.domain_kind = ny.domain_kind', 'nx.domain_id = ny.domain_id'];
+    const where = [...(options.includeInactive?[]:['x.active = 1', 'y.active = 1']), 'n.domain_kind = ny.domain_kind', 'n.domain_id = ny.domain_id'];
     const params: unknown[] = [];
     if (options.id) { where.push('a.id = ?'); params.push(options.id); }
     if (memoryId) { where.push('(x.memory_id = ? OR y.memory_id = ?)'); params.push(memoryId, memoryId); }
@@ -1971,13 +1968,10 @@ export class GraphMemory {
       where.push(`(a.member_a_id IN (${slots}) OR a.member_b_id IN (${slots}))`);
       params.push(...options.membershipIds, ...options.membershipIds);
     }
-    if (readable) for (const alias of ['nx', 'ny']) {
-      where.push('(' + readable.map(() => `(${alias}.domain_kind = ? AND ${alias}.domain_id = ?)`).join(' OR ') + ')');
-      where.push(`(${alias}.domain_kind != 'session' OR EXISTS (SELECT 1 FROM memory_domains d WHERE d.kind = 'session' AND d.id = ${alias}.domain_id AND d.status IN ('active','paused')))`);
-      for (const domain of readable) params.push(domain.kind, domain.id);
-    }
+    // Both endpoint domain columns are constrained equal above.
+    if (readable) { where.push(READABLE_DOMAIN_SQL); params.push(JSON.stringify(readable)); }
     const rows = await this.db!.all<any>(
-      'SELECT a.*, x.version AS version_a, y.version AS version_b, (SELECT json_group_array(json(e.payload)) FROM association_evidence e WHERE e.association_id = a.id) AS evidence_json, nx.id AS memory_a_id, nx.content AS content_a, ny.id AS memory_b_id, ny.content AS content_b FROM memory_associations a JOIN memory_memberships x ON x.id = a.member_a_id JOIN memory_memberships y ON y.id = a.member_b_id JOIN nodes nx ON nx.id = x.memory_id JOIN nodes ny ON ny.id = y.memory_id WHERE ' + where.join(' AND '), params);
+      'SELECT a.*, x.version AS version_a, y.version AS version_b, (SELECT json_group_array(json(e.payload)) FROM association_evidence e WHERE e.association_id = a.id) AS evidence_json, n.id AS memory_a_id, n.content AS content_a, ny.id AS memory_b_id, ny.content AS content_b FROM memory_associations a JOIN memory_memberships x ON x.id = a.member_a_id JOIN memory_memberships y ON y.id = a.member_b_id JOIN nodes n ON n.id = x.memory_id JOIN nodes ny ON ny.id = y.memory_id WHERE ' + where.join(' AND '), params);
     return rows.map((r: any) => ({ id: r.id, spaceId: r.space_id, memoryType: r.memory_type,
       memberAId: r.member_a_id, memberBId: r.member_b_id, weight: r.weight, createdAt: r.created_at, updatedAt: r.updated_at,
       memoryA: { id: r.memory_a_id, content: r.content_a }, memoryB: { id: r.memory_b_id, content: r.content_b },
@@ -3225,9 +3219,8 @@ export class GraphMemory {
     // matching sessionId (normalizeDomain), default is personal + current
     // session. operatorAll is the human workbench whole-graph view.
     if (!opts.operatorAll) {
-      const domains = resolveReadDomains({ domains: opts.domains, sessionId: opts.sessionId });
-      where.push('(' + domains.map(() => "(domain_kind=? AND domain_id=? AND (domain_kind!='session' OR EXISTS (SELECT 1 FROM memory_domains d WHERE d.kind=n.domain_kind AND d.id=n.domain_id AND d.status IN ('active','paused'))))").join(' OR ') + ')');
-      for (const domain of domains) params.push(domain.kind, domain.id);
+      where.push(READABLE_DOMAIN_SQL);
+      params.push(JSON.stringify(resolveReadDomains(opts)));
     }
     if (opts.spaceId || opts.memoryType || opts.activeOnly) {
       const scope = ['m.memory_id = n.id'];

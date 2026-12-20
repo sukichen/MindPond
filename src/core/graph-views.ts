@@ -1,6 +1,6 @@
 import { createModuleLogger } from '../infra/logger.js';
 import { type Database } from 'sqlite';
-import { resolveReadDomains, sameDomain, type DomainReadContext } from './domain.js';
+import { READABLE_DOMAIN_SQL, resolveReadDomains, type DomainReadContext } from './domain.js';
 import { getErrorMessage, MindPondError } from './errors.js';
 import type { GraphMemory } from './graph-memory.js';
 import { HUMAN_OWNED_NODE_SQL, NODE_COLUMNS_NO_EMBEDDING, NODE_COLUMNS_NO_EMBEDDING_N, rowToEdge, rowToNode, safeParse } from './graph-records.js';
@@ -31,17 +31,15 @@ export class GraphViews {
       const target = await this.source.getNodeById(nodeId, { trackAccess: false, context });
       if (!target) throw new Error(`node not found: ${nodeId}`);
     }
-    // NOTE: edge columns are explicitly aliased — bare `e.*, n.*` would let
-    // n.id clobber e.id in the row object (duplicate column names).
-    const rows = await this.db.all<any>(
-      `SELECT e.id AS edge_id, e.from_id, e.to_id, e.label, e.weight, e.created_at AS edge_created_at, n.*, 'out' AS direction
-         FROM edges e JOIN nodes n ON e.to_id = n.id WHERE e.from_id = ?
-       UNION ALL
-       SELECT e.id AS edge_id, e.from_id, e.to_id, e.label, e.weight, e.created_at AS edge_created_at, n.*, 'in' AS direction
-         FROM edges e JOIN nodes n ON e.from_id = n.id WHERE e.to_id = ?`,
-      [nodeId, nodeId]
+    // Keep both directions. Filter before loading a neighbor's text and never fetch its vector.
+    const rows = await this.db.all<any[]>(
+      `SELECT e.id AS edge_id,e.from_id,e.to_id,e.label,e.weight,e.created_at AS edge_created_at,
+        ${NODE_COLUMNS_NO_EMBEDDING_N},e.direction
+       FROM (SELECT *,to_id neighbor,'out' direction FROM edges WHERE from_id=?
+         UNION ALL SELECT *,from_id neighbor,'in' direction FROM edges WHERE to_id=?) e
+       JOIN nodes n ON n.id=e.neighbor ${context?'WHERE '+READABLE_DOMAIN_SQL:''}`,
+      context ? [nodeId,nodeId,JSON.stringify(resolveReadDomains(context))] : [nodeId,nodeId]
     );
-    const readable = context ? resolveReadDomains(context) : null;
     const mapped: { node: MemoryNode; edge: MemoryEdge; direction: 'out' | 'in' }[] = rows.map((r: any) => ({
       node: rowToNode(r),
       edge: {
@@ -54,11 +52,7 @@ export class GraphViews {
       },
       direction: r.direction as 'out' | 'in',
     }));
-    // M02.b: bounded entries never expose neighbors outside the readable set
-    // (associations are same-domain by construction; legacy dimension edges are not).
-    const filtered = readable ? mapped.filter(c => readable.some(d => sameDomain(d, c.node.domain))) : mapped;
-    filtered.sort((a, b) => b.edge.weight - a.edge.weight);
-    return filtered;
+    return mapped.sort((a,b)=>b.edge.weight-a.edge.weight);
   }
 
   /** Operator visualization uses the SAME semantic edges as ripple. Provenance
@@ -68,10 +62,8 @@ export class GraphViews {
     const args:unknown[]=[...(options.spaceId?[options.spaceId]:[]),...(options.memoryType?[options.memoryType]:[])];
     if (options.humanOnly) where.push(HUMAN_OWNED_NODE_SQL);
     if(options.context) {
-      const domains=resolveReadDomains(options.context);
-      where.push(domains.length ? '('+domains.map(()=>'(n.domain_kind=? AND n.domain_id=?)').join(' OR ')+')' : '0');
-      where.push("(n.domain_kind!='session' OR EXISTS(SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused')))");
-      args.push(...domains.flatMap(d=>[d.kind,d.id]));
+      where.push(READABLE_DOMAIN_SQL);
+      args.push(JSON.stringify(resolveReadDomains(options.context)));
     }
     if(!options.includeEvents)where.push("n.dimension!='event' AND n.layer!='L0'");
     if(layer){where.push('n.layer=?');args.push(layer);}
@@ -231,14 +223,12 @@ export class GraphViews {
   }
 
   async getStats(context?:DomainReadContext, {activeOnly = false, humanOnly = false}: {activeOnly?: boolean; humanOnly?: boolean} = {}): Promise<{ total: number; byDimension: Record<Dimension, number>; byLayer: Record<string, number>; bySession: Record<string, number> }> {
-    const domains=context?resolveReadDomains(context):undefined;
-    let where=domains?' WHERE ('+domains.map(()=>'(n.domain_kind=? AND n.domain_id=?)').join(' OR ')+") AND (n.domain_kind!='session' OR EXISTS(SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused')))":'';
-    if (humanOnly) where += (where ? ' AND ' : ' WHERE ') + HUMAN_OWNED_NODE_SQL;
-    if (activeOnly) {
-      where += (where ? ' AND ' : ' WHERE ') +
-        'EXISTS (SELECT 1 FROM memory_memberships m WHERE m.memory_id = n.id AND m.active = 1)';
-    }
-    const parameters=domains?.flatMap(d=>[d.kind,d.id])??[];
+    const filters=[];
+    if (context) filters.push(READABLE_DOMAIN_SQL);
+    if (humanOnly) filters.push(HUMAN_OWNED_NODE_SQL);
+    if (activeOnly) filters.push('EXISTS (SELECT 1 FROM memory_memberships m WHERE m.memory_id = n.id AND m.active = 1)');
+    const where = filters.length ? ' WHERE '+filters.join(' AND ') : '';
+    const parameters=context ? [JSON.stringify(resolveReadDomains(context))] : [];
     const dims = await this.db.all<any>(`SELECT j.value AS dimension, COUNT(*) AS c FROM nodes n, json_each(CASE WHEN n.dimensions IS NULL OR n.dimension='event' THEN json_array(n.dimension) ELSE n.dimensions END) j${where} GROUP BY j.value`,parameters);
     const layers = await this.db.all<{ layer: string | null; c: number }[]>(`SELECT layer, COUNT(*) as c FROM nodes n${where} GROUP BY layer`,parameters);
     const byDim: Record<string, number> = {};

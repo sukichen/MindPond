@@ -64,6 +64,14 @@ export function resolveReadDomains(context: DomainReadContext): MemoryDomainRef[
   ];
 }
 
+// Read queries alias their domain-bearing row as n and bind one JSON array
+// from resolveReadDomains. Empty grants match nothing, even for personal/default.
+export const DOMAIN_GRANT_SQL = `(n.domain_kind,n.domain_id) IN (
+  SELECT json_extract(value,'$.kind'),json_extract(value,'$.id') FROM json_each(?))`;
+export const OPEN_SESSION_SQL = `(n.domain_kind!='session' OR EXISTS (
+  SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused')))`;
+export const READABLE_DOMAIN_SQL = DOMAIN_GRANT_SQL + ' AND ' + OPEN_SESSION_SQL;
+
 /** The host creates this only from a real user event. Keep the secret in the
  * host/service configuration, never in an agent prompt or MCP tool. */
 export function signTeamWriteGrant(grant: TeamWriteGrant, secret: string): string {
