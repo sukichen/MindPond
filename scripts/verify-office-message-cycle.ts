@@ -1,3 +1,4 @@
+import {approveRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Real SQLite lifecycle, cross-connection claiming, recovery, feedback and budgets. */
 import assert from 'node:assert/strict';
@@ -18,7 +19,7 @@ try{
   const people=[];
   for(const name of ['a','b','c']){
     const a=actor(name),application=await graph.roles.application({action:'submit',name,introduction:'Synthetic fixture',reason:'Test',key:name},a);
-    const role=await graph.roles.review({applicationId:application.applicationId,expectedRevision:1,action:'approve'},admin);people.push({...a,roleId:role.roleId,roleBindingId:role.bindingId,roleBindingEpoch:1});
+    const role=await approveRole(graph, application, admin);people.push({...a,roleId:role.roleId,roleBindingId:role.bindingId,roleBindingEpoch:1});
   }
   const [a,b,c]=people;
   await graph.roles.configureOffice({id:'room',title:'Synthetic room',state:'active',expectedRevision:0,seats:people.map((p,n)=>({id:'seat-'+n,agentId:'cli',roleId:p.roleId,label:String(n),role:'Self defined duty'}))},admin);

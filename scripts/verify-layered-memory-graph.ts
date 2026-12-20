@@ -1,4 +1,5 @@
 /** Exercise the public layered MCP, actual ripple scoring and writer-time ACLs. */
+import {approveRole,type ApprovedRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -19,11 +20,11 @@ const client=new Client({name:'graph-fixture',version:'1'}),service=createOwnerM
 try {
   await graph.init();
   await graph.offices.configureAgent({id:'host',principal:'human',name:'Fixture Codex',host:'codex',state:'active',expectedRevision:0},admin);
-  const roles=[];
+  const roles: ApprovedRole[]=[];
   for(const chat of ['worker','other']){
     const actor={...admin,operator:false,agentId:'host',transport:'http-mcp' as const,runtimeId:roleRuntimeId('human','host','codex',chat)};
     const app=await graph.roles.application({action:'submit',name:chat,introduction:'Fictional role',reason:'Graph isolation',key:'apply'},actor);
-    roles.push(await graph.roles.review({action:'approve',applicationId:app.applicationId,expectedRevision:1},admin));
+    roles.push(await approveRole(graph, app, admin));
   }
   const seats=roles.map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Member '+i,role:'member'}));
   await graph.roles.configureOffice({id:'room',title:'Fixture office',state:'active',expectedRevision:0,seats},admin);

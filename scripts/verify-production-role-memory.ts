@@ -1,4 +1,5 @@
 /** Production regressions: real SQLite, MCP and HTTP; no model or live data. */
+import {approveRole} from './helpers/role-fixture.js';
 import { testWeb } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -23,7 +24,7 @@ const web = (extra: NodeJS.ProcessEnv = {}) => testWeb(path.join(dir, 'fixture.d
 try{
   await graph.init();await graph.offices.configureAgent({id:'host',principal:'human',name:'Fixture host',host:'opencode',state:'active',expectedRevision:0},admin);
   const app=await graph.roles.application({action:'submit',name:'Fixture role',introduction:'Fictional',reason:'Regression',key:'apply'},actor);
-  const role=await graph.roles.review({action:'approve',applicationId:app.applicationId,expectedRevision:1},admin);
+  const role=await approveRole(graph, app, admin);
   service=createOwnerMemoryServer(graph,{trusted:actor});client=new Client({name:'role-regression',version:'1'});const [x,y]=InMemoryTransport.createLinkedPair();await Promise.all([service.server.connect(x),client.connect(y)]);
   const tool=async(name:string,args:Record<string,unknown>)=>{const r=await client!.callTool({name,arguments:args});return {r,data:JSON.parse((r.content as any[])[0].text)};};
   const owner=await graph.memoryOwners.domain({kind:'agent',id:role.roleId});
@@ -48,7 +49,7 @@ try{
   await assert.rejects(graph.memoryOwners.allocate([human.id],role.roleId),/allocation failure/);assert.equal(await count(),initial,'copy, receipt and provenance must roll back together');
   await db.exec('DROP TRIGGER allocation_failure');const copy=(await graph.memoryOwners.allocate([human.id],role.roleId)).copies[0];assert.equal((await graph.memoryOwners.present((await graph.getNodeById(copy.copyId))!)).provenance.sourceId,human.id);
   const newActor={...actor,runtimeId:'new-chat'};const activation=await graph.roles.connectionRequest(newActor);assert(activation);
-  const application=await graph.roles.application({action:'submit',name:'New chat',introduction:'Fictional',reason:'Regression',key:'new-chat'},newActor);
+  const application=await graph.roles.application({action:'submit',name:'New chat',introduction:'Fictional',reason:'Regression',key:'new-chat'},newActor);assert('applicationId' in application);
   assert.equal(await graph.roles.connectionRequest(newActor),null);assert(!(await graph.roles.registry(admin)).connections.some((r:any)=>r.runtime_id==='new-chat'),'pending application must not also appear as activation');
   await graph.roles.application({action:'cancel',applicationId:application.applicationId,key:'cancel-new'},newActor);
   const a=await graph.roles.connectionRequest({...actor,runtimeId:'move-a'}),b=await graph.roles.connectionRequest({...actor,runtimeId:'move-b'});

@@ -1,4 +1,5 @@
 /** Real MCP handlers, HTTP human controls and two SQLite connections; fictional knowledge only. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -19,7 +20,7 @@ try{
  await graph.init();const db=(graph as any).db;
  for(const [id,principal] of [['host','human'],['foreign-host','foreign']])await graph.offices.configureAgent({id,principal,name:'Synthetic '+id,host:'codex',state:'active',expectedRevision:0},admin);
  const actor=(chat:string,foreign=false)=>({v:1 as const,principal:foreign?'foreign':'human',agentId:foreign?'foreign-host':'host',transport:'http-mcp' as const,runtimeId:roleRuntimeId(foreign?'foreign':'human',foreign?'foreign-host':'host','codex',chat),issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER});
- const makeRole=async(chat:string,foreign=false)=>{const p=await graph.roles.application({action:'submit',name:'Synthetic '+chat,introduction:'Fictional responsibility',reason:'Cross-role knowledge regression',key:'apply'},actor(chat,foreign));return graph.roles.review({action:'approve',applicationId:p.applicationId,expectedRevision:1},admin);};
+ const makeRole=async(chat:string,foreign=false)=>{const p=await graph.roles.application({action:'submit',name:'Synthetic '+chat,introduction:'Fictional responsibility',reason:'Cross-role knowledge regression',key:'apply'},actor(chat,foreign));return approveRole(graph, p, admin);};
  const curator=await makeRole('curator'),b=await makeRole('b'),c=await makeRole('c'),foreign=await makeRole('foreign',true);
  await graph.roles.configureOffice({id:'own-office',title:'Synthetic own office',state:'active',expectedRevision:0,seats:[{id:'curator-seat',roleId:curator.roleId,label:'Curator',role:'member'},{id:'c-seat',roleId:c.roleId,label:'C',role:'member'}]},admin);
  await graph.roles.configureOffice({id:'target-office',title:'Synthetic target office',state:'active',expectedRevision:0,seats:[{id:'b-seat',roleId:b.roleId,label:'B',role:'member'}]},admin);

@@ -1,3 +1,4 @@
+import {approveRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Real browser admin HTTP routes and FK-enforced temporary SQLite database. */
 import assert from 'node:assert/strict';
@@ -26,7 +27,7 @@ try {
     const actor:TrustedCallContext={v:1,principal:'owner',agentId:'connector',runtimeId:'chat-'+name,transport:'http-mcp',issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
     const introduction=name==='小栗'?'擅长整理交通选择与预算':name==='小麦'?'擅长安排景点与每日路线':'擅长记录讨论结果与待确认事项';
     const application=await graph.roles.application({action:'submit',name,introduction,reason:'一起整理两天一夜的出游计划',key:'apply-'+name},actor);
-    const approved=await graph.roles.review({applicationId:application.applicationId,expectedRevision:1,action:'approve'},admin);
+    const approved=await approveRole(graph, application, admin);
     return {...actor,roleId:approved.roleId,roleBindingId:approved.bindingId,roleBindingEpoch:1};
   };
   const a=await makeRole('小栗'),b=await makeRole('小麦'),c=await makeRole('小桃');

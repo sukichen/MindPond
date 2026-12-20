@@ -1,4 +1,5 @@
 /** End-to-end Office send + wait through the shipped stdio bridge and JSON-mode HTTP gateway. */
+import {approveRole,type ApprovedRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -35,10 +36,10 @@ const client = new Client({ name: 'remote-wait-fixture', version: '1' });
 try {
     await graph.init();
     await graph.offices.configureAgent({ id: 'host', principal: 'human', name: 'Fixture', host: 'generic-http-mcp', state: 'active', expectedRevision: 0 }, admin);
-    const roles = [];
+    const roles: ApprovedRole[]=[];
     for (const name of ['sender', 'receiver']) {
         const application = await graph.roles.application({ action: 'submit', name, introduction: 'Synthetic long wait', reason: 'Fixture', key: 'apply' }, actor(name));
-        roles.push(await graph.roles.review({ action: 'approve', applicationId: application.applicationId, expectedRevision: 1 }, admin));
+        roles.push(await approveRole(graph, application, admin));
     }
     const allowedHosts = ['127.0.0.1'];
     network = createNetworkMcpApp(graph, { allowedHosts, configuration: async () => configuration });

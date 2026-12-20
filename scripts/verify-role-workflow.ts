@@ -1,4 +1,5 @@
 /** Real HTTP MCP + browser control plane, isolated DB, no model calls/secrets. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import { COLLABORATION_LEARNING } from '../src/core/collaboration-learning.js';
 import fs from 'node:fs/promises';
@@ -108,7 +109,7 @@ try {
   // Native metadata is request-local even when a transport is multiplexed.
   const metaA = { 'ai.opencode/sessionID': 'native-a' }, metaB = { 'ai.opencode/sessionID': 'native-b' };
   const nativeApp = await call(noContext, 'role_application', { action: 'submit', name: 'Native', introduction: 'Synthetic metadata fixture only.', reason: 'Test native metadata routing, not a real host claim.', key: 'native' }, metaA);
-  await graph.roles.review({ applicationId: nativeApp.applicationId, expectedRevision: 1, action: 'approve' }, admin);
+  await approveRole(graph, nativeApp, admin);
   assert.equal((await call(noContext, 'role_sync', {}, metaA)).state, 'active');
   assert.equal((await call(noContext, 'role_sync', {}, metaB)).state, 'unregistered');
   assert.equal((await call(a, 'role_sync', {}, metaB)).state, 'unregistered', 'real chat metadata wins over installation header');

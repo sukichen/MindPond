@@ -1,4 +1,5 @@
 /** Real MCP roles and human HTTP controls, isolated SQLite and deterministic expiry. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -29,7 +30,7 @@ try{
  const post=(route:string,body:any,cookie='',origin=base)=>fetch(base+'/api/office-admin/'+route,{method:'POST',headers:{'Content-Type':'application/json',Origin:origin,Cookie:cookie},body:JSON.stringify(body)});
  const login=await post('login',{operatorKey:'fixture-control'}),cookie=login.headers.get('set-cookie')!.split(';')[0];
  const manage=async(route:string,body:any)=>{const r=await post(route,body,cookie);assert.equal(r.status,200,await r.clone().text());return r.json() as Promise<any>;};
- const roles:any[]=[];for(const chat of ['a','b','c','d']){const p=await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Lock fixture',reason:'Verify human control',key:'apply'},chat);roles.push(await graph.roles.review({action:'approve',applicationId:p.applicationId,expectedRevision:1},admin));}
+ const roles:any[]=[];for(const chat of ['a','b','c','d']){const p=await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Lock fixture',reason:'Verify human control',key:'apply'},chat);roles.push(await approveRole(graph, p, admin));}
  const seats=roles.map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Member '+i,role:'member'}));await graph.roles.configureOffice({id:'office',title:'Synthetic office',state:'active',expectedRevision:0,seats},admin);
  const create=(key:string,participants:string[])=>({action:'create',officeId:'office',title:key,question:'What is verified?',doneWhen:'Verified conclusion',participants,key,ttlHours:1});
  const room=await call('office_discussion',create('first',[roles[1].roleId,roles[3].roleId])),id=room.room.id;

@@ -54,7 +54,6 @@ try {
   console.log('PASS edit history restores complete body/sources/dimensions/anchors as a new revision; old replay cannot overwrite it');
 
   const edit=await g.editMemory(n.id,{content:original+' A second review is pending.',expectedUpdatedAt:restored.updatedAt});
-  const after=await get(n.id);
   await g.updateNodeContent(n.id,'A concurrent legacy caller changed the body.');
   await assert.rejects(g.restoreMemoryEdit(n.id,{revisionId:edit.revisionId,expectedUpdatedAt:(await get(n.id)).updatedAt,reason:'stale target'}),/stale_version/);
   assert.equal((await get(n.id)).content,'A concurrent legacy caller changed the body.');

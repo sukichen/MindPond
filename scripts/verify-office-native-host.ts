@@ -1,4 +1,5 @@
 /** Opt-in real native-client long-call test. No production data or auth is changed. */
+import {approveRole} from './helpers/role-fixture.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,7 +23,7 @@ try {
     const configFile = path.join(dir, 'accounts.json'), tokenFile = path.join(dir, 'token');
     await issueNetworkGrant({ configFile, tokenFile, principal: 'owner', agentId: 'fixture' });
     const label = 'native-' + values.client, actor = { v: 1 as const, principal: 'owner', agentId: 'fixture', transport: 'http-mcp' as const, runtimeId: roleRuntimeId('owner', 'fixture', 'header', label), issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
-    const application: any = await graph.roles.application({ action: 'submit', name: 'Native transport fixture', introduction: 'Disposable test only', reason: 'Explicit long-call verification', key: 'apply' }, actor), approved = await graph.roles.review({ applicationId: application.applicationId, expectedRevision: 1, action: 'approve' }, admin);
+    const application: any = await graph.roles.application({ action: 'submit', name: 'Native transport fixture', introduction: 'Disposable test only', reason: 'Explicit long-call verification', key: 'apply' }, actor), approved = await approveRole(graph, application, admin);
     const allowedHosts = ['127.0.0.1'];
     network = createNetworkMcpApp(graph, { configuration: () => readNetworkConfiguration(configFile), allowedHosts });
     server = network.app.listen(0, '127.0.0.1');

@@ -1,4 +1,5 @@
 /** Cross-process records, authorization, protocol handles and complete-context recovery. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -24,7 +25,7 @@ try {
     await graph.offices.configureAgent({ id: 'cli', principal: 'owner', name: 'Fixture', host: 'codex', state: 'active', expectedRevision: 0 }, admin);
     for (const runtimeId of ['a', 'b', 'c']) {
         const actor: TrustedCallContext = { v: 1, principal: 'owner', agentId: 'cli', transport: 'http-mcp', runtimeId, domains: [{ kind: 'personal', id: runtimeId }], issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
-        const application = await graph.roles.application({ action: 'submit', name: runtimeId, introduction: 'Fixture role ' + runtimeId, reason: 'Isolated test', key: runtimeId }, actor), role = await graph.roles.review({ applicationId: application.applicationId, expectedRevision: 1, action: 'approve' }, admin);
+        const application = await graph.roles.application({ action: 'submit', name: runtimeId, introduction: 'Fixture role ' + runtimeId, reason: 'Isolated test', key: runtimeId }, actor), role = await approveRole(graph, application, admin);
         actor.domains=[await graph.memoryOwners.domain({kind:'agent',id:role.roleId})];
         actors.push({ ...actor, roleId: role.roleId, roleBindingId: role.bindingId, roleBindingEpoch: 1 });
     }

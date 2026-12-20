@@ -1,5 +1,6 @@
 /** Actual HTTP Memory calls, complete capability accounting and runtime
  * semantics. A healthy library-only test is not a usable agent interface. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -27,7 +28,7 @@ try{
  for(const chat of ['worker','other']){
   const actor={...admin,operator:false,agentId:'host',transport:'http-mcp' as const,runtimeId:roleRuntimeId('human','host','codex',chat)};
   const app=await graph.roles.application({action:'submit',name:chat,introduction:'Fictional capability reviewer',reason:'Public API regression',key:'apply'},actor);
-  roles.push(await graph.roles.review({action:'approve',applicationId:app.applicationId,expectedRevision:1},admin));
+  roles.push(await approveRole(graph, app, admin));
  }
  const seats=roles.map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Member '+i,role:'member'}));
  await graph.roles.configureOffice({id:'room',title:'Fixture room',state:'active',expectedRevision:0,seats},admin);

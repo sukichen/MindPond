@@ -1,4 +1,5 @@
 /** Public HTTP and stdio bridge enforce the same role identity and distinct catalogs. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -27,7 +28,7 @@ try{
  const office=await connect('one'),office2=await connect('two'),memory=await connect('one','/memory/mcp'),memory2=await connect('two','/memory/mcp');
  assert((await office.listTools()).tools.every(t=>!t.name.startsWith('memory_')));assert((await memory.listTools()).tools.every(t=>t.name.startsWith('memory_')));
  const roles=[];
- for(const c of [office,office2]){const app=await call(c,'role_application',{action:'submit',name:'Fictional',introduction:'Fixture',reason:'Network identity',key:'apply'},'chat');assert(!app.r.isError,JSON.stringify(app));roles.push(await graph.roles.review({action:'approve',applicationId:app.data.applicationId,expectedRevision:1},admin));}
+ for(const c of [office,office2]){const app=await call(c,'role_application',{action:'submit',name:'Fictional',introduction:'Fixture',reason:'Network identity',key:'apply'},'chat');assert(!app.r.isError,JSON.stringify(app));roles.push(await approveRole(graph, app.data, admin));}
  const identity=await call(memory,'memory_identity',{},'chat');assert.equal(identity.data.owner.id,roles[0].roleId);assert.equal(identity.data.identity.bindingId,(await call(office,'role_sync',{},'chat')).data.identity.bindingId);
  const missing=await call(memory,'memory_save',{content:'Must not save as a human',idempotencyKey:'missing'});assert(missing.r.isError);assert.equal(missing.data.error.code,'identity_required','static installation header cannot replace native chat identity');
  const saved=await call(memory,'memory_save',{content:'Role one network knowledge',idempotencyKey:'save'},'chat');assert(!saved.r.isError,JSON.stringify(saved));assert.equal(saved.data.owner.id,roles[0].roleId);

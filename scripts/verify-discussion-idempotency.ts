@@ -1,4 +1,5 @@
 /** Real SQLite, approved roles and public core operations; no transport or model needed. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -12,7 +13,7 @@ try{
  await graph.init();
  await graph.offices.configureAgent({id:'host',principal:'human',name:'Synthetic host',host:'codex',state:'active',expectedRevision:0},admin);
  const actor=(chat:string)=>({v:1 as const,principal:'human',agentId:'host',transport:'http-mcp' as const,runtimeId:roleRuntimeId('human','host','codex',chat),runtimeMode:'codex_metadata' as const,nativeChatId:chat,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER});
- const makeRole=async(chat:string)=>{const p=await graph.roles.application({action:'submit',name:'Synthetic '+chat,introduction:'Synthetic duty',reason:'Review discussion retries',key:'apply'},actor(chat));return graph.roles.review({applicationId:p.applicationId,expectedRevision:1,action:'approve'},admin);};
+ const makeRole=async(chat:string)=>{const p=await graph.roles.application({action:'submit',name:'Synthetic '+chat,introduction:'Synthetic duty',reason:'Review discussion retries',key:'apply'},actor(chat));return approveRole(graph, p, admin);};
  const a=await makeRole('a'),b=await makeRole('b');
  await graph.roles.configureOffice({id:'office',title:'Synthetic office',state:'active',expectedRevision:0,seats:[{id:'seat-a',roleId:a.roleId,label:'A',role:'member'},{id:'seat-b',roleId:b.roleId,label:'B',role:'member'}]},admin);
  const create=await graph.discussions.run({action:'create',officeId:'office',title:'One question',question:'Verify harmless retries',doneWhen:'A verified result',participants:[b.roleId],key:'create'},actor('a')),id=create.room.id;

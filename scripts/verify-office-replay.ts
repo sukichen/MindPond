@@ -1,3 +1,4 @@
+import {approveRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Real browser-admin routes and SQLite: replay is read-only, bounded and office-scoped. */
 import assert from 'node:assert/strict';
@@ -15,7 +16,7 @@ let server:ReturnType<ReturnType<typeof express>['listen']>|undefined;
 try{
   await graph.init();const db=(graph as any).db;
   await graph.offices.configureAgent({id:'connector',principal:'owner',name:'Fixture',host:'codex',state:'active',expectedRevision:0},admin);
-  const enroll=async(name:string)=>{const a:TrustedCallContext={v:1,principal:'owner',agentId:'connector',runtimeId:name,transport:'http-mcp',issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};const apply=await graph.roles.application({action:'submit',name,introduction:'Fixture role',reason:'Replay',key:'apply-'+name},a);const approved=await graph.roles.review({action:'approve',applicationId:apply.applicationId,expectedRevision:1},admin);return {...a,roleId:approved.roleId,roleBindingId:approved.bindingId,roleBindingEpoch:1};};
+  const enroll=async(name:string)=>{const a:TrustedCallContext={v:1,principal:'owner',agentId:'connector',runtimeId:name,transport:'http-mcp',issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};const apply=await graph.roles.application({action:'submit',name,introduction:'Fixture role',reason:'Replay',key:'apply-'+name},a);const approved=await approveRole(graph, apply, admin);return {...a,roleId:approved.roleId,roleBindingId:approved.bindingId,roleBindingEpoch:1};};
   const a=await enroll('小栗'),b=await enroll('小麦');
   for(const id of ['one','two'])await seedHistoricalOffice(graph,{id,title:id,state:'active',expectedRevision:0,seats:[{id:id+'-a',agentId:'connector',roleId:a.roleId,label:'A'},{id:id+'-b',agentId:'connector',roleId:b.roleId,label:'B'}]},admin);
   for(let n=0;n<105;n++)await graph.building.message({action:'send',officeId:'one',recipient:b.roleId,body:n===30?'长正文'.repeat(2000):'消息 '+n,key:'history-'+n},a);

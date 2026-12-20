@@ -44,7 +44,7 @@ if(process.argv[2]==='--worker') {
     for(const maxDegree of [NaN,Infinity,0])assert.throws(()=>new GraphMemory('.',{maxDegree,dbPath}));
     await graph.init();
     const hub=await create('hub');
-    const neighbours=[];
+    const neighbours: Awaited<ReturnType<typeof create>>[]=[];
     for(let i=0;i<6;i++) {
       const node=await create('neighbour '+i);neighbours.push(node);
       await (i%2?link(node,hub,0.4+i*0.05):link(hub,node,0.4+i*0.05));
@@ -105,7 +105,7 @@ if(process.argv[2]==='--worker') {
     process.env.MEMORY_TEAM_AUTH_SECRET=randomBytes(32).toString('hex');
     const teamGrant=signTeamWriteGrant({v:1,authorizationId:'degree-fixture',teamId:'degree-team',requestId:'fixture-user-request',operations:['save'],issuedAt:Date.now()-1000,expiresAt:Date.now()+60000},process.env.MEMORY_TEAM_AUTH_SECRET);
     const privateSource=await create('private reference source','team-reference');
-    const teamNodes=[];
+    const teamNodes: Awaited<ReturnType<typeof graph.saveMemory>>[]=[];
     for(let i=0;i<7;i++)teamNodes.push(await graph.saveMemory('team reference '+i,{dimensions:['work'],domain:{kind:'team',id:'degree-team'},teamAuthorization:teamGrant,memberships:[{spaceId:'team-reference',memoryType:'work'}]}));
     const readable={domains:[{kind:'personal' as const,id:'default'},{kind:'team' as const,id:'degree-team'}]};
     const reference=(i:number,weight:number)=>graph.linkTeamReference(privateSource.member.id,teamNodes[i].memberships[0].id,{reason:'fixture knowledge dependency',context:'private reference capacity'},weight,readable);

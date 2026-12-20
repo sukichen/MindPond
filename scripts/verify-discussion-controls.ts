@@ -1,4 +1,5 @@
 /** Actual HTTP MCP and user control-plane regression: bounded meetings and exit delivery. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -37,7 +38,7 @@ try{
  const login=await fetch(base+'/api/office-admin/login',{method:'POST',headers:{'Content-Type':'application/json',Origin:base},body:JSON.stringify({operatorKey:'synthetic-control'})});assert.equal(login.status,200);const cookie=login.headers.get('set-cookie')!.split(';')[0];
  const manage=async(args:any)=>{const response=await fetch(base+'/api/office-admin/discussions',{method:'POST',headers:{'Content-Type':'application/json',Origin:base,Cookie:cookie},body:JSON.stringify(args)});return {status:response.status,body:await response.json() as any};};
  const roles:any[]=[];
- for(const chat of ['a','b','c','d']){const application=await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'A regression-only role',reason:'Verify meetings',key:'apply'},chat);roles.push(await graph.roles.review({applicationId:application.applicationId,expectedRevision:1,action:'approve'},admin));}
+ for(const chat of ['a','b','c','d']){const application=await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'A regression-only role',reason:'Verify meetings',key:'apply'},chat);roles.push(await approveRole(graph, application, admin));}
  const seats=roles.slice(0,3).map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Seat '+i,role:'member'}));
  await graph.roles.configureOffice({id:'office',title:'Regression office',state:'active',expectedRevision:0,seats},admin);
  const external=await call('office_message',{action:'send',recipient:roles[0].roleId,body:'External pre-meeting work',key:'old-work'},'c');

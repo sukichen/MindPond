@@ -1,4 +1,5 @@
 /** Synthetic SQLite + actual MCP handlers. No real hosts, models or production data. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';import os from 'node:os';import path from 'node:path';import {performance} from 'node:perf_hooks';
 import express from 'express';
@@ -15,7 +16,7 @@ const test=async(name:string,run:()=>Promise<void>)=>{try{await drainInbox();awa
 const rejects=(run:()=>Promise<unknown>,code:string)=>assert.rejects(run,(e:any)=>{assert.equal(e.code,code,e.message);assert(e.nextAction);return true;});
 try{
  await graph.init();await graph.offices.configureAgent({id:'host',principal:'human',name:'Synthetic host',host:'generic',state:'active',expectedRevision:0},admin);
- const roles=[];for(const name of ['a','b','c']){const p=await graph.roles.application({action:'submit',name:'Synthetic '+name,introduction:'Fictional test role',reason:'Send-wait regression',key:'apply'},actor(name));roles.push((await graph.roles.review({action:'approve',applicationId:p.applicationId,expectedRevision:1},admin)).roleId);}
+ const roles: string[]=[];for(const name of ['a','b','c']){const p=await graph.roles.application({action:'submit',name:'Synthetic '+name,introduction:'Fictional test role',reason:'Send-wait regression',key:'apply'},actor(name));roles.push((await approveRole(graph, p, admin)).roleId);}
  await graph.roles.configureOffice({id:'room',title:'Fixture room',state:'active',expectedRevision:0,seats:roles.map((roleId,n)=>({id:'seat-'+n,roleId,label:'Fixture',role:'member'}))},admin);
  await peer.init();const db=(graph as any).db;
  service=createMemoryMcpServer(graph,{trusted:actor('a'),authorizeWait:async()=>{if(!authorized)throw new MindPondError('scope_denied','Synthetic credential revoked');}});client=new Client({name:'send-wait-fixture',version:'1'});const [s,c]=InMemoryTransport.createLinkedPair();await Promise.all([service.server.connect(s),client.connect(c)]);

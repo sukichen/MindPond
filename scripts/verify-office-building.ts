@@ -1,4 +1,5 @@
 /** Real HTTP MCP, clean initialization, neutral messages and arbitrary containers. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import { COLLABORATION_LEARNING } from '../src/core/collaboration-learning.js';
 import fs from 'node:fs/promises';
@@ -80,7 +81,7 @@ try {
         const application = await call(client, 'role_application', input);
         assert(!(await client.listTools()).tools.some(t=>'roleContext' in (t.inputSchema.properties??{})),'models cannot select identity');
         assert.equal((await call(client, 'role_application', input)).applicationId, application.applicationId);
-        const approved = await graph.roles.review({ applicationId: application.applicationId, expectedRevision: 1, action: 'approve' }, admin);
+        const approved = await approveRole(graph, application, admin);
         assigned.push({ ...approved, sessionLabel:sessionLabels.get(client) });
     }
     const [ra, rb, rc] = assigned;

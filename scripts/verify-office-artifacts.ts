@@ -1,4 +1,5 @@
 /** Real MCP + raw HTTP + isolated SQLite/disk; all credentials/files are synthetic. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -50,7 +51,7 @@ try{
  const call=async(name:string,args:any={},chat='a')=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
  const denied=async(args:any,code:string,chat='a',name='office_artifact')=>{const r:any=await raw(name,args,chat);assert(r.isError,JSON.stringify(r));let parsed;try{parsed=JSON.parse(r.content[0].text);}catch{assert.equal(code,'invalid_input');assert.match(r.content[0].text,/validat|invalid|argument/i);return;}assert.equal(parsed.error.code,code,JSON.stringify(r));};
  const roles:any[]=[];
- for(const chat of ['a','b','c']){const application=await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Generic files only',reason:'Artifact regression',key:'apply'},chat);roles.push(await graph.roles.review({action:'approve',applicationId:application.applicationId,expectedRevision:1},admin));}
+ for(const chat of ['a','b','c']){const application=await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Generic files only',reason:'Artifact regression',key:'apply'},chat);roles.push(await approveRole(graph, application, admin));}
  const seats=roles.slice(0,2).map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Synthetic duty',role:'member'}));await graph.roles.configureOffice({id:'room',title:'Synthetic office',state:'active',expectedRevision:0,seats},admin);await graph.roles.configureOffice({id:'outside',title:'Synthetic other office',state:'active',expectedRevision:0,seats:[{id:'outside-seat',roleId:roles[2].roleId,label:'Other',role:'member'}]},admin);
  assert((await client.listTools()).tools.some(t=>t.name==='office_artifact'));assert(!(await client.listTools()).tools.some(t=>t.name.startsWith('memory_')));
  const headers=(chat='a',extra:Record<string,string>={})=>({Authorization:'Bearer '+token,'X-MindPond-Meta':JSON.stringify({threadId:chat}),...extra});
@@ -125,14 +126,14 @@ try{
  // Existing generic connection identity and pinned-role credentials use the same byte plane.
  const genericTransport=new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+otherToken,'X-MindPond-Identity':'connection'}}});const generic=new Client({name:'synthetic-generic',version:'1'});clients.push(generic);await generic.connect(genericTransport);
  const genericCall=async(name:string,arguments_:any)=>{const r:any=await generic.callTool({name,arguments:arguments_});assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
- const application=await genericCall('role_application',{action:'submit',name:'Generic file role',introduction:'Files',reason:'Synthetic',key:'apply'});await graph.roles.review({action:'approve',applicationId:application.applicationId,expectedRevision:1},admin);
+ const application=await genericCall('role_application',{action:'submit',name:'Generic file role',introduction:'Files',reason:'Synthetic',key:'apply'});await approveRole(graph, application, admin);
  const genericMeta=await genericCall('office_artifact',{action:'prepare',filename:'generic.txt',mime:'text/plain',size:4,sha256:sha(Buffer.from('file')),key:'file'});
  const genericHeaders={Authorization:'Bearer '+otherToken,'X-MindPond-Identity':'connection'};
  assert.equal((await fetch(base+genericMeta.transfer.path,{method:'PUT',headers:genericHeaders,body:'file'})).status,201);assert.equal(await (await fetch(base+genericMeta.transfer.path,{headers:genericHeaders})).text(),'file');
  const pinned=await graph.memoryOwners.issue(roles[0].roleId);assert.equal((await fetch(base+privateFile.transfer.path,{headers:{Authorization:'Bearer '+pinned.token}})).status,200);
  const otherSession=genericTransport.sessionId!;assert.equal((await get(id,'a',{'Mcp-Session-Id':otherSession})).status,404);
  // Signed host correlation is bound to the exact method and artifact; unverified metadata never reuses a chat.
- const oc={...actor('oc'),runtimeId:roleRuntimeId('human','host','opencode','oc'),runtimeMode:'opencode_metadata' as const};const ocApply=await graph.roles.application({action:'submit',name:'Signed host role',introduction:'Files',reason:'Synthetic',key:'apply'},oc);await graph.roles.review({action:'approve',applicationId:ocApply.applicationId,expectedRevision:1},admin);
+ const oc={...actor('oc'),runtimeId:roleRuntimeId('human','host','opencode','oc'),runtimeMode:'opencode_metadata' as const};const ocApply=await graph.roles.application({action:'submit',name:'Signed host role',introduction:'Files',reason:'Synthetic',key:'apply'},oc);await approveRole(graph, ocApply, admin);
  const ocMeta=await graph.artifacts.run({action:'prepare',filename:'signed.txt',mime:'text/plain',size:4,sha256:sha(Buffer.from('file')),key:'signed'},oc);
  const proof=signHostSession('oc','office_artifact_transfer',{method:'PUT',artifactId:ocMeta.artifact.artifactId},token);
  assert.equal((await fetch(base+ocMeta.transfer.path,{method:'PUT',headers:{Authorization:'Bearer '+token,'X-MindPond-Host-Context':proof},body:'file'})).status,201);
@@ -162,7 +163,7 @@ try{
  const crossToken=randomBytes(32).toString('base64url');configuration.grants.push({principal:'another-human',agentId:'another-host',credentialId:'another-host',tokenHash:tokenDigest(crossToken),domains:[],toolProfile:'office'});
  await graph.offices.configureAgent({id:'another-host',principal:'another-human',name:'Synthetic independent host',host:'generic-http-mcp',state:'active',expectedRevision:0},admin);
  const crossActor={v:1 as const,principal:'another-human',agentId:'another-host',transport:'http-mcp' as const,runtimeId:roleRuntimeId('another-human','another-host','credential','another-host'),runtimeMode:'credential' as const,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
- const crossApply=await graph.roles.application({action:'submit',name:'Another human role',introduction:'Fictional files',reason:'Synthetic',key:'apply'},crossActor);const crossRole=await graph.roles.review({action:'approve',applicationId:crossApply.applicationId,expectedRevision:1},admin);
+ const crossApply=await graph.roles.application({action:'submit',name:'Another human role',introduction:'Fictional files',reason:'Synthetic',key:'apply'},crossActor);const crossRole=await approveRole(graph, crossApply, admin);
  await denied({action:'prepare',filename:'external.txt',mime:'text/plain',size:4,sha256:sha(Buffer.from('file')),scope:'recipients',recipients:[crossRole.roleId],key:'unapproved-cross'},'scope_denied');
  await graph.roles.link({sender:roles[0].roleId,recipient:crossRole.roleId,enabled:true},admin);
  const crossFile=await prepare(Buffer.from('file'),{scope:'recipients',recipients:[crossRole.roleId]});await put(crossFile.artifact.artifactId,Buffer.from('file'));

@@ -1,5 +1,6 @@
 /** Exercise the human workbench against its actual HTTP server and stored
  * namespace mappings. No live database, credentials, models or external I/O. */
+import {approveRole} from './helpers/role-fixture.js';
 import { testWeb } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -18,7 +19,7 @@ try{
  await graph.offices.configureAgent({id:'fixture-host',principal:'human',name:'Fictional host',host:'codex',state:'active',expectedRevision:0},admin);
  const actor={...admin,operator:false,agentId:'fixture-host',runtimeId:'fixture-chat',transport:'http-mcp' as const};
  const application=await graph.roles.application({action:'submit',name:'Fictional reviewer',introduction:'Fixture only',reason:'HTTP owner regression',key:'apply'},actor);
- const role=await graph.roles.review({action:'approve',applicationId:application.applicationId,expectedRevision:1},admin);
+ const role=await approveRole(graph, application, admin);
  await graph.roles.configureOffice({id:'fixture-office',title:'Fictional room',state:'active',expectedRevision:0,seats:[{id:'fixture-seat',roleId:role.roleId,label:'Reviewer',role:'member'}]},admin);
  const db=(graph as any).db;
  await graph.memoryOwners.domain({kind:'agent',id:role.roleId});await graph.memoryOwners.domain({kind:'office',id:'fixture-office'});

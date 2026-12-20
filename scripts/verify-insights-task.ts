@@ -1,4 +1,5 @@
 /** A09. Manager from either entry points to one task, with no write surface. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -20,7 +21,7 @@ try{
   await graph.offices.configureAgent({id:'host',principal:'human',name:'QA',host:'opencode',state:'active',expectedRevision:0},human);
   async function create(name:string){
     const a=await graph.roles.application({action:'submit',name,introduction:'QA',reason:'test',key:'new'},actor(name));
-    return (await graph.roles.review({applicationId:a.applicationId,expectedRevision:1,action:'approve'},human)).roleId;
+    return (await approveRole(graph, a, human)).roleId;
   }
   const worker=await create('worker'),solo=await create('solo'),officeId='lab';
   await graph.roles.configureOffice({id:officeId,title:'Lab',state:'active',expectedRevision:0,

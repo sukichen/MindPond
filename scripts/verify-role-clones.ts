@@ -1,3 +1,4 @@
+import {approveRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Independent clone lifecycle: real Memory MCP and isolated SQLite fixtures, no host automation. */
 import assert from 'node:assert/strict';
@@ -23,7 +24,7 @@ import {getEmbeddingService} from '../src/core/embedding.js';
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-clones-')),file=path.join(dir,'test.db');
 const graph=new GraphMemory('.',{dbPath:file}),peer=new GraphMemory('.',{dbPath:file});
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
-const actor=(chat:string,foreign=false)=>({v:1 as const,principal:foreign?'recipient':'human',agentId:foreign?'foreign':'host',runtimeId:roleRuntimeId(foreign?'recipient':'human',foreign?'foreign':'host','codex',chat),runtimeMode:'codex_metadata',nativeChatId:chat,transport:'http-mcp' as const,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER});
+const actor=(chat:string,foreign=false)=>({v:1 as const,principal:foreign?'recipient':'human',agentId:foreign?'foreign':'host',runtimeId:roleRuntimeId(foreign?'recipient':'human',foreign?'foreign':'host','codex',chat),runtimeMode:'codex_metadata' as const,nativeChatId:chat,transport:'http-mcp' as const,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER});
 let embeddingCalls=0;const embedding=getEmbeddingService(),original=embedding.generateEmbedding;embedding.generateEmbedding=async()=>{embeddingCalls++;return [1,...Array(383).fill(0)];};
 let client:Client|undefined,service:ReturnType<typeof createOwnerMemoryServer>|undefined,http:any;let passed=0;
 const test=async(name:string,run:()=>Promise<void>)=>{await run();passed++;console.log('PASS '+name);};
@@ -32,7 +33,7 @@ try{
  await graph.init();const db=(graph as any).db;
  for(const [id,principal] of [['host','human'],['foreign','recipient']])await graph.offices.configureAgent({id,principal,name:'Synthetic '+id,host:'generic',state:'active',expectedRevision:0,accountAccess:id==='foreign'?'collaborator':'personal'},admin);
  const apply=await graph.roles.application({action:'submit',name:'Parent',introduction:'Synthetic tested skill',reason:'Clone regression',key:'apply'},actor('parent'));
- const parent=(await graph.roles.review({action:'approve',applicationId:apply.applicationId,expectedRevision:1},admin)).roleId;
+ const parent=(await approveRole(graph, apply, admin)).roleId;
  const pDomain=await graph.memoryOwners.domain({kind:'agent',id:parent});
  const first=await graph.saveMemory('Synthetic skill A with verified environmental conditions.',{domain:pDomain,dimensions:['practice'],anchors:[{text:'Which environment works?',summary:'Verified environment for A.',details:[{topic:'environment',basis:'Synthetic skill A'}],basis:'verified environmental conditions',spaceId:'memory',memoryType:'practice'}],memberships:[{spaceId:'memory',memoryType:'practice'}],idempotencyKey:'a'});
  const second=await graph.saveMemory('Synthetic skill B has supporting use conditions.',{domain:pDomain,dimensions:['practice'],memberships:[{spaceId:'memory',memoryType:'practice'}],related:[{memoryId:first.id,score:.8,reason:'Both solve the synthetic environment',context:'Only this fixture environment'}],idempotencyKey:'b'});
@@ -249,7 +250,7 @@ try{
    const oldMemory=await connect('/memory/mcp',oldToken,true),oldOffice=await connect('/mcp',oldToken,true);
    assert.equal((await invoke(oldMemory,'memory_identity',{})).data.owner.kind,'user');
    const shared=(await invoke(oldOffice,'role_application',{action:'submit',name:'Former shared role',introduction:'Synthetic identity',reason:'Account change regression',key:'shared'})).data;
-   const migrated=await graph.roles.review({action:'approve',applicationId:shared.applicationId,expectedRevision:1},admin);
+   const migrated=await approveRole(graph, shared, admin);
    assert.equal((await invoke(oldMemory,'memory_identity',{})).data.owner.id,migrated.roleId);
    const formerShared=await graph.roleClones.manage({...dispatch,principal:'old-recipient',memoryIds:[],scriptIds:[],key:'shared-clone'},admin);
    const sharedChat={...actor('parent'),principal:'old-recipient',agentId:'old-peer',credentialId:'fixture-shared-clone',
@@ -319,7 +320,7 @@ try{
    }
    const sibling=await signed(office,'role_application',siblingArgs);
    assert(!sibling.error,JSON.stringify(sibling));
-   const approved=await graph.roles.review({action:'approve',applicationId:sibling.data.applicationId,expectedRevision:1},admin);
+   const approved=await approveRole(graph, sibling.data, admin);
    assert.equal((await signed(memo,'memory_identity',{})).data.owner.id,approved.roleId);
    assert.equal((await signed(memo,'memory_get',{nodeId:saved.data.id})).data.error.code,'scope_denied');
    await graph.roleMemoryPermissions.manage({action:'set',roleId:approved.roleId,readOthers:true,organizeOthers:true,expectedRevision:0},admin);

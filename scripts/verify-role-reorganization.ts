@@ -1,4 +1,5 @@
 /** Real stores, HTTP human management, two SQLite connections; fictional data only. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -18,7 +19,7 @@ try{
  await graph.init();const db=(graph as any).db;
  await graph.offices.configureAgent({id:'host',principal:'human',name:'Synthetic host',host:'codex',state:'active',expectedRevision:0},admin);
  const actor=(chat:string)=>({v:1 as const,principal:'human',agentId:'host',transport:'http-mcp' as const,runtimeId:roleRuntimeId('human','host','codex',chat),runtimeMode:'codex_metadata' as const,nativeChatId:chat,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER});
- const makeRole=async(chat:string)=>{const p=await graph.roles.application({action:'submit',name:'Fixture '+chat,introduction:'Synthetic responsibility '+chat,reason:'Reorganization regression',key:'apply'},actor(chat));return graph.roles.review({applicationId:p.applicationId,expectedRevision:1,action:'approve'},admin);};
+ const makeRole=async(chat:string)=>{const p=await graph.roles.application({action:'submit',name:'Fixture '+chat,introduction:'Synthetic responsibility '+chat,reason:'Reorganization regression',key:'apply'},actor(chat));return approveRole(graph, p, admin);};
  const a=await makeRole('a'),b=await makeRole('b'),c=await makeRole('c');
  const domainA=await graph.memoryOwners.domain({kind:'agent',id:a.roleId}),domainB=await graph.memoryOwners.domain({kind:'agent',id:b.roleId});
  const node=async(content:string,domain=domainA)=>graph.createNode({dimension:'fact',content,domain,embedding:[1,...Array(383).fill(0)],memberships:[{spaceId:'memory',memoryType:'fact'}]});

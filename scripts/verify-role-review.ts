@@ -1,4 +1,5 @@
 /** Regression cases found by the second role/session review. No live data/models. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -20,7 +21,7 @@ try {
   async function character(runtimeId: string) {
     const actor: TrustedCallContext = { v: 1, principal: 'owner', agentId: 'cli', transport: 'http-mcp', runtimeId, issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
     const app = await graph.roles.application({ action: 'submit', name: runtimeId, introduction: 'Synthetic reviewer', reason: 'Fixture', key: runtimeId }, actor);
-    const approved = await graph.roles.review({ applicationId: app.applicationId, expectedRevision: 1, action: 'approve' }, admin);
+    const approved = await approveRole(graph, app, admin);
     return { ...actor, roleId: approved.roleId, roleBindingId: approved.bindingId, roleBindingEpoch: 1 };
   }
   const a = await character('a'), b = await character('b');
@@ -87,7 +88,7 @@ try {
       const rows = await original(sql, ...args);
       if (!inserted && sql.includes('SELECT r.*,b.id binding_id')) {
         inserted = true;
-        await second.roles.review({ applicationId: app.applicationId, expectedRevision: 1, action: 'approve' }, admin);
+        await approveRole(second, app, admin);
       }
       return rows;
     };

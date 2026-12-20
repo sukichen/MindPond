@@ -1,4 +1,5 @@
 /** Authenticated HTTP Office + Memory, two harnesses, isolated real SQLite. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -30,7 +31,7 @@ try{
    const response:any=await client.callTool({name:tool,arguments:{...args,hostContext}});
    assert(!response.isError,JSON.stringify(response));return JSON.parse(response.content[0].text);
  };
- const roles=[];for(const chat of ['worker','peer']){const application=await call('role_application',{action:'submit',name:'Fictional '+chat,introduction:'Maintain the verified fixture task and preserve unfinished commitments',reason:'Continuity regression',key:'apply'},chat,office);roles.push(await graph.roles.review({applicationId:application.applicationId,expectedRevision:1,action:'approve'},admin));}
+ const roles=[];for(const chat of ['worker','peer']){const application=await call('role_application',{action:'submit',name:'Fictional '+chat,introduction:'Maintain the verified fixture task and preserve unfinished commitments',reason:'Continuity regression',key:'apply'},chat,office);roles.push(await approveRole(graph, application, admin));}
  const role=roles[0];
  const malformed:any=await raw('memory_action',{tool:'memory_brief',arguments:{query:'test'}});
  assert(malformed.isError);
@@ -40,7 +41,7 @@ try{
  const guidance=JSON.parse(badTitle.content[0].text).error;
  assert.equal(guidance.field,'task.title');assert.match(guidance.nextAction,/task.progress/);
  const app=await call('role_application',{action:'submit',name:'OpenCode QA',introduction:'Synthetic',reason:'Signed model',key:'qa'},'qa',targetOffice,'opencode');
- const qa=await graph.roles.review({applicationId:app.applicationId,expectedRevision:1,action:'approve'},admin);
+ const qa=await approveRole(graph, app, admin);
  const start={tool:'memory_task_create',arguments:{goal:'Signed model switch',key:'verify',start:true}};
  const first=await signed(target,'qa','memory_action',start,'alpha');
  const probe=async(body:object,proof?:string)=>fetch('http://127.0.0.1:'+port+'/task-usage',{

@@ -1,4 +1,5 @@
 /** Real HTTP MCP with two harnesses and persistent roles; fictional data only. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -26,7 +27,7 @@ try{
  const a=await connect('codex'),b=await connect('opencode'),am=await connect('codex',true),bm=await connect('opencode',true),foreign=await connect('other');
  const raw=async(c:Client,name:string,args:any={},chat='a',harness='codex')=>c.callTool({name,arguments:args,_meta:{[harness==='codex'?'threadId':'ai.opencode/sessionID']:chat}});
  const call=async(c:Client,name:string,args:any={},chat='a',harness='codex')=>{const result:any=await raw(c,name,args,chat,harness);assert(!result.isError,JSON.stringify(result));return JSON.parse(result.content.find((x:any)=>x.type==='text').text);};
- const makeRole=async(chat:string)=>{const app=await call(a,'role_application',{action:'submit',name:'Fixture '+chat,introduction:'Portable fictional role',reason:'Isolation regression',key:'apply'},chat);return graph.roles.review({applicationId:app.applicationId,expectedRevision:1,action:'approve'},admin);};
+ const makeRole=async(chat:string)=>{const app=await call(a,'role_application',{action:'submit',name:'Fixture '+chat,introduction:'Portable fictional role',reason:'Isolation regression',key:'apply'},chat);return approveRole(graph, app, admin);};
  const role=await makeRole('a'),reviewer=await makeRole('reviewer');
  const actor={v:1 as const,principal:'human',agentId:'codex',transport:'http-mcp' as const,runtimeId:roleRuntimeId('human','codex','codex','a'),roleId:role.roleId,roleBindingId:role.bindingId,roleBindingEpoch:1,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
  await graph.roles.configureOffice({id:'room',title:'Portable room',state:'active',expectedRevision:0,seats:[{id:'worker',roleId:role.roleId,label:'Worker',role:'worker'},{id:'reviewer',roleId:reviewer.roleId,label:'Reviewer',role:'reviewer'}]},admin);
@@ -96,7 +97,7 @@ try{
  await graph.offices.configureAgent({id:'disposable',principal:'human',name:'Disposable fixture',host:'opencode',state:'active',expectedRevision:0},admin);
  const disposable={v:1 as const,principal:'human',agentId:'disposable',runtimeId:'temporary',transport:'http-mcp' as const,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
  const draft=await graph.roles.application({action:'submit',name:'Independent role',introduction:'Not owned by its originating host',reason:'Origin cleanup',key:'apply'},disposable);
- const independent=await graph.roles.review({applicationId:draft.applicationId,expectedRevision:1,action:'approve'},admin);
+ const independent=await approveRole(graph, draft, admin);
  const destination=(await call(b,'role_sync',{},'independent-target','opencode')).activation;
  await graph.roles.activate({requestId:destination.id,roleId:independent.roleId,expectedRevision:1},admin);
  await graph.offices.deleteAgent({id:'disposable',expectedRevision:1},admin);

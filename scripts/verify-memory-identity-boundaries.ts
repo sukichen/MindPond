@@ -1,4 +1,5 @@
 /** Security regressions: role selection must survive missing, ambiguous and changing identity. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -17,7 +18,7 @@ const services:ReturnType<typeof createOwnerMemoryServer>[]=[],clients:Client[]=
 const embedding=getEmbeddingService(),original=embedding.generateEmbedding;embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];
 async function connect(options:Parameters<typeof createOwnerMemoryServer>[1]={}){const service=createOwnerMemoryServer(graph,options),c=new Client({name:'fixture',version:'1'}),[a,b]=InMemoryTransport.createLinkedPair();services.push(service);clients.push(c);await Promise.all([service.server.connect(a),c.connect(b)]);return c;}
 async function call(c:Client,name:string,args:any={},meta?:any){const r:any=await c.callTool({name,arguments:args,...(meta?{_meta:meta}:{})});return {r,data:JSON.parse(r.content[0].text)};}
-async function approve(host:string,chat:string){const a=await graph.roles.application({action:'submit',name:chat,introduction:'Fictional',reason:'Security regression',key:'apply'},actor(host,chat));return graph.roles.review({action:'approve',applicationId:a.applicationId,expectedRevision:1},admin);}
+async function approve(host:string,chat:string){const a=await graph.roles.application({action:'submit',name:chat,introduction:'Fictional',reason:'Security regression',key:'apply'},actor(host,chat));return approveRole(graph, a, admin);}
 try{
  await graph.init();for(const host of ['host','second'])await graph.offices.configureAgent({id:host,principal:'human',host:'codex',name:host,state:'active',expectedRevision:0},admin);
  const a=await approve('host','a'),b=await approve('host','b');

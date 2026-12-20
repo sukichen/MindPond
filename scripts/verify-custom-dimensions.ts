@@ -104,7 +104,8 @@ try{
   assert.equal((await db.get('SELECT primary_dimension FROM nodes WHERE id=?',[legacyNull.id])).primary_dimension,null,'a recorded null is restored exactly, rather than inferred');
   await graph.deleteNode(legacyNull.id,'Remove the isolated legacy-null fixture before testing the unrelated custom configuration archive.');
   const policy=await graph.getDimensionPolicy();assert.ok(memorySavePolicyPayload(policy).text.includes('CLASSIFICATION-CUSTOM-PROMPT'));
-  const op=hostOperations(graph).find(o=>o.name==='memory_dimension_policy')!;assert.ok((await op.run({})).instructions.includes('RULE-procedure'));
+  const op=hostOperations(graph).find(o=>o.name==='memory_dimension_policy')!;
+  assert.deepEqual(await op.run({}),policy);assert.ok(policy.instructions.includes('RULE-procedure'));
   await graph.saveMemory('Another complete unit for custom procedure review.',{dimensions:['procedure'],idempotencyKey:'archive-retry'});
   const request=await graph.claimOrganizationJob({spaceId:'personal:default',memoryType:'procedure',limit:8});assert.ok(request);
   assert.ok(organizationTask(request).prompt?.includes('RULE-procedure'));

@@ -1,4 +1,5 @@
 /** Data conversion is transactional and runs once; public participants are roles. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -17,7 +18,7 @@ try{
  for(const name of ['Main','Other']){
   const actor={...admin,operator:false,agentId:'fixture',runtimeId:name,transport:'http-mcp' as const};
   const app=await graph.roles.application({action:'submit',name,introduction:'Fictional',reason:'Migration fixture',key:'apply'},actor);
-  roles.push(await graph.roles.review({action:'approve',applicationId:app.applicationId,expectedRevision:1},admin));
+  roles.push(await approveRole(graph, app, admin));
  }
  const human=await graph.saveMemory('Fictional source knowledge'),copy=(await graph.memoryOwners.allocate([human.id],roles[0].roleId)).copies[0];
  await graph.building.message({action:'send',recipient:roles[1].roleId,kind:'inform',body:'Preserve this message',key:'message'}, {...admin,operator:false,agentId:'fixture',runtimeId:'Main',transport:'http-mcp'});

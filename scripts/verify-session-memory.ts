@@ -1,4 +1,5 @@
 /** Actual HTTP/stdio identity transitions, office moves and activation management. Disposable data only. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -30,12 +31,12 @@ try{
  assert.equal((await ok(memory,'memory_identity')).identity.mode,'unbound_chat');assert.equal((await ok(memory,'memory_identity')).identity.chat.id,'chat-a');
  const pending=await ok(office,'role_application',{action:'submit',name:'Cartoon engineer',introduction:'Fictional reviewer',reason:'Fixture',key:'apply'});
  assert.equal((await ok(memory,'memory_identity')).owner.kind,'user','a pending application is not a role binding');
- const approved=await graph.roles.review({applicationId:pending.applicationId,expectedRevision:1,action:'approve'},admin);
+ const approved=await approveRole(graph, pending, admin);
  for(const c of [memory,stdio])assert.equal((await ok(c,'memory_identity')).owner.id,approved.roleId,'approval takes effect on the same transport');
  const own=await ok(memory,'memory_save',{content:'Shared keyword role-private lesson',idempotencyKey:'role-save'});assert.equal(own.owner.id,approved.roleId);
  assert((await call(memory,'memory_get',{nodeId:personal.id})).r.isError);
  const appB=await ok(office,'role_application',{action:'submit',name:'Other engineer',introduction:'Fictional',reason:'Fixture',key:'apply'},'peer');
- const peer=await graph.roles.review({applicationId:appB.applicationId,expectedRevision:1,action:'approve'},admin);
+ const peer=await approveRole(graph, appB, admin);
  const peerMemory=await ok(memory,'memory_save',{content:'Shared keyword peer-private lesson',idempotencyKey:'peer-save'},'peer');
  assert((await call(memory,'memory_get',{nodeId:peerMemory.id})).r.isError);
  const room=(id:string,revision:number,seats:any[])=>graph.roles.configureOffice({id,title:id,state:'active',expectedRevision:revision,seats},admin);
@@ -85,7 +86,7 @@ try{
  const late=call(memory,'memory_save',{content:body,idempotencyKey:'approval-race'},'approval-race');
  try {
    await Promise.race([entered,late.then(()=>assert.fail('Save bypassed the embedding barrier'))]);
-   await graph.roles.review({applicationId:waitApp.applicationId,expectedRevision:1,action:'approve'},admin);
+   await approveRole(graph, waitApp, admin);
  } finally {resume();}
  const denied=await late;
  assert(denied.r.isError);

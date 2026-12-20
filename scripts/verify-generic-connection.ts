@@ -1,4 +1,5 @@
 /** Standard MCP clients require no native metadata, plugin or modified harness. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -30,7 +31,7 @@ try{
  const office=await connect('/mcp'),memory=await connect('/memory/mcp');
  assert.equal((await call(memory,'memory_identity')).owner.kind,'user');
  const application=await call(office,'role_application',{action:'submit',name:'Example role',introduction:'Synthetic standard-client test',reason:'User authorized',key:'apply'});
- const approved=await graph.roles.review({applicationId:application.applicationId,expectedRevision:1,action:'approve'},operator);
+ const approved=await approveRole(graph, application, operator);
  assert.equal((await call(office,'role_sync')).identity.roleId,approved.roleId);
  assert.equal((await call(memory,'memory_identity')).owner.id,approved.roleId,'the already connected Memory endpoint follows Office approval');
  const knowledge=await call(memory,'memory_save',{content:'Synthetic role knowledge',idempotencyKey:'knowledge'});
@@ -41,7 +42,7 @@ try{
  const reconnected=await connect('/memory/mcp');assert.equal((await call(reconnected,'memory_identity')).owner.id,approved.roleId);
  const independent=await connect('/memory/mcp',1);assert.equal((await call(independent,'memory_identity')).owner.kind,'user','a separately configured unbound connection uses human memory');
  const secondOffice=await connect('/mcp',1),secondApp=await call(secondOffice,'role_application',{action:'submit',name:'Second role',introduction:'Independent synthetic connection',reason:'User authorized',key:'apply'});
- const second=await graph.roles.review({applicationId:secondApp.applicationId,expectedRevision:1,action:'approve'},operator);assert.equal((await call(independent,'memory_identity')).owner.id,second.roleId);
+ const second=await approveRole(graph, secondApp, operator);assert.equal((await call(independent,'memory_identity')).owner.id,second.roleId);
  await graph.roles.configureOffice({id:'synthetic-office',title:'Synthetic office',state:'active',expectedRevision:0,seats:[{id:'first-seat',roleId:approved.roleId,label:'First',role:'member'},{id:'second-seat',roleId:second.roleId,label:'Second',role:'member'}]},operator);
  const sent=await call(secondOffice,'office_message',{action:'send',officeId:'synthetic-office',recipient:approved.roleId,body:'Synthetic interrupted work',key:'send'});
  const taken=await call(office,'office_receive',{key:'take'}),message=taken.messages.find((m:any)=>m.id===sent.messageId);assert.equal(message.state,'processing');

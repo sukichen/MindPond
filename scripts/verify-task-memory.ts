@@ -46,7 +46,8 @@ try {
   assert.deepEqual(await run('memory_use_report',input),receipt,'same report must replay exactly');
   await assert.rejects(run('memory_use_report',{...input,task:'Changed task'}),/idempotency_conflict/);
   await assert.rejects(run('memory_use_report',{...input,reportId:'bad-id',observations:[{memoryId:'not-returned',disposition:'used',reason:'fake'}],coUses:[]}),/returned memories/);
-  assert.equal((await graph.graphNeighborhood(a.id,{domains:[{kind:'personal',id:'default'}]})).associations?.length??0,0,'feedback must not create edges');
+  const neighborhood=()=>graph.graphNeighborhood(a.id,{domains:[{kind:'personal',id:'default'}]});
+  assert.deepEqual((await neighborhood()).edges,[],'reported co-use must not create edges');
   const signals=(await run('memory_improvement_list',{domains:[{kind:'personal',id:'default'}]})).signals;
   assert.equal(signals.length,2);
   await using other = await libraryMcp(graph, 'other-host', 'other');
@@ -59,6 +60,8 @@ try {
   assert.equal(error.code,'invalid_input');assert.equal(error.field,'coUses');
   assert.match(error.message,/one active domain\/space\/type/);assert.match(error.nextAction,/same domain/);
   assert.equal((await run('memory_improvement_list',{domains:[{kind:'personal',id:'default'}]})).signals.length,1,'failed report must leave no signal');
+  const link=await graph.upsertAssociation(a.memberships[0].id,b.memberships[0].id,'project','fact',0.7,input.coUses[0]);
+  assert.deepEqual((await neighborhood()).edges.map(edge=>edge.id),[link.id],'explicit review creates the requested edge');
   const reopened = new GraphMemory();
   try {
     await reopened.init();

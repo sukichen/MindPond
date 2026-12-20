@@ -1,3 +1,4 @@
+import {approveRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 import express from 'express';
 /** Real HTTP MCP, human control plane and isolated SQLite; no external dependencies. */
@@ -29,7 +30,7 @@ try{
  const call=async(name:string,args:any={},chat='a')=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
  const deny=async(name:string,args:any,code:string,chat='a')=>{const r:any=await raw(name,args,chat);assert(r.isError,JSON.stringify(r));let parsed;try{parsed=JSON.parse(r.content[0].text);}catch{assert.equal(code,'invalid_input');assert.match(r.content[0].text,/validat|unrecognized|unknown|argument/i);return;}assert.equal(parsed.error.code,code,JSON.stringify(r));};
  const roles:any[]=[];
- for(const chat of ['a','b','c','outside']){const app=await call('role_application',{action:'submit',name:'Fixture '+chat,introduction:'Reusable verified work only',reason:'Resources regression',key:'apply'},chat);roles.push(await graph.roles.review({applicationId:app.applicationId,expectedRevision:1,action:'approve'},admin));}
+ for(const chat of ['a','b','c','outside']){const app=await call('role_application',{action:'submit',name:'Fixture '+chat,introduction:'Reusable verified work only',reason:'Resources regression',key:'apply'},chat);roles.push(await approveRole(graph, app, admin));}
  const seats=roles.slice(0,3).map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Duty '+i,role:'member'}));
  const tools=(await client.listTools()).tools.map(t=>t.name);assert(tools.includes('office_discussion')&&tools.includes('office_script'));assert(!tools.some(n=>n.startsWith('memory_')),'Office never reintroduces Memory read/write tools');
  const script={action:'save',filename:'check-env.py',language:'Python 3',description:'Verify a fictional environment',usage:'Review source and run only in the authorized project. No installation required.',content:'print("合成源码🙂")\n'.repeat(1300),expectedRevision:0,key:'private-script'};
@@ -86,7 +87,8 @@ try{
  await call('office_discussion',{action:'export',id:roomId,memoryId:memory.id});
  await deny('office_discussion',{action:'close',summary:'Regression summary: checked the current state; no additional notification.',key:randomUUID(),id:roomId,expectedRevision:stale.room.revision},'stale_version');
  const unrelated=await graph.officeCollaboration.boundResponse({content:[{type:'text',text:'Unrelated response sentinel '.repeat(400)}]},2048,admin);
- const unrelatedId=JSON.parse(unrelated.content[0].text).id;assert(unrelatedId);
+ const [page]=unrelated.content;assert(page.type==='text');
+ const unrelatedId=JSON.parse(page.text).id;assert(unrelatedId);
  const current=await call('office_discussion',{action:'get',id:roomId});await call('office_discussion',{action:'close',summary:'Regression summary: checked the current state; no additional notification.',key:randomUUID(),id:roomId,expectedRevision:current.room.revision});
  assert((await graph.officeCollaboration.responsePage({id:unrelatedId,characters:100},admin)).text.includes('Unrelated response sentinel'),'closing one discussion must not invalidate unrelated response pages');
  assert.equal((await db.get('SELECT COUNT(*) n FROM office_discussion_posts WHERE room_id=?',[roomId])).n,0);assert.equal((await db.get('SELECT COUNT(*) n FROM office_discussion_exports WHERE room_id=?',[roomId])).n,0);

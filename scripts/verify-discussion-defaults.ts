@@ -1,4 +1,5 @@
 /** Real HTTP MCP: server-owned progress and ready-to-use continuations. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -35,7 +36,7 @@ try{
  };
  const denied=async(name:string,args:any,code:string,chat=author)=>{const result:any=await raw(name,args,chat);assert(result.isError,JSON.stringify(result));const e=JSON.parse(result.content[0].text).error;assert.equal(e.code,code);assert(e.nextAction);return e;};
  const roles:any[]=[];
- for(const chat of ['a','b','c']){const app=await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Regression role',reason:'Verify progress',key:'apply'},chat);roles.push(await graph.roles.review({applicationId:app.applicationId,expectedRevision:1,action:'approve'},admin));}
+ for(const chat of ['a','b','c']){const app=await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Regression role',reason:'Verify progress',key:'apply'},chat);roles.push(await approveRole(graph, app, admin));}
  const seats=roles.map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Seat '+i,role:'member'}));
  await graph.roles.configureOffice({id:'office',title:'Progress regression',state:'active',expectedRevision:0,seats},admin);
  assert.equal((await denied('office_discussion',{action:'get'},'invalid_input')).field,'id');

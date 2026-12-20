@@ -1,5 +1,6 @@
 /** Installed Codex App Server emits real _meta.threadId through HTTP MCP.
  * Isolated CODEX_HOME/database; no turn/start, model inference or user secrets. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -57,7 +58,7 @@ try{
     assert.equal((await tool(id,'mindpond_office','role_sync')).state,'unregistered');
     const before=await rpc('mcpServer/tool/call',{threadId:id,server:'mindpond_local',tool:'memory_identity',arguments:{}});assert(!before.isError);assert.equal(JSON.parse(before.content[0].text).owner.kind,'user','ordinary native Codex chats use human memory before role approval');
     const app=await tool(id,'mindpond_office','role_application',{action:'submit',name:'Fictional Codex '+label,introduction:'Installed harness isolation regression',reason:'No model inference',key:'apply'});
-    const role=await graph.roles.review({action:'approve',applicationId:app.applicationId,expectedRevision:1},admin);roles.push(role.roleId);
+    const role=await approveRole(graph, app, admin);roles.push(role.roleId);
     const sync=await tool(id,'mindpond_office','role_sync');assert.equal(sync.identity.roleId,role.roleId);assert.equal(sync.identity.bindingMode,'codex_metadata');
     for(const endpoint of ['mindpond_memory','mindpond_local']){const identity=await tool(id,endpoint,'memory_identity');assert.equal(identity.owner.id,role.roleId);assert.equal(identity.identity.bindingId,sync.identity.bindingId);assert.equal(identity.identity.protocol,'mindpond.layered-memory.v2');assert.equal(identity.identity.unidentifiedCallsDenied,true);}
   }

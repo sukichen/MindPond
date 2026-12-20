@@ -1,3 +1,4 @@
+import {approveRole,type ApprovedRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Cross-feature lifecycle regressions. Synthetic SQLite; no host/model automation. */
 import assert from 'node:assert/strict';
@@ -14,7 +15,7 @@ const a=actor('a'),b=actor('b');let failures=0;
 const test=async(name:string,run:()=>Promise<void>)=>{try{await run();console.log('PASS '+name);}catch(e){failures++;console.error('FAIL '+name,e);}};
 try{
  await graph.init();await graph.offices.configureAgent({id:'host',principal:'human',name:'Synthetic host',host:'codex',state:'active',expectedRevision:0},admin);
- const roles=[];for(const context of [a,b]){const p=await graph.roles.application({action:'submit',name:context.runtimeId===a.runtimeId?'A':'B',introduction:'Synthetic feature consistency',reason:'Regression',key:'apply'},context);roles.push(await graph.roles.review({action:'approve',applicationId:p.applicationId,expectedRevision:1},admin));}
+ const roles: ApprovedRole[]=[];for(const context of [a,b]){const p=await graph.roles.application({action:'submit',name:context.runtimeId===a.runtimeId?'A':'B',introduction:'Synthetic feature consistency',reason:'Regression',key:'apply'},context);roles.push(await approveRole(graph, p, admin));}
  const seats=roles.map((r,n)=>({id:'seat-'+n,roleId:r.roleId,label:'Synthetic duty',role:'member'}));
  await graph.roles.configureOffice({id:'room',title:'Synthetic office',state:'active',expectedRevision:0,seats},admin);await peer.init();
  await test('human stop interrupts ordinary wait across SQLite connections without claiming messages',async()=>{

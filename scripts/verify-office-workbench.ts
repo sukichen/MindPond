@@ -1,3 +1,4 @@
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -161,7 +162,7 @@ try {
   assert(!JSON.stringify(afterDeletion).includes(unusedIssue.token));
   const bound={...applicant,principal:'cli-account',agentId:'cli-agent',runtimeId:'bound-fixture'};
   const application=await graph.roles.application({action:'submit',name:'Bound role',introduction:'Fixture',reason:'Fixture',key:'bound-role'},bound);
-  await graph.roles.review({action:'approve',applicationId:application.applicationId,expectedRevision:1},operator);
+  await approveRole(graph, application, operator);
   assert.equal((await req('agent/delete',{id:'cli-agent',expectedRevision:cliState.agents.find((a:any)=>a.id==='cli-agent').revision})).status,400,'associated roles require explicit removal');
   const historicalAgentRevision=(await graph.offices.registry(operator)).agents.find((a:any)=>a.id==='agent')!.revision;
   const pageRoom='cursor-regression';

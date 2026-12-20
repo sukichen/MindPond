@@ -1,6 +1,7 @@
 /** Installed OpenCode plugin loader + real session events. Loopback model fixture only.
  * The hook is exercised with native chat IDs; tool execution itself is covered
  * separately by verify-role-memory's generated-plugin / real HTTP MCP test. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -105,7 +106,7 @@ try {
         const unbound:any=await memory.callTool({name:'memory_identity',arguments:record.memory});assert(!unbound.isError);assert.equal(JSON.parse(unbound.content[0].text).owner.kind,'user','a real native OpenCode chat is human until role binding');
         const actor = { v: 1 as const, principal: 'human', agentId: 'fixture', runtimeId: 'seed-' + name, transport: 'http-mcp' as const, issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
         const app = await graph.roles.application({ action: 'submit', name, introduction: 'Fictional native test', reason: 'No model inference', key: name }, actor);
-        const role = await graph.roles.review({ action: 'approve', applicationId: app.applicationId, expectedRevision: 1 }, admin);
+        const role = await approveRole(graph, app, admin);
         await graph.roles.activate({ requestId: state.activation.id, roleId: role.roleId, expectedRevision: 1 }, admin);
         const r: any = await memory.callTool({ name: 'memory_identity', arguments: record.memory });
         assert(!r.isError, JSON.stringify(r));

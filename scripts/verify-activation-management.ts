@@ -25,7 +25,7 @@ try{
  assert.equal((await request('role/activation/resolve',input)).r.status,404);
  assert.equal((await graph.roles.connectionRequest(a))!.state,'deleted');
  assert.equal((await graph.roles.registry(admin)).connections.length,0);
- const b=actor('reject-application');await graph.roles.observeChat(b);const application=await graph.roles.application({action:'submit',name:'Reject fixture',introduction:'Fictional',reason:'Regression',key:'apply'},b);
+ const b=actor('reject-application');await graph.roles.observeChat(b);const application=await graph.roles.application({action:'submit',name:'Reject fixture',introduction:'Fictional',reason:'Regression',key:'apply'},b);assert('applicationId' in application);
  assert.equal((await request('role/review',{applicationId:application.applicationId,expectedRevision:1,action:'reject'})).r.status,200);
  assert.equal((await graph.roles.connectionRequest(b))!.state,'rejected');
  assert.equal((await request('role/application/delete',{applicationId:application.applicationId,expectedRevision:1})).r.status,409);

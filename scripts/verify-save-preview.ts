@@ -24,7 +24,7 @@ try {
   const first = await graph.saveMemory('known target', { memberships: placements });
   const other = await graph.saveMemory('private target', { memberships: placements, sessionId: 'other-session' });
   const previewOp = hostOperations(graph).find(op => op.name === 'memory_save_validate')!;
-  const preview = (args: unknown) => previewOp.run(previewOp.schema.parse(args));
+  const preview = (args: unknown) => previewOp.run(previewOp.schema.parse(args)) as ReturnType<GraphMemory['validateMemorySave']>;
   const body = 'The proxy listens on localhost. Production deployment is unverified.';
   const anchor = { text: 'proxy address', basis: 'proxy listens on localhost', ...placements[0] };
   const basis = { score: 0.7, reason: 'same local environment', context: 'development only' };

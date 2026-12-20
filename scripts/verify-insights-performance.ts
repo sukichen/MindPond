@@ -5,7 +5,7 @@ import { testRole } from './helpers/role-fixture.js';
 {
   await using fixture = await testRole();
   const {graph, db, admin, host, roleId} = fixture;
-  const work=await graph.roleContinuity.assign({roleId},{goal:'验证并发提交',key:'start'});
+  await graph.roleContinuity.assign({roleId},{goal:'验证并发提交',key:'start'});
   const service=graph.performanceInsights;
   const call=(body:object):Promise<any>=>service.run(body,admin);
   const report=(args:object={})=>call({action:'summary',...args});

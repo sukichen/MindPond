@@ -1,4 +1,5 @@
 /** Real HTTP MCP requests with isolated roles, simultaneous rooms and human controls. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -25,7 +26,7 @@ try{
  const raw=(args:any,chat='a',name='office_discussion')=>client!.callTool({name,arguments:args,_meta:{threadId:chat}});
  const call=async(args:any,chat='a',name='office_discussion')=>{const r:any=await raw(args,chat,name);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
  const denied=async(args:any,chat:string,code='scope_denied')=>{const r:any=await raw(args,chat);assert(r.isError,JSON.stringify(r));const e=JSON.parse(r.content[0].text).error;assert.equal(e.code,code);assert(e.message&&e.nextAction);return e;};
- const roles:any[]=[];for(const chat of ['a','b','c','d','e']){const application=await call({action:'submit',name:'Synthetic '+chat,introduction:'Lifecycle fixture',reason:'Verify room isolation',key:'apply'},chat,'role_application');roles.push(await graph.roles.review({action:'approve',applicationId:application.applicationId,expectedRevision:1},admin));}
+ const roles:any[]=[];for(const chat of ['a','b','c','d','e']){const application=await call({action:'submit',name:'Synthetic '+chat,introduction:'Lifecycle fixture',reason:'Verify room isolation',key:'apply'},chat,'role_application');roles.push(await approveRole(graph, application, admin));}
  await graph.roles.configureOffice({id:'office',title:'Synthetic office',state:'active',expectedRevision:0,seats:roles.map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Member '+i,role:'member'}))},admin);
  const create=(key:string,participants:string[])=>({action:'create',officeId:'office',title:key,question:'One independent question',doneWhen:'Verified conclusion',participants,key});
  const first=(await call(create('first',[roles[1].roleId,roles[4].roleId]))).room.id;

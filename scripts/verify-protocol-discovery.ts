@@ -22,7 +22,6 @@ import { fileURLToPath } from 'url';
 import { PROTOCOL_VERSION, protocolRulesPayload } from '../src/core/protocol.js';
 import { organizationPlanSchema } from '../src/core/host-contract.js';
 import { organizationPolicyPayload } from '../src/core/organization-policy.js';
-import { memorySavePolicyPayload } from '../src/core/save-policy.js';
 import { GraphMemory as InProcessGraph } from '../src/core/graph-memory.js';
 import { MEMORY_BOOTSTRAP } from '../src/core/bootstrap.js';
 import { prepareClientBundle, clientLaunch } from '../src/integrations/client-bundle.js';

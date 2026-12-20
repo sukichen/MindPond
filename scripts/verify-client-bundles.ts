@@ -1,4 +1,5 @@
 /** Generated configurations cannot select human domains or administrative catalogs. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -25,7 +26,7 @@ try{
   await assert.rejects(prepareClientBundle({...options,sessionId:'fixed-label'}),/identity selectors/);
   const actor={...admin,operator:false,agentId:'host',transport:'http-mcp' as const,runtimeId:roleRuntimeId('human','host','codex',client)};
   const app=await graph.roles.application({action:'submit',name:client,introduction:'Fictional',reason:'Bundle test',key:'apply'},actor);
-  roles.push(await graph.roles.review({action:'approve',applicationId:app.applicationId,expectedRevision:1},admin));
+  roles.push(await approveRole(graph, app, admin));
  }
  const launch=await clientLaunch(bundles[0].directory,['mcp','get','mindpond','--json']);
  const parsed=JSON.parse((await promisify(execFile)(launch.command,launch.args,{cwd:dir,env:{...launch.env,CODEX_HOME:dir,HOME:dir},timeout:20000})).stdout);

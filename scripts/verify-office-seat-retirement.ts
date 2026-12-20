@@ -1,3 +1,4 @@
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -20,7 +21,7 @@ try{
   const actor={v:1 as const,principal:'human',agentId:'host',runtimeId:roleRuntimeId('human','host','codex','fixture'),
     runtimeMode:'codex_metadata' as const,transport:'http-mcp' as const,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
   const application=await graph.roles.application({action:'submit',name:'Worker',introduction:'Fixture role',reason:'Retirement test',key:'apply'},actor);
-  const role=await graph.roles.review({applicationId:application.applicationId,expectedRevision:1,action:'approve'},operator);
+  const role=await approveRole(graph, application, operator);
   await graph.roles.configureOffice({id:'room',title:'Office',goal:'Keep actual evidence',state:'active',expectedRevision:0,
     seats:[{id:'seat',roleId:role.roleId,label:'Worker seat',role:'member'}]},operator);
   const db=dbOf(graph);

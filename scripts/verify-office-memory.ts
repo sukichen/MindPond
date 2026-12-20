@@ -1,4 +1,5 @@
 /** Exercise real MCP handlers and writer-time authorization, without model calls. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -21,7 +22,7 @@ try{
  for(const chat of ['worker','colleague','outsider']){
   const actor={...admin,operator:false,agentId:'host',transport:'http-mcp' as const,runtimeId:roleRuntimeId('human','host','codex',chat)};
   const app=await graph.roles.application({action:'submit',name:chat,introduction:'Fictional test role',reason:'Shared memory permissions',key:'apply'},actor);
-  roles.push({...await graph.roles.review({action:'approve',applicationId:app.applicationId,expectedRevision:1},admin),actor});
+  roles.push({...await approveRole(graph, app, admin),actor});
  }
  const seats=roles.slice(0,2).map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Member '+i,role:'member'}));
  await graph.roles.configureOffice({id:'room',title:'Fictional room',state:'active',expectedRevision:0,seats},admin);

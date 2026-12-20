@@ -1,4 +1,5 @@
 /** Real Node worker shares the role Memory boundary; no transcript capture or personal fallback. */
+import {approveRole,type ApprovedRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -14,11 +15,11 @@ const host={directory:dir,client:{session:{messages:async()=>{throw Error('Trans
 const options={dbPath,workerPath:fileURLToPath(new URL('../dist/integrations/host-worker.js',import.meta.url)),nodePath:process.execPath,timeoutMs:20000};
 try{
  await graph.init();await graph.offices.configureAgent({id:'host',principal:'human',name:'OpenCode fixture',host:'opencode',state:'active',expectedRevision:0},admin);
- const roles=[];
+ const roles: ApprovedRole[]=[];
  for(const id of ['a','b']){
   const actor={...admin,operator:false,agentId:'host',transport:'http-mcp' as const,runtimeId:roleRuntimeId('human','host','opencode',id)};
   const app=await graph.roles.application({action:'submit',name:id,introduction:'Fictional',reason:'Native roles',key:'apply'},actor);
-  roles.push(await graph.roles.review({action:'approve',applicationId:app.applicationId,expectedRevision:1},admin));
+  roles.push(await approveRole(graph, app, admin));
  }
  const human=await graph.createNode({content:'Human-only fixture',dimension:'fact',embedding:[1,...Array(383).fill(0)]});
  const plugin=await createOpenCodeMemoryPlugin(host,options);plugins.push(plugin);

@@ -1,4 +1,5 @@
 /** Actual separate HTTP MCP catalogs, multiplexed native chats and owner isolation. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -50,7 +51,7 @@ try {
     assert(catalog.some(t => t.name === 'role_application'));
     assert(catalog.every(t => !t.name.startsWith('memory_')));
     const call = async (c: Client, name: string, args: any = {}, session?: string) => { const r: any = await c.callTool({ name, arguments: args, ...(session ? { _meta: { 'ai.opencode/sessionID': session } } : {}) }); return { r, data: JSON.parse(r.content[0].text) }; };
-    const apply = async (session: string) => { const { r, data } = await call(office, 'role_application', { action: 'submit', name: session, introduction: 'Fictional role', reason: 'Isolation regression', key: 'apply' }, session); assert(!r.isError, JSON.stringify(data)); return graph.roles.review({ action: 'approve', applicationId: data.applicationId, expectedRevision: 1 }, admin); };
+    const apply = async (session: string) => { const { r, data } = await call(office, 'role_application', { action: 'submit', name: session, introduction: 'Fictional role', reason: 'Isolation regression', key: 'apply' }, session); assert(!r.isError, JSON.stringify(data)); return approveRole(graph, data, admin); };
     const a = await apply('chat-a'), b = await apply('chat-b');
     assert.notEqual(a.roleId, b.roleId, 'fixed config label must not override per-call native session');
     assert.equal((await call(office, 'role_sync', {}, 'chat-a')).data.identity.roleId, a.roleId);
@@ -292,7 +293,7 @@ try {
     for(const threadId of ['chat-a','chat-b']){
         const submitted=await codexCall(office,'role_application',{action:'submit',name:'Codex '+threadId,introduction:'Fictional role',reason:'Codex metadata regression',key:'apply'},threadId);
         assert(!submitted.r.isError,JSON.stringify(submitted.data));
-        const role=await graph.roles.review({action:'approve',applicationId:submitted.data.applicationId,expectedRevision:1},admin);codexRoles.push(role.roleId);
+        const role=await approveRole(graph, submitted.data, admin);codexRoles.push(role.roleId);
         const synced=await codexCall(office,'role_sync',{},threadId);assert.equal(synced.data.identity.roleId,role.roleId);assert.equal(synced.data.identity.bindingMode,'codex_metadata');
         assert.equal((await codexCall(memory,'memory_identity',{},threadId)).data.owner.id,role.roleId);
     }
@@ -334,7 +335,7 @@ try {
     const signedApply = await signed('role_application', { action: 'submit', name: 'plugin-chat', introduction: 'Signed host proof', reason: 'Older OpenCode session isolation', key: 'plugin' }, 'plugin-chat');
     const signedResult = await call(office, 'role_application', signedApply);
     assert(!signedResult.r.isError, JSON.stringify(signedResult.data));
-    const pluginRole = await graph.roles.review({ action: 'approve', applicationId: signedResult.data.applicationId, expectedRevision: 1 }, admin);
+    const pluginRole = await approveRole(graph, signedResult.data, admin);
     const proof = await signed('memory_identity', {}, 'plugin-chat');
     assert.equal((await call(memory, 'memory_identity', proof)).data.owner.id, pluginRole.roleId);
     await assert.rejects(() => call(memory, 'memory_get', { ...proof, nodeId: human.id }), (e: any) => e.code === 403, 'proof cannot authorize a different tool or arguments');

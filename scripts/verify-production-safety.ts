@@ -10,8 +10,6 @@ import path from 'node:path';
 import { GraphMemory } from '../src/core/graph-memory.js';
 import { getEmbeddingService } from '../src/core/embedding.js';
 import { createOpenCodeMemoryPlugin } from '../src/integrations/opencode-plugin.js';
-import { open } from 'sqlite';
-import sqlite3 from 'sqlite3';
 import { signContextToken } from '../src/core/trust.js';
 
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-production-review-'));

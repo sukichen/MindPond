@@ -1,3 +1,4 @@
+import {approveRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Synthetic data only: authenticated browser management, real MCP reminders and SQLite counters. */
 import assert from 'node:assert/strict';
@@ -28,7 +29,7 @@ try{
  const payload=(r:any)=>JSON.parse(r.content.find((c:any)=>c.type==='text').text);
  const guidance=(r:any)=>r.content.flatMap((c:any)=>c.type==='text'?(JSON.parse(c.text).officeGuidance??[]):[]);
  const call=async(name:string,args:any={},chat='a')=>{const r=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return r;};
- const roles:any[]=[];for(const chat of ['a','b','c']){const p=payload(await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Generic knowledge',reason:'Synthetic rules',key:'apply'},chat));roles.push(await graph.roles.review({action:'approve',applicationId:p.applicationId,expectedRevision:1},admin));}
+ const roles:any[]=[];for(const chat of ['a','b','c']){const p=payload(await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Generic knowledge',reason:'Synthetic rules',key:'apply'},chat));roles.push(await approveRole(graph, p, admin));}
  const seats=roles.slice(0,2).map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Synthetic duty',role:'member'}));await graph.roles.configureOffice({id:'room',title:'Main office',state:'active',expectedRevision:0,seats},admin);await graph.roles.configureOffice({id:'private-room',title:'Other office',state:'active',expectedRevision:0,seats:[{id:'other-seat',roleId:roles[2].roleId,label:'Other'}]},admin);
  const read=()=>graph.officeRules.manage({action:'get',officeId:'room'},admin);
  const save=async(rules:any[],officeId='room')=>{const p=await graph.officeRules.manage({action:'get',officeId},admin);return graph.officeRules.manage({action:'save',officeId,expectedRevision:p.revision,rules},admin);};

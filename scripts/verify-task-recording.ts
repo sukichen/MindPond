@@ -1,4 +1,5 @@
 /** Two service connections, actual role/task authorization and HTTP administrator routes. */
+import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -23,7 +24,7 @@ try{
   await web.offices.configureAgent({id:'host',principal:'human',name:'Test',host:'codex',state:'active',expectedRevision:0},admin);
   const makeRole=async(chat:string)=>{
     const application=await mcp.roles.application({action:'submit',name:chat,introduction:'Test work',reason:'Test',key:'apply'},actor(chat));
-    return (await web.roles.review({applicationId:application.applicationId,expectedRevision:1,action:'approve'},admin)).roleId;
+    return (await approveRole(web, application, admin)).roleId;
   };
   const worker=await makeRole('worker'),solo=await makeRole('solo');
   // Sequences from a real OpenCode role. Validate against both database
