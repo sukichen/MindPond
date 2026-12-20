@@ -16,9 +16,6 @@
  *  4. Reusing a purged session id cannot revive content: a tombstone blocks
  *     save/ingest/checkpoint/reopen; stale work tokens stay stale; personal
  *     nodes whose source session was purged remain readable.
- *
- * Sections expected to FAIL before the M03 implementation are marked
- * [M03 gap]; they double as the failing-counterexample evidence.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -62,8 +59,6 @@ async function tableCounts(dbFile: string, session: string): Promise<Record<stri
   try {
     const one = async (sql: string, params: unknown[] = []) =>
       (await raw.get<{ n: number }>(sql, params as any[]))?.n ?? 0;
-    const tombstoneTable = await raw.get<{ n: number }>(
-      "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='session_tombstones'");
     return {
       sessionNodes: await one("SELECT COUNT(*) AS n FROM nodes WHERE domain_kind='session' AND domain_id=?", [session]),
       profileRevisionsForSession: await one(
@@ -75,7 +70,7 @@ async function tableCounts(dbFile: string, session: string): Promise<Record<stri
       organizationJobs: await one("SELECT COUNT(*) AS n FROM organization_jobs WHERE domain_kind='session' AND domain_id=?", [session]),
       hostWork: await one("SELECT COUNT(*) AS n FROM host_work WHERE domain_kind='session' AND domain_id=?", [session]),
       workContexts: await one("SELECT COUNT(*) AS n FROM work_contexts WHERE domain_kind='session' AND domain_id=?", [session]),
-      tombstones: tombstoneTable?.n ? await one('SELECT COUNT(*) AS n FROM session_tombstones WHERE session_id=?', [session]) : 0,
+      tombstones: await one('SELECT COUNT(*) AS n FROM session_tombstones WHERE session_id=?', [session]),
     };
   } finally {
     await raw.close();
@@ -171,7 +166,7 @@ async function main(): Promise<void> {
       g.getNodeById(a.id, { trackAccess: false, context: { sessionId: 'life-s1' } }),
       /closed/, 'bare-id read of a closed session node is rejected');
     // The closed job lease must not survive the close either.
-    await rejects(/lease|expired|unknown|closed/i, '[M03 gap] organization lease of a closed session cannot commit afterwards',
+    await rejects(/lease|expired|unknown|closed/i, 'organization lease of a closed session cannot commit afterwards',
       () => g.commitOrganizationPlan(job!.id, { operations: [synthesis] } as never));
 
     await g.setSessionState('life-s1', 'active');
@@ -179,48 +174,54 @@ async function main(): Promise<void> {
     ok(reopened && reopened.content.includes('SESSION_LIFE_TOKEN_A'), 'controlled reopen restores readability');
     await g.setSessionState('life-s1', 'closed');
 
-    // ---- S2 [M03 gap]: closed session work must be unclaimable ----
+    // ---- S2: closed session work must be unclaimable ----
     console.log('--- S2: closed session invalidates pending work and candidates ---');
     const closedWorkClaim = await g.claimHostWork(scope.spaceId, scope.memoryType, { kind: 'session', id: 'life-s1' });
-    ok(closedWorkClaim === null, '[M03 gap] closed session host_work must not be claimable');
+    ok(closedWorkClaim === null, 'closed session host_work must not be claimable');
     const closedOrgClaim = await g.claimOrganizationJob({
       domain: { kind: 'session', id: 'life-s1' }, spaceId: scope.spaceId, memoryType: scope.memoryType,
       membershipIds: [a.memberships![0].id, b.memberships![0].id],
     });
-    ok(closedOrgClaim === null, '[M03 gap] closed session organization candidates must not be claimable');
+    ok(closedOrgClaim === null, 'closed session organization candidates must not be claimable');
 
-    // ---- S3 [M03 gap]: purge removes everything recallable, log stays sanitized ----
+    // ---- S3: purge removes everything recallable, log stays sanitized ----
     console.log('--- S3: purge cleanup scope and sanitized audit ---');
+    const db=g['db']!, counts=await tableCounts(dbFile,'life-s1');
+    await db.exec("CREATE TEMP TRIGGER stop_purge BEFORE INSERT ON session_tombstones BEGIN SELECT RAISE(ABORT,'interrupted purge'); END");
+    await assert.rejects(g.purgeClosedSession('life-s1'),/interrupted purge/);
+    assert.deepEqual(await tableCounts(dbFile,'life-s1'),counts);
+    await db.exec('DROP TRIGGER stop_purge');
     await g.purgeClosedSession('life-s1');
+    assert.deepEqual(await db.all('PRAGMA foreign_key_check'),[]);
     const afterPurge = await tableCounts(dbFile, 'life-s1');
     ok(afterPurge.sessionNodes === 0, 'purge deletes session bodies');
     ok(afterPurge.profileRevisionsForSession === 0 && afterPurge.orphanProfileRevisions === 0,
-      `[M03 gap] purge removes profile history of the session (got ${JSON.stringify(afterPurge)})`);
-    ok(afterPurge.organizationJobs === 0, `[M03 gap] purge removes session organization jobs (got ${afterPurge.organizationJobs})`);
-    ok(afterPurge.hostWork === 0, `[M03 gap] purge removes session work items (got ${afterPurge.hostWork})`);
-    ok(afterPurge.workContexts === 0, `[M03 gap] purge removes session collaboration contexts (got ${afterPurge.workContexts})`);
-    ok(afterPurge.tombstones === 1, '[M03 gap] purge writes a reuse tombstone');
+      `purge removes profile history of the session (got ${JSON.stringify(afterPurge)})`);
+    ok(afterPurge.organizationJobs === 0, `purge removes session organization jobs (got ${afterPurge.organizationJobs})`);
+    ok(afterPurge.hostWork === 0, `purge removes session work items (got ${afterPurge.hostWork})`);
+    ok(afterPurge.workContexts === 0, `purge removes session collaboration contexts (got ${afterPurge.workContexts})`);
+    ok(afterPurge.tombstones === 1, 'purge writes a reuse tombstone');
 
     const leaks = await leakScan(dbFile, 'life-s1', ['SESSION_LIFE_TOKEN_A', 'SESSION_LIFE_TOKEN_B', 'SESSION_PROFILE_TOKEN']);
-    ok(leaks.length === 0, `[M03 gap] no API/table can re-read purged content (leaks: ${leaks.join('; ') || 'none'})`);
+    ok(leaks.length === 0, `no API/table can re-read purged content (leaks: ${leaks.join('; ') || 'none'})`);
     const profileStill = await g.getProfileHistory('nonexistent-membership').catch(() => null);
     ok(profileStill !== undefined, 'profile history API stays answerable after purge');
 
-    // ---- S4 [M03 gap]: tombstone blocks revival through any entry ----
+    // ---- S4: tombstone blocks revival through any entry ----
     console.log('--- S4: purged session id cannot revive content ---');
-    await rejects(/purged/, '[M03 gap] save into a purged session id must be rejected',
+    await rejects(/purged/, 'save into a purged session id must be rejected',
       () => g.saveMemory('REVIVE_TOKEN: replayed outbox save.', { domain: { kind: 'session', id: 'life-s1' }, sessionId: 'life-s1' }));
-    await rejects(/purged/, '[M03 gap] ingest into a purged session id must be rejected',
+    await rejects(/purged/, 'ingest into a purged session id must be rejected',
       () => g.ingestTranscript('REVIVE_TOKEN: replayed raw capture', 'life-s1', 'replay-1'));
-    await rejects(/purged/, '[M03 gap] a purged session cannot be reopened',
+    await rejects(/purged/, 'a purged session cannot be reopened',
       () => g.setSessionState('life-s1', 'active'));
-    await rejects(/purged/, '[M03 gap] checkpoint replay into a purged session must be rejected',
+    await rejects(/purged/, 'checkpoint replay into a purged session must be rejected',
       () => g.checkpoint({
         hostId: 'life-host', runId: 'life-run', checkpointId: 'life-ckpt-2',
         domain: { kind: 'session', id: 'life-s1' }, spaceId: scope.spaceId, memoryType: scope.memoryType,
         outcome: 'saved', reason: 'stale replay', memoryIds: [a.id, b.id],
       }));
-    await rejects(/stale|not|purged/i, '[M03 gap] stale work token cannot settle after purge',
+    await rejects(/stale|not|purged/i, 'stale work token cannot settle after purge',
       () => g.finishHostWork({ workId: pendingBefore!.id, leaseToken: pendingBefore!.leaseToken, outcome: 'completed', reason: 'stale worker finishes after purge' }));
     const reviveSearch = await g.search({ query: 'REVIVE_TOKEN', sessionId: 'life-s1' });
     ok(!reviveSearch.some(r => r.node.content.includes('REVIVE_TOKEN')), 'no revived content is searchable');

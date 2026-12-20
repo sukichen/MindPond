@@ -134,6 +134,14 @@ try {
   await assert.rejects(g.createWorkContext({ domain: { kind: 'session', id: 'session-a' }, goal: 'Must not revive a closed session' }), /closed session/);
   assert.equal((await g.purgeClosedSession('session-a')).deletedNodes, 1);
   assert.equal(await g.getNodeById(session.id, { trackAccess: false }), null);
+  assert.deepEqual(await g['db']!.all('PRAGMA foreign_key_check'),[]);
+  const kept = await g.saveMemory('Saved during chat, owned by the person.', {sessionId:'b', domain:{kind:'personal',id:'default'}});
+  const ephemeral = await g.saveMemory('Scoped to the chat.', {sessionId:'b'});
+  await assert.rejects(g.clearAll(''), /sessionId/);
+  assert.equal(await g.clearAll('b'),1);
+  assert(await g.getNodeById(kept.id,{trackAccess:false}));
+  assert.equal(await g.getNodeById(ephemeral.id,{trackAccess:false}),null);
+  console.log('PASS session clear filters ownership, rejects empty identifiers and preserves personal memories');
   console.log('PASS: session lifecycle isolation, personal/team domains, signed user-initiated team writes, and collaboration tasks with idempotent event receipts, evidence preservation, lease renewal and stale-claimant rejection');
 } finally {
   await g.close();

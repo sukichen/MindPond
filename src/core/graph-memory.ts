@@ -255,41 +255,22 @@ export class GraphMemory {
 
   async purgeClosedSession(sessionId: string): Promise<{ deletedNodes: number }> {
     textField(sessionId, 'sessionId', 256);
-    return this.withWriteLock(async () => {
-      const domain = await this.db!.get<any>("SELECT status FROM memory_domains WHERE kind='session' AND id=?", [sessionId]);
+    return this.growthWrite(async () => {
+      const db=this.db!;
+      const domain=await db.get<{status:string}>("SELECT status FROM memory_domains WHERE kind='session' AND id=?", [sessionId]);
       if (domain?.status !== 'closed') throw new Error('Only closed sessions may be purged');
       await this.assertSessionNotPurged(sessionId);
-      await this.db!.exec('BEGIN IMMEDIATE');
-      try {
-        const ids = (await this.db!.all<any>("SELECT id FROM nodes WHERE domain_kind='session' AND domain_id=?", [sessionId])).map((row: any) => row.id);
-        for (const id of ids) await this.deleteNode(id, 'closed session purge');
-        // M03.c: profile history of deleted session memories (revisions carry
-        // synthesis bodies) plus any rows orphaned by the node deletions.
-        await this.db!.run('DELETE FROM profile_revisions WHERE profile_id NOT IN (SELECT id FROM memory_memberships)');
-        // M03.c: candidate jobs with their full-text snapshots/payloads.
-        const orgJobIds = (await this.db!.all<any>(
-          "SELECT id FROM organization_jobs WHERE domain_kind='session' AND domain_id=?", [sessionId])).map((r: any) => r.id);
-        for (const jobId of orgJobIds) {
-          await this.db!.run('DELETE FROM organization_payloads WHERE job_id=?', [jobId]);
-          await this.db!.run('DELETE FROM organization_job_members WHERE job_id=?', [jobId]);
-        }
-        await this.db!.run("DELETE FROM organization_jobs WHERE domain_kind='session' AND domain_id=?", [sessionId]);
-        // M03.c: host maintenance work items and collaboration contexts.
-        await this.db!.run(
-          'DELETE FROM work_tasks WHERE context_id IN (SELECT id FROM work_contexts WHERE domain_kind=? AND domain_id=?)',
-          ['session', sessionId]);
-        await this.db!.run("DELETE FROM work_contexts WHERE domain_kind='session' AND domain_id=?", [sessionId]);
-        await this.db!.run("DELETE FROM host_work WHERE domain_kind='session' AND domain_id=?", [sessionId]);
-        // M03.d: retire the id before dropping the domain row, so replayed
-        // outbox writes and stale tokens can never revive content.
-        await this.db!.run(
-          'INSERT OR REPLACE INTO session_tombstones(session_id,purged_at,deleted_nodes) VALUES (?,?,?)',
-          [sessionId, Date.now(), ids.length]);
-        await this.db!.run("DELETE FROM memory_domains WHERE kind='session' AND id=?", [sessionId]);
-        await this.logAction({ action: 'session_purged', reason: JSON.stringify({ sessionId, deletedNodes: ids.length }) });
-        await this.db!.exec('COMMIT');
-        return { deletedNodes: ids.length };
-      } catch (error) { await this.db!.exec('ROLLBACK'); throw error; }
+      const deletedNodes=await this.deleteMemoryRows({sessionId},'closed session purge');
+      await db.run('DELETE FROM profile_revisions WHERE profile_id NOT IN (SELECT id FROM memory_memberships)');
+      // Foreign keys remove job payloads, members, tasks and their events.
+      await db.run("DELETE FROM organization_jobs WHERE domain_kind='session' AND domain_id=?", [sessionId]);
+      await db.run("DELETE FROM work_contexts WHERE domain_kind='session' AND domain_id=?", [sessionId]);
+      await db.run("DELETE FROM host_work WHERE domain_kind='session' AND domain_id=?", [sessionId]);
+      await db.run('INSERT INTO session_tombstones(session_id,purged_at,deleted_nodes) VALUES (?,?,?)',
+        [sessionId, Date.now(), deletedNodes]);
+      await db.run("DELETE FROM memory_domains WHERE kind='session' AND id=?", [sessionId]);
+      await this.logAction({action:'session_purged',reason:JSON.stringify({sessionId,deletedNodes})});
+      return {deletedNodes};
     });
   }
 
@@ -3053,36 +3034,42 @@ export class GraphMemory {
 
   async deleteNode(nodeId: string, reason?: string, teamAuthorization?: string, context?: DomainReadContext, authorize?:()=>Promise<void>): Promise<void> {
     return this.growthWrite(async () => {
-    await authorize?.();
-    if (!this.db) throw new Error('Database not initialized');
-    const node = await this.nodeAccess(nodeId, context);
-    if (!node) throw new MindPondError('not_found',`node not found: ${nodeId}`,{field:'nodeId'});
-    await this.assertTeamWrite(node.domain, teamAuthorization, 'delete');
-    // ON DELETE SET NULL alone would resurrect obsolete facts. Preserve their
-    // excluded state without inventing a replacement or retaining deleted text.
-    const dependents=await this.db.all<Array<{id:string;domain_kind:string;domain_id:string}>>('SELECT id,domain_kind,domain_id FROM nodes WHERE superseded_by=? AND id!=?',[nodeId,nodeId]);
-    for(const dependent of dependents) {
-      await this.db.run('UPDATE nodes SET superseded_by=id,updated_at=? WHERE id=?',[Date.now(),dependent.id]);
-      await this.db.run('UPDATE memory_memberships SET active=0,version=version+1,updated_at=? WHERE memory_id=? AND active=1',[Date.now(),dependent.id]);
-      await this.logAction({action:'memory_repair_quarantined',nodeId:dependent.id,domain:{kind:dependent.domain_kind as MemoryDomainRef['kind'],id:dependent.domain_id},reason:stableJSON({reason:'replacement_deleted',previousTarget:nodeId,requiresSemanticReview:true})});
-    }
-    // FK CASCADE removes incident edges; log them explicitly so the audit
-    // trail shows the full blast radius of the deletion.
-    const edges = await this.db.all<any>(
-      `SELECT id, from_id, to_id, label, weight FROM edges WHERE from_id = ? OR to_id = ?`, [nodeId, nodeId]
-    );
-    for (const e of edges as Array<{ id: string; from_id: string; to_id: string; label: string; weight: number }>) {
-      await this.logAction({
-        action: 'edge_deleted', edgeId: e.id, fromId: e.from_id, toId: e.to_id,
-        label: e.label, weight: e.weight, reason: `cascade: node ${nodeId.slice(0, 8)} deleted`,
-      });
-    }
-    await this.db.run(`DELETE FROM nodes WHERE id = ?`, [nodeId]);
-    this.vectorIndex.remove(nodeId);
-    this.zhVectorIndex?.remove(nodeId);
-    await this.logAction({ action: 'node_deleted', nodeId, domain:node.domain, reason });
-    await this.bumpIndexGeneration();
+      await authorize?.();
+      const node = await this.nodeAccess(nodeId, context);
+      if (!node) throw new MindPondError('not_found',`node not found: ${nodeId}`,{field:'nodeId'});
+      await this.assertTeamWrite(node.domain, teamAuthorization, 'delete');
+      await this.deleteMemoryRows({nodeId},reason);
     });
+  }
+
+  /** The caller owns the write transaction. A source session_id is not ownership. */
+  private async deleteMemoryRows(target: {nodeId:string}|{sessionId:string}, reason?: string) {
+    const db=this.db!, now=Date.now();
+    const [where,key]='nodeId' in target ? ['id=?',target.nodeId] : ["domain_kind='session' AND domain_id=?",target.sessionId];
+    const selected=`SELECT id FROM nodes WHERE ${where}`;
+    // Preserve the excluded state of surviving facts whose replacement disappears.
+    const surviving=await db.all<{id:string;superseded_by:string}[]>(
+      `SELECT id,superseded_by FROM nodes WHERE superseded_by IN (${selected}) AND NOT (${where})`,[key,key]);
+    for(const {id,superseded_by} of surviving) {
+      await db.run('UPDATE nodes SET superseded_by=id,updated_at=? WHERE id=?',[now,id]);
+      await db.run('UPDATE memory_memberships SET active=0,version=version+1,updated_at=? WHERE memory_id=? AND active=1',[now,id]);
+      await this.logAction({action:'memory_repair_quarantined',nodeId:id,reason:stableJSON({reason:'replacement_deleted',previousTarget:superseded_by,requiresSemanticReview:true})});
+    }
+    // Log each incident edge once before FK cascades remove it and its endpoints.
+    await db.run(`WITH victims AS (${selected})
+      INSERT INTO memory_action_log(ts,action,edge_id,from_id,to_id,label,weight,reason)
+      SELECT ?,'edge_deleted',id,from_id,to_id,label,weight,
+        'cascade: node '||substr(CASE WHEN from_id IN victims THEN from_id ELSE to_id END,1,8)||' deleted'
+      FROM edges WHERE from_id IN victims OR to_id IN victims`,[key,now]);
+    await db.run(`INSERT INTO memory_action_log(ts,action,node_id,domain_kind,domain_id,reason)
+      SELECT ?,'node_deleted',id,domain_kind,domain_id,? FROM nodes WHERE ${where}`,[now,reason??null,key]);
+    const deleted=await db.all<{id:string}[]>(`DELETE FROM nodes WHERE ${where} RETURNING id`,[key]);
+    for(const {id} of deleted) {
+      this.vectorIndex.remove(id);
+      this.zhVectorIndex?.remove(id);
+    }
+    if(deleted.length)await this.bumpIndexGeneration();
+    return deleted.length;
   }
 
   /** Update metadata (importance/tags/verified) in-place. No embedding regeneration. */
@@ -3443,15 +3430,9 @@ export class GraphMemory {
   async clearAll(sessionId?: string): Promise<number> {
     return this.growthWrite(async()=>{
     if (!this.db) throw new Error('Database not initialized');
-    if (sessionId) {
-      const nodes = await this.db.all<{id:string}[]>('SELECT id FROM nodes WHERE session_id = ?', [sessionId]);
-      for (const {id} of nodes) {
-        this.vectorIndex.remove(id);
-        this.zhVectorIndex?.remove(id);
-      }
-      const result = await this.db.run(`DELETE FROM nodes WHERE session_id = ?`, [sessionId]);
-      await this.bumpIndexGeneration();
-      return result.changes || 0;
+    if(sessionId!==undefined) {
+      textField(sessionId,'sessionId',256);
+      return this.deleteMemoryRows({sessionId},'session cleared');
     }
     this.vectorIndex.clear();
     this.zhVectorIndex?.clear();
