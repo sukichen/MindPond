@@ -1,3 +1,4 @@
+import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Synthetic data only: authenticated browser management, real MCP reminders and SQLite counters. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -90,7 +91,7 @@ try{
  const postResult=await call('office_discussion',{action:'post',id:meeting.room.id,body:'Verified statement',key:'post'});assert.equal(guidance(postResult)[0].officeId,'room');const fetched=await call('office_discussion',{action:'get'},'b');assert.equal(guidance(fetched)[0].officeId,'room');assert.equal(payload(fetched).posts[0].body,'Verified statement');
  const noPostBefore=await counter();assert.equal(guidance(await call('office_discussion',{action:'get'})).length,0);assert.equal(await counter(),noPostBefore);
  const roomRevision=(await db.get('SELECT revision FROM office_discussions WHERE id=?',[meeting.room.id])).revision;await call('office_discussion',{action:'close',id:meeting.room.id,expectedRevision:roomRevision,summary:'Verified statement retained when useful',key:'close'});
- await graph.roles.configureOffice({id:'secondary',title:'Current second office',state:'active',expectedRevision:0,seats:[{id:'second-seat',roleId:roles[0].roleId,label:'Other duty'},{id:'second-peer',roleId:roles[1].roleId,label:'Peer duty'}]},admin);await save([sample('new-office','strong','Follow current membership')],'secondary');
+ await seedHistoricalOffice(graph,{id:'secondary',title:'Current second office',state:'active',expectedRevision:0,seats:[{id:'second-seat',roleId:roles[0].roleId,label:'Other duty'},{id:'second-peer',roleId:roles[1].roleId,label:'Peer duty'}]},admin);await save([sample('new-office','strong','Follow current membership')],'secondary');
  await graph.roles.configureOffice({id:'room',title:'Main office',state:'active',expectedRevision:officeRevision,seats:seats.slice(1)},admin);
  assert.equal(guidance(await call('office_message',{action:'get',messageId:originalId})).length,0,'history access cannot revive departed-office rules');
  const fallback=guidance(await call('office_message',{action:'send',recipient:roles[2].roleId,body:'From current place',key:'from-new-office'}));assert.equal(fallback[0].officeId,'secondary');
@@ -107,7 +108,7 @@ try{
  assert.equal(payload(await raw('role_sync')).guidance,undefined,'former chat must not recover private role guidance');
  assert.equal(await counter(),beforeRebindSync,'repeated sync leaves communication counters untouched');
  const remCount=await db.get('SELECT COUNT(*) n FROM office_rule_delivery');
- for(let n=0;n<5;n++){const id='budget-'+n;await graph.roles.configureOffice({id,title:'Budget '+n,state:'active',expectedRevision:0,seats:[{id:'budget-seat-'+n,roleId:firstRole,label:'Synthetic'}]},admin);await save([sample('long','strong','长'.repeat(650))],id);}
+ for(let n=0;n<5;n++){const id='budget-'+n;await seedHistoricalOffice(graph,{id,title:'Budget '+n,state:'active',expectedRevision:0,seats:[{id:'budget-seat-'+n,roleId:firstRole,label:'Synthetic'}]},admin);await save([sample('long','strong','长'.repeat(650))],id);}
  const covered=new Set<string>();let page=payload(await call('role_sync',{},'replacement')).guidance;
  const staleCursor=page.guidanceNextCall.arguments.guidanceCursor;
  const revision=page.guidanceRevision;

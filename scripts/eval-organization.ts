@@ -84,7 +84,7 @@ async function main() {
       return { existingMemories: (await graph.getStats()).total, weaveBatch: await consolidation.buildWeaveBatch() };
     });
     const sourceHashes: Record<string, string> = {};
-    for (const file of ['src/core/graph-memory.ts', 'src/core/memory-consolidation.ts', 'src/core/memory-pipeline.ts', 'scripts/eval-organization.ts']) sourceHashes[file] = createHash('sha256').update(await fs.readFile(path.join(root, file))).digest('hex');
+    for (const file of ['src/core/graph-memory.ts', 'src/core/graph-schema.ts', 'src/core/graph-records.ts', 'src/core/graph-types.ts', 'src/core/graph-retrieval.ts', 'src/core/graph-recall-history.ts', 'src/core/graph-views.ts', 'src/core/memory-consolidation.ts', 'src/core/memory-pipeline.ts', 'scripts/eval-organization.ts']) sourceHashes[file] = createHash('sha256').update(await fs.readFile(path.join(root, file))).digest('hex');
     const report = { generatedAt: new Date().toISOString(), nodeVersion: process.version, scope: 'Six deterministic current-implementation observations using synthetic inputs and replies; no LLM quality or production data evaluation.', sourceHashes, observations };
     const output = path.join(root, 'evals/results/organization-audit.json');
     await fs.mkdir(path.dirname(output), { recursive: true });

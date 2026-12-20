@@ -209,6 +209,8 @@ export class RoleClones{
   if(i.action==='review')return this.review(role.id,i,i.kind??'memory',true);
   if(i.action==='submit')return this.submit(role.id,i);
   if(i.action==='dispatch'){
+   if(await this.db.get('SELECT 1 FROM role_clones WHERE role_id=?',[role.id]))
+    fail('invalid_input','只能从本体派遣分身。需要独立发展时请先经用户批准转为本体。');
    required(i,'name','mission','key');if(role.state!=='active')fail('invalid_input','Enable the parent role before dispatching.');await this.assertUsable(role.id);
    const principal=i.principal??role.principal;
    if(!await this.db.get("SELECT 1 FROM office_agents WHERE principal=? AND state='active'",[principal]))fail('invalid_input','Choose an account with a registered active host connection before dispatching.');

@@ -82,12 +82,43 @@ try{
  const graphView=await action('memory_host_snapshot',{view:'graph',limit:100});assert(graphView.nodes.every((n:any)=>n.id!==foreign.id));
  const scopes=await action('memory_spaces');assert(scopes.some((s:any)=>s.spaceId==='independent-perspective'));
  await denied('memory_search',{query:'fixture',retrievalProfile:'missing-profile'},'invalid_input');
+ const roleId=roles[0].roleId;
+ await graph.taskRecording.configure({mode:'deep',expectedRevision:0},admin);
+ const assignment=await graph.roleContinuity.assign({roleId},{key:'knowledge',goal:'Verify source',start:true});
+ const publication=await action('memory_knowledge',{action:'save',title:'Verify',body:'# Inspect evidence',kind:'skill',expectedRevision:0});
+ assert.equal((await action('memory_knowledge',{action:'get',id:publication.id})).body,'# Inspect evidence');
+ await failAction('memory_knowledge',{action:'get',space:'role:'+roleId,id:publication.id},'scope_denied','other');
+ await failAction('memory_knowledge',{action:'grant',space:'role:'+roleId},'invalid_input');
  const recalled=await call('memory_search',{query:'Capability source',queries:['verified fixture'],maxDepth:0,useAnchors:false,retrievalProfile:'legacy',candidateLimit:20,limit:20});
  assert(recalled.results.every((r:any)=>r.depth===0));assert(!recalled.results.some((r:any)=>r.id===foreign.id));
  const used=await call('memory_use_report',{reportId:'actual-use',recallId:recalled.recallId,task:'Verify public feedback loop',outcome:'completed',observations:[
   {memoryId:a.id,disposition:'used',reason:'Applied the verified environment procedure',issue:'missing_anchor',context:'A distinct query phrase needs review',sourceRefs:[source]},
   {memoryId:b.id,disposition:'used',reason:'Applied the complementary command'}],
   coUses:[{memoryIds:[a.id,b.id],spaceId:'memory',memoryType:a.memberships[0].memoryType,reason:'Both were actually needed',context:'The tested fixture environment'}]});
+ await get(a.id);
+ const evidence=await graph.knowledge.run({action:'effects',space:'role:'+roleId,uid:assignment.uid,id:a.id},admin);
+ assert.deepEqual(evidence.records.map((r:any)=>r.stage).sort(),['expanded','recalled','used']);
+ assert(evidence.records.every((r:any)=>r.reproducible));
+ const hintQuery='How to verify the fixture approval signal';
+ const reminder=await save('A synthetic reminder approval signal','approval-signal',{dimensions:['fact'],anchors:[
+   {text:hintQuery,basis:'synthetic reminder approval signal',hint:'Check the sign-off status',spaceId:'memory',memoryType:'fact'}]});
+ const page=await graph.reminders.page('pending',0);
+ const reminderId=page.rows.find(r=>r.memoryId===reminder.id)!.id;
+ await graph.reminders.configure(page.revision,{...page.options,roles:true});
+ await graph.reminders.review(reminderId,true);
+ const {stamp}=await action('memory_prompt_hints');
+ const selection=await action('memory_prompt_hints',{stamp,query:hintQuery});
+ assert(selection.receipt&&selection.hints[0].id===reminderId);
+ const acknowledge={stamp,receipt:selection.receipt,refreshIds:[reminderId]};
+ assert.equal((await action('memory_prompt_hints',{...acknowledge,receipt:crypto.randomUUID()})).recorded,false);
+ assert.equal((await action('memory_prompt_hints',acknowledge)).recorded,true);
+ await action('memory_prompt_hints',acknowledge);
+ const hints=()=>graph.knowledge.run({action:'effects',space:'role:'+roleId,uid:assignment.uid,id:reminderId},admin);
+ assert.deepEqual((await hints()).records.map((r:any)=>r.stage).sort(),['delivered','selected']);
+ await graph.reminders.review(reminderId,false);
+ assert.deepEqual((await hints()).records,[]);
+ await graph.taskRecording.configure({mode:'basic',expectedRevision:1},admin);
+ assert.equal((await graph.knowledge.run({action:'effects',space:'role:'+roleId},admin)).records.length,0);
  assert.equal(used.signals.length,2);assert.equal((await call('memory_connections',{nodeId:a.id})).total,0,'Feedback cannot silently create graph edges');
  const signals=await action('memory_improvement_list');assert.equal(signals.signals.length,2);
  assert.equal((await action('memory_improvement_list',{},'other')).signals.length,0);

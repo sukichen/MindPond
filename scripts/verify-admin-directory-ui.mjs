@@ -16,7 +16,7 @@ const make=(tag,text)=>new Node(tag,text),context=vm.createContext({state,make,e
  button:(text,click)=>Object.assign(make('button',text),{click}),refresh:()=>reload(),
  connectionDetails(_a,card){details++;const input=make('input');input.value='original';input.dataset.draft='';const issue=make('button');issue.dataset.issueCredential='';card.append(input,issue);}
 });
-vm.runInContext(source.slice(source.indexOf('  function roleChoices('),source.indexOf('  async function refresh('))+source.slice(source.indexOf('  function agentStatus('),source.indexOf('  function renderDiagnostics(')),context);
+vm.runInContext(source.slice(source.indexOf('  function roleChoices('),source.indexOf('  const recordingForm='))+source.slice(source.indexOf('  function agentStatus('),source.indexOf('  function renderDiagnostics(')),context);
 assert.equal(context.roleChoices()[0].id,'off-page','complete selector references do not depend on loaded cards');
 context.renderAgents();const card=list.children[0],draft=card.querySelector('[data-draft]');draft.value='unsaved restrictions';
 state.data.agents[0]={...state.data.agents[0],last_seen:Date.now(),discovered_at:Date.now()};context.renderAgents();
@@ -43,8 +43,14 @@ let saveRoom,savedRoom;const stopSave=Error('Stop after recording payload');
 context.submit=(_name,fn)=>saveRoom=fn;
 context.el=id=>id==='officeSeatRows'?{children:[{dataset:{id:'new-seat'},querySelector(selector){return {value:selector==='[name=roleId]'?'off-page':selector==='[name=role]'?'member':''};}}]}:list;
 context.uuid=()=> 'fixture';context.api=async(route,input)=>{savedRoom=input;throw stopSave;};
-vm.runInContext(source.slice(source.indexOf("  submit('officeRoomForm',"),source.indexOf("  el('officeAddSeat')")),context);
+const formStart=source.indexOf("  submit('officeRoomForm',");
+const formEnd=source.indexOf("  el('officeAddSeat').onclick",formStart);
+assert(formStart>=0&&formEnd>formStart,'missing room submission handler');
+context.roomSaving=false;context.roomForm={inert:false};
+vm.runInContext(source.slice(formStart,formEnd),context);
 await assert.rejects(saveRoom({get:()=>null}),error=>error===stopSave);
+assert.equal(context.roomSaving,false,'failed saves allow retry');
+assert.equal(context.roomForm.inert,false,'failed saves restore the editable form');
 assert.equal(savedRoom.seats[0].label,'Off page','unloaded role cards must not produce empty seat labels');
 vm.runInContext(source.slice(source.indexOf('  function seatName('),source.indexOf('  function fileCondition(')),context);
 assert.equal(context.seatName('off-page'),'Off page','message/event labels use complete references');

@@ -6,6 +6,7 @@ import {RELEASE_VERSION} from './core/release-info.js';
 import {MAX_MCP_INPUT_ELEMENTS} from './core/mcp-limits.js';
 import {modelCheckId} from './core/office-model-checks.js';
 import {chatIdentityReceipt} from './core/chat-identity-receipt.js';
+import {withRunEvidence} from './core/run-environment.js';
 import {hostChatIdentity} from './integrations/host-correlation.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import { roleRuntimeId } from './core/roles.js';
@@ -164,7 +165,8 @@ function tool(name: string, description: string, shape: any, handler: (args: any
         }
       }
       const disconnected=options.waitSignal?.(extra.requestId);
-      const result = await handler(args,{signal:AbortSignal.any([extra.signal,shutdownSignal.signal,...(disconnected?[disconnected]:[])]),authorize:options.authorizeWait});
+      const selected=current.transport==='http-mcp'?extra._meta?.['mindpond/verifiedModel']:undefined;
+      const result = await withRunEvidence(server.server.getClientVersion(),selected,'signed_host',()=>handler(args,{signal:AbortSignal.any([extra.signal,shutdownSignal.signal,...(disconnected?[disconnected]:[])]),authorize:options.authorizeWait}));
       if(name==='office_message'&&args.action==='send'&&args.waitForReply===true&&!result.isError){const first=result.content?.find((c:any)=>c.type==='text');if(first){const data=JSON.parse(first.text);if(data.sent&&typeof data.messageId==='string')committedSend={messageId:data.messageId,seq:data.seq};}}
       // A successful release revokes its own dedicated credential inside the
       // transaction. Return the committed receipt to the originating request.

@@ -63,6 +63,13 @@ try {
   const invalidSave = { memberships: placements, related: [{ membershipId: other.memberships[0].id, ...basis }] };
   await assert.rejects(graph.saveMemory(body, invalidSave), /related target/);
 
+  // A rejected save must not register a domain or touch an existing domain timestamp.
+  const fresh = { kind: 'personal' as const, id: 'rejected-owner' };
+  for (const invalid of [{tags:['   ']}, {related:[{membershipId:'absent', ...basis}]}]) {
+    await assert.rejects(graph.saveMemory(body, {domain:fresh, ...invalid}), /tags supports|related target/);
+    assert.equal(await (graph as any).db.get('SELECT 1 FROM memory_domains WHERE kind=? AND id=?', [fresh.kind,fresh.id]), undefined);
+  }
+
   const domain = { kind: 'team' as const, id: 'test-team' };
   await assert.rejects(preview({ content: body, domain }), /team_write_unauthorized/);
   // Signing remains a host function; the preview accepts the same user grant as save.

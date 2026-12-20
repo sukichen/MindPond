@@ -93,6 +93,11 @@ async function main() {
 
   // 6.5 edge review two-phase (no LLM: feed synthetic verdicts)
   const consolidation = new MemoryConsolidation(g);
+  const cursor = await g.getMeta('edge_review_cursor');
+  let calls = 0;
+  const withModel = new MemoryConsolidation(g, {chat: async () => { calls++; throw Error('unexpected scoring call'); }});
+  if (await withModel.reviewEdgeWeights() || calls || await g.getMeta('edge_review_cursor') !== cursor)
+    throw Error('deferred edge review must not call a model or advance the cursor');
   const reviewBatch = await consolidation.buildEdgeReviewBatch();
   if (!reviewBatch || reviewBatch.items.length === 0) throw new Error('edge review batch empty');
   console.log(`edge review batch: ${reviewBatch.items.length} edge(s), prompt ${reviewBatch.prompt.length} chars`);

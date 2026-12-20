@@ -6,9 +6,8 @@ export function parseMcpToolProfile(value: string | undefined): McpToolProfile {
   return profile as McpToolProfile;
 }
 const WORK_TOOLS = new Set([
-  'office_directory','office_receive','office_message','office_wait','office_container','office_material',
-  'office_guided_task','office_guided_task_read','office_clone','office_discussion','office_script','office_artifact','office_host','office_context','office_record','office_broadcast',
-  'role_application','role_sync',
+  // Office operations require a registered host. Its dedicated profile is selected
+  // before registration, so the library work catalog cannot use them.
   'memory_export', 'memory_finish', 'memory_directory', 'memory_history', 'memory_event_search',
   'memory_brief', 'memory_search', 'memory_get', 'memory_expand', 'memory_connections', 'memory_spaces',
   'memory_protocol_rules', 'memory_capabilities', 'memory_dimension_policy', 'memory_retrieval_status',

@@ -30,16 +30,9 @@
     ],
     "scripts/verify-agent-api.ts": [
       "workbench-test-key"
-    ],
-    "companions/pondbridge/test/app-settings.test.mjs": ["unrelated-secret"],
-    "companions/pondbridge/test/attachments-native.test.mjs": ["attachment-acceptance"],
-    "companions/pondbridge/test/entrance.test.mjs": ["must-not-leak-to-pondbridge"],
-    "companions/pondbridge/test/office-native.test.mjs": ["isolated-acceptance"],
-    "companions/pondbridge/test/role-providers-native.test.mjs": ["dummy-rotated-role-a"]
+    ]
   },
-  "syntheticPrivateAddresses": {
-    "companions/pondbridge/test/attachments.test.mjs": [[192, 168, 1, 2]]
-  },
+  "syntheticPrivateAddresses": {},
   "reviewedScreenshotAssets": [
     "web/guide/01-login.jpg",
     "web/guide/27-standard-registration.jpg",
@@ -67,6 +60,24 @@
     "web/guide/23-office-memory.jpg",
     "web/guide/24-office-memory-policy.jpg",
     "web/guide/25-role-memory-copy.jpg",
-    "web/guide/26-role-continuity.jpg"
+    "web/guide/26-role-continuity.jpg",
+    "web/guide/02-service.jpg",
+    "web/guide/29-home.jpg",
+    "web/guide/30-auto.jpg",
+    "web/guide/31-dimensions.jpg",
+    "web/guide/32-work.jpg",
+    "web/guide/33-organize.jpg",
+    "web/guide/34-graph.jpg",
+    "web/guide/35-clones.jpg",
+    "web/guide/36-task-console.jpg",
+    "web/guide/37-tasks.jpg",
+    "web/guide/38-discussion.jpg",
+    "web/guide/39-wait.jpg",
+    "web/guide/40-insights.jpg",
+    "web/guide/41-scripts.jpg",
+    "web/guide/42-operations.jpg",
+    "web/guide/43-membership.jpg",
+    "web/guide/44-experiment.jpg",
+    "web/guide/45-publish.jpg"
   ]
 }

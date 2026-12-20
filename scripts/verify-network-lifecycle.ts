@@ -1,3 +1,4 @@
+import {seedHistoricalOffice} from './seed-historical-office.js';
 import {memoryAccess} from '../src/core/memory-access.js';
 /** Real HTTP disconnects and restricted credentials, using synthetic text-only data. */
 import assert from 'node:assert/strict';
@@ -29,7 +30,7 @@ try{
  const roles=[];
  for(const chat of ['worker','peer']){const application=await call(office.client,'role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Fixture',reason:'User authorized regression',key:'apply'},chat);roles.push(await graph.roles.review({applicationId:application.applicationId,expectedRevision:1,action:'approve'},admin));}
  await graph.roles.configureOffice({id:'allowed',title:'Allowed office',state:'active',expectedRevision:0,seats:[{id:'seat-a',roleId:roles[0].roleId,label:'Worker',role:'member'},{id:'seat-peer',roleId:roles[1].roleId,label:'Peer',role:'member'}]},admin);
- await graph.roles.configureOffice({id:'restricted',title:'Restricted office',state:'active',expectedRevision:0,seats:[{id:'seat-b',roleId:roles[0].roleId,label:'Worker',role:'member'}]},admin);
+ await seedHistoricalOffice(graph,{id:'restricted',title:'Restricted office',state:'active',expectedRevision:0,seats:[{id:'seat-b',roleId:roles[0].roleId,label:'Worker',role:'member'},{id:'seat-b-peer',roleId:roles[1].roleId,label:'Peer',role:'member'}]},admin);
  const own=await call(memory.client,'memory_save',{content:'Private reusable synthetic technique',idempotencyKey:'own'});
  const hidden=await call(memory.client,'memory_save',{officeId:'restricted',content:'Restricted office synthetic sentinel',idempotencyKey:'hidden'});
  await call(office.client,'office_record',{officeId:'allowed',kind:'learning',title:'Synthetic source reference',memoryId:hidden.id,outcome:'used',evidence:'Synthetic unrestricted verification',key:'learning'});

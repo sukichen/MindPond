@@ -14,7 +14,7 @@
   const releaseReasons={task_blocked:'任务阻塞',task_cancelled:'任务已取消',delivery_pending:'等待当前交付',
     structured_delivery_missing:'缺结构化交付',reported_failure:'负责人报告检查失败',target_version_unverified:'目标版本待验证',
     evidence_unavailable:'材料或附件已失效',required_check_missing:'缺指定检查',check_unverified:'检查待验证',
-    unknowns_reported:'负责人报告未确认项',shared_evidence_missing:'缺共享材料或附件',independent_review_pending:'独立核验未完成'};
+    unknowns_reported:'负责人报告未确认项',shared_evidence_missing:'缺共享材料或附件',acceptance_corrected:'验收结论已纠正，请重新核对',acceptance_pending:'待按模板验收',independent_review_pending:'独立核验未完成'};
   const reasonNames={required_check:'指定必查',high_risk:'高风险',reported_uncertainty:'负责人未确认',reported_failure:'报告发现异常',missing_observation:'缺实际观测',
     self_report_only:'仅有自报',reference_unavailable:'证据已失效',audit_reference_unavailable:'核验证据已失效',
     version_mismatch:'证据版本待确认',sample:'本轮抽查',expanded_after_discrepancy:'发现差异后扩大复核'};
@@ -22,6 +22,15 @@
   const evidenceActivities={inspection:'只读取证',execution:'实际运行'};
   const conclusions={pass:'通过',fail:'异常',unknown:'待确认'};
   const findings={confirmed:'核验一致',discrepancy:'发现差异',inconclusive:'仍无法判断'};
+  function showPendingEvidence(body,task){
+    if(task.status!=='review')return;
+    const checks=task.delivery?.checks??[];
+    const linked=checks.filter(c=>c.materialId||c.artifactId).length;
+    const text=linked?linked+' / '+checks.length+' 个检查项关联了材料或附件，请核对版本与范围。':
+      '本次提交未关联检查材料或附件，请对照验收要求核对报告。';
+    const note=node('small','待验收 · '+text);
+    note.className='task-submission-note';body.append(note);
+  }
   const priority=task=>task.status==='blocked'&&task.blocker==='decision'?0:task.status==='review'?1:task.status==='blocked'?2:3;
   const handoffNames={host_started:'宿主报告已启动',writer_busy:'宿主报告会话已有写入者',host_busy:'宿主正在处理其他工作',start_failed:'宿主报告启动失败',skipped:'宿主报告跳过'};
   const retrievalNames={active_profile_not_configured:'已启用的检索配置未加载',text_mode:'服务处于文本模式',
@@ -95,7 +104,9 @@
     const columns=styled('div','office-console-columns'),roles=styled('section','office-console-roles'),
       center=styled('div','office-console-center'),right=styled('section','office-console-detail');
     const rightBody=styled('div','office-console-detail-body');
-    right.append(styled('h3','office-console-heading','关联详情'),rightBody);
+    const returnToList=button('返回任务与动态',()=>{center.scrollIntoView?.({block:'start'});center.focus?.({preventScroll:true});});
+    returnToList.className='office-console-back';center.tabIndex=-1;
+    right.append(styled('h3','office-console-heading','关联详情'),returnToList,rightBody);
     const roleRows=styled('div','office-console-role-list');
     roles.append(styled('h3','office-console-heading','角色'),roleRows);
     const taskFilters=styled('div','office-console-filters'),owner=select([['','所有负责人']]),
@@ -179,7 +190,7 @@
     }
     function drawRelease(){
       const {releaseAssessment:a,counts,supervisorId,supervisorMode,policyRevision}=consoleData;
-      const fingerprint=JSON.stringify([a,counts,supervisorId,supervisorMode,policyRevision,recordedSnapshot]);
+      const fingerprint=JSON.stringify([a,counts,supervisorId,supervisorMode,policyRevision,recordedSnapshot,taskStatus.value]);
       if(fingerprint===releaseSignature)return;
       releaseSignature=fingerprint;
       const reason=a.reasons?.[0];
@@ -213,9 +224,12 @@
         }));
       const totals=styled('div','office-console-totals');
       for(const [status,title] of Object.entries(names)){
-        const filterButton=button((status==='review'?'待验收':title)+' '+(counts[status]??0),()=>{
+        const label=status==='review'?'待验收':title;
+        const filterButton=button('',()=>{
           taskStatus.value=taskStatus.value===status?'':status;taskStatus.onchange();
         });
+        filterButton.append(node('span',label),node('strong',String(counts[status]??0)));
+        filterButton.setAttribute('aria-pressed',String(taskStatus.value===status));
         filterButton.dataset.state=status;
         totals.append(filterButton);
       }
@@ -299,8 +313,11 @@
       if(here!==locationKey()||ticket!==selectionVersion||dashboard.hidden)return;
       consoleDirty=false;selection=item;detailFingerprint='';rightBody.scrollTop=0;
       if(consoleData){drawTasks();drawActivity();}
-      if(scroll&&dashboard.clientWidth<630)right.scrollIntoView?.({block:'start'});
-      return refreshSelection();
+      await refreshSelection();
+      if(scroll&&item===selection&&!dashboard.hidden&&dashboard.clientWidth<630) {
+        right.scrollIntoView?.({block:'start'});
+        returnToList.focus?.({preventScroll:true});
+      }
     }
     async function refreshSelection(){
       const {kind,id,taskId,event}=selection;
@@ -378,11 +395,27 @@
           (task.status==='blocked'?describe(task):'负责人报告未通过')+' · '+task.title));
       }
     }
+    function assignmentSource(task){
+      return task.origin==='supervisor'?'主管派单':task.origin==='manager'?'用户派单':'办公室任务';
+    }
+    function definitionButton(task){
+      return button('分类与验收',()=>window.MindPondTaskDefinition.open(api,
+        {kind:'guided',officeId:task.officeId,taskId:task.id},task.revision,confirmAction));
+    }
+    function reviewRecord(body,task){
+      if(window.MindPondTaskInsights)body.append(button('任务详情与成本',()=>window.MindPondTaskInsights.open(api,
+        {kind:'guided',officeId:task.officeId,taskId:task.id,expectedUid:task.uid})));
+      if(task.status!=='done'||!task.submission)return;
+      body.append(button('验收记录',()=>window.MindPondTaskReview.open(api,
+        {kind:'guided',officeId:task.officeId,taskId:task.id},task.revision,
+        async()=>{await refresh({force:true});await openTask(task.id);},confirmAction)));
+    }
     function drawConsoleTask(view,task,saved){
       const {body}=view;
       const ownerName=consoleData.members.find(r=>r.id===task.ownerId)?.name??memberName(task.ownerId);
-      body.replaceChildren(node('h4',task.title),node('p',ownerName+' · '+describe(task)),
-        node('p','正式验收 · '+(task.status==='done'?'已验收':'尚无验收记录')));
+      body.replaceChildren(node('h4',task.title),node('p',assignmentSource(task)+' · '+ownerName+' · '+describe(task)),
+        node('p','正式验收 · '+(task.status==='done'?(window.MindPondTaskReview?.labels[task.submission?.verdict]||'已验收'):'尚无验收记录')));
+      body.append(definitionButton(task));
       const content=(name,value)=>{if(value)body.append(node('strong',name),markdown(value));};
       content('目标',task.goal);content('验收证据要求',task.acceptance);
       if(task.toolchain)drawToolchain(body,task.toolchain);
@@ -396,6 +429,8 @@
       content('卡点',task.blockReport?.obstacle);content('需要决定',task.blockReport?.decision);
       content('阶段报告',task.progress?.note);
       if(task.progress?.materialId)body.append(button('查看阶段证据',()=>showMaterial(task.progress.materialId,0)));
+      reviewRecord(body,task);
+      showPendingEvidence(body,task);
       content('负责人交付',task.delivery?.summary??task.result);
       if(task.deliveryInput)drawDeliveryInput(body,task.deliveryInput);
       for(const check of task.delivery?.checks??[]){
@@ -580,6 +615,14 @@
       const toolchain=toolchainEditor();
       const intro=node('p');owner.onchange=()=>{intro.textContent=members.find(r=>r.id===owner.value)?.introduction??'';};
       view.body.append(intro);
+      if(window.MindPondPerformance){
+        const candidates=node('details'),panel=node('div');
+        candidates.append(node('summary','查看本办公室的候选依据'),panel);
+        candidates.ontoggle=()=>{if(candidates.open&&!panel.childElementCount)
+          void window.MindPondPerformance.mount(panel,api,{officeId:getState().office.office.id})
+            .catch(e=>{panel.textContent=e.message;});};
+        view.body.append(candidates);
+      }
       const readiness=node('p');
       readiness.setAttribute('role','status');
       let selected=0;
@@ -808,8 +851,13 @@
       const {task}=await call({action:'get',taskId:id});
       if(!view.valid())return;
       const body=view.body;
-      body.replaceChildren(node('h4',task.title),node('p',describe(task)+' · '+memberName(task.ownerId)+' · 任务版本 '+task.revision),
-        button('刷新详情',()=>openTask(id)),button('模型用量',()=>switchDetail(()=>showUsage(task))));
+      body.replaceChildren(node('h4',task.title),node('p',assignmentSource(task)+' · '+describe(task)+' · '+memberName(task.ownerId)+' · 任务版本 '+task.revision),
+        button('刷新详情',()=>openTask(id)),definitionButton(task),button('模型用量',()=>switchDetail(()=>showUsage(task))));
+      if(task.submission&&task.status==='done'){
+        body.append(node('p','交付 v'+task.submission.version+' · '+(window.MindPondTaskReview?.labels[task.submission.verdict]||'未评价')));
+      }
+      reviewRecord(body,task);
+      showPendingEvidence(body,task);
       if(task.receipts){
         const steps=[['首次入队',task.receipts.queuedAt],['本轮领取',task.receipts.claimedAt],
           ['交付',task.receipts.submittedAt],['验收',task.receipts.acceptedAt]];
@@ -1009,11 +1057,14 @@
       const override=checkbox(false);
       const fields=[['结果',verdict],['验收结论或需要补齐的证据',note]];
       if(task.auditSubmissionMissing||task.reviewPacket||task.risk?.submissionId)fields.push(['明确跳过尚未完成的核验，并在结论里说明理由',override]);
+      const reviewFields=task.reviewPlan?window.MindPondTaskReview.fields(task.reviewPlan):null;
+      if(reviewFields)fields.push(reviewFields.box);
       formFor(view,fields,'保存验收',async key=>{
         const auditOverride=override.checked&&verdict.value==='accept';
         if(auditOverride&&!await confirmAction('确认跳过尚未完成的核验？理由会保留在任务记录中。'))return;
         if(!view.valid())return;
         await call(key({action:'review',taskId:task.id,expectedRevision:task.revision,verdict:verdict.value,note:note.value,
+          ...(reviewFields?{assessment:reviewFields.read(verdict.value)}:{}),
           ...(auditOverride?{auditOverride:true}:{})}));
         if(view.valid()){dirty=false;await refresh({force:true});if(view.valid())await openTask(task.id);}
       });
@@ -1069,29 +1120,10 @@
       const view=openDetail(task.title+' · 模型用量'),target={officeId:scope(),taskId:task.id};
       const data=await api('guided-tasks/usage',target);
       if(!view.valid())return;
-      const usd=n=>n===null?'未知':'US$'+(n/1e6).toFixed(6);
+      if(window.MindPondTaskRecording?.show(view.body,data,(before,entry,recordingRevision)=>api('guided-tasks/usage',{...target,before,entry,recordingRevision}))===false)return;
       const duration=n=>n===null?'未知':(n/1000).toFixed(1)+' 秒';
-      view.body.append(node('p','计费模型 · 实际 '+usd(data.billable.reportedMicrousd)+' · 估算 '+usd(data.billable.estimatedMicrousd)+
-        ' · 缺费用 '+data.billable.missingCostEntries+' 条'),
-        node('p','领取前 '+duration(data.task.assignmentToClaimMs)+' · 领取至最后交付 '+duration(data.task.claimToSubmissionMs)+
-          ' · 最后交付至验收 '+duration(data.task.submissionToReviewMs)+' · 已记录任务操作 '+data.task.recordedChanges+' 次'));
-      const phase={assignment:'派单',work:'执行',review:'验收'};
-      const rows=node('ul');
-      for(const entry of data.entries){
-        rows.append(node('li',[entry.model,phase[entry.phase],entry.meter==='local'?'本地资源':'计费模型',
-          '输入 '+(entry.inputTokens??'未知'),'缓存 '+(entry.cachedInputTokens??'未知'),'输出 '+(entry.outputTokens??'未知'),
-          '响应 '+(entry.responses??'未知'),'MCP '+(entry.mcpCalls??'未知'),'失败 '+(entry.failures??'未知'),'耗时 '+duration(entry.elapsedMs??null),
-          ...(entry.meter==='billable'?[(entry.costKind==='estimate'?'估算 ':'费用 ')+usd(entry.costMicrousd??null)]:[])].join(' · ')));
-      }
-      view.body.append(rows,node('p','粘贴宿主导出的单条 JSON。key 用宿主记录的稳定编号。未记录的字段可以省略。'));
-      const entry=field(4000,true,true);
-      entry.placeholder='{"key":"run-001","phase":"work","model":"DeepSeek","meter":"local","inputTokens":1400,"outputTokens":250}';
-      formFor(view,[['用量记录',entry]],'导入',async()=>{
-        let parsed;
-        try{parsed=JSON.parse(entry.value);}catch{throw Error('请输入有效的 JSON。');}
-        await api('guided-tasks/usage',{...target,entry:parsed});
-        if(view.valid())await showUsage(task);
-      });
+      view.body.append(node('p','领取前 '+duration(data.task.assignmentToClaimMs)+' · 领取至最后交付 '+duration(data.task.claimToSubmissionMs)+
+        ' · 最后交付至验收 '+duration(data.task.submissionToReviewMs)));
     }
     function showMeeting(task) {
       const view=openDetail(task.title+' · 发起讨论'),title=field(200),question=field(2000,true,true),doneWhen=field(1000,true,true);

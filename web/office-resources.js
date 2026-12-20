@@ -35,11 +35,21 @@
   more.type='button';more.hidden=true;more.onclick=()=>{void load(true);};const actions=node('div');actions.className='office-toolbar';actions.append(act('刷新脚本',()=>load()),act('添加脚本',()=>edit()));root.append(actions,status,list,more);container.append(root);void load();return {refresh:()=>load(),hasDraft:()=>editor?.dataset.dirty==='true'};
  }
  function mount({getState,api,run,setRoomTab,notice,confirmAction,download}){
-  const panels={},cards=new Map();let generation=0,loadedRoom=null,inflight=false,signature='',scriptLibrary=null,scriptRoom=null,snapshotOrder=0;
+  const panels={},cards=new Map();let generation=0,loadedRoom=null,inflight=null,listFailed=false,signature='',scriptLibrary=null,scriptRoom=null,snapshotOrder=0;
   const current=(officeId,epoch)=>getState().logged&&getState().authEpoch===epoch&&getState().office?.office.id===officeId;
   for(const [name,title] of [['discussions','讨论室'],['scripts','办公室脚本']]){const p=node('section');p.id='officeResource-'+name;p.dataset.roomPanel='';p.hidden=true;p.setAttribute('role','tabpanel');const tab=node('button',title);tab.type='button';tab.id='officeResourceTab-'+name;tab.dataset.roomTab=p.id;tab.setAttribute('role','tab');tab.setAttribute('aria-controls',p.id);tab.setAttribute('aria-selected','false');tab.tabIndex=-1;p.setAttribute('aria-labelledby',tab.id);tab.onclick=()=>{setRoomTab(p.id);void refresh();};document.querySelector('.office-workspace-tabs').append(tab);document.getElementById('officeView').append(p);panels[name]=p;}
-  const panel=panels.discussions,status=node('p'),body=node('div');panel.append(node('h3','小组讨论室'),node('p','角色入会后只能在会内讨论，普通消息留在工位。需要增员时由角色提交申请，你批准后对方再自主加入。每人显示未读、未处理条数；未处理包含未读，取回发言后须由角色用 finish 确认处理。人类查看不会改变计数。你可以锁定会议室，限制角色自行进出或结束；解锁后恢复到期计时。绑定聊天不代表正在运行。'));
-  const refreshButton=node('button','刷新讨论室');refreshButton.type='button';refreshButton.onclick=()=>{void refresh(true);};panel.append(refreshButton,status,body);
+  const panel=panels.discussions,status=node('p'),body=node('div');
+  const head=node('div'), help=node('details'), refreshButton=node('button','刷新讨论室');
+  head.className='discussion-head';
+  status.setAttribute('role','status');
+  refreshButton.type='button';
+  refreshButton.onclick=()=>{void refresh(true);};
+  head.append(node('h3','小组讨论室'),status,refreshButton);
+  help.className='discussion-help';
+  help.append(node('summary','怎么看消息进度和会议锁？'),
+    node('p','未读指角色还没取走的发言。未处理包括未读，取走后由角色用 finish 确认处理。你查看讨论不会改变计数。绑定了聊天也不能保证角色正在运行。'),
+    node('p','入会后角色只能在会内交流，普通消息留在工位。角色申请增员后，由你审批，受邀者再决定是否加入。锁定后，角色不能自行进出或结束会议，到期计时暂停。'));
+  panel.append(head,help,body);
   function updateRoomState(card,room,order){
    // Room versions order changes; request order also protects read/wait counters
    // that can change without advancing the discussion revision.
@@ -128,7 +138,12 @@
     card.requests.append(row);
    }
   }
-  function makeRoom(r,officeId,epoch){const details=node('details'),summary=node('summary',roomSummary(r.title,r.status,r.locked)),progress=node('p'),requests=node('section'),meta=node('p'),question=node('p'),members=node('div'),messages=node('div'),exports=node('p'),message=node('p'),conclusion=node('textarea'),form=node('form');details.className='office-discussion-card';members.className='office-discussion-members';conclusion.placeholder='只写需要长期保留的结论、验证步骤和适用条件，不必复制全部讨论。';conclusion.required=true;conclusion.maxLength=10000;const label=node('label','整理为办公室记忆');label.append(conclusion);form.append(label);const save=node('button','保存这份结论');save.type='submit';form.append(save);const card={details,summary,progress,requests,requestSignature:'',reviewDrafts:new Map(),meta,question,members,messages,exports,message,conclusion,record:null,version:0,posts:new Map(),printed:'',beforeSeq:null,loadingOlder:false,headVersion:0,refreshAfterOlder:false,more:null};let key=crypto.randomUUID(),prior='';
+  function makeRoom(r,officeId,epoch){const details=node('details'),summary=node('summary',roomSummary(r.title,r.status,r.locked)),progress=node('p'),requests=node('section'),meta=node('p'),question=node('p'),members=node('div'),messages=node('div'),exports=node('p'),message=node('p'),conclusion=node('textarea'),form=node('form');details.className='office-discussion-card';
+   progress.className='discussion-progress';
+   question.className='discussion-question';
+   messages.className='discussion-thread';
+   message.setAttribute('role','alert');
+   members.className='office-discussion-members';conclusion.placeholder='只写需要长期保留的结论、验证步骤和适用条件，不必复制全部讨论。';conclusion.required=true;conclusion.maxLength=10000;const label=node('label','整理为办公室记忆');label.append(conclusion);form.append(label);const save=node('button','保存这份结论');save.type='submit';form.append(save);const card={details,summary,progress,requests,requestSignature:'',reviewDrafts:new Map(),meta,question,members,messages,exports,message,conclusion,record:null,version:0,posts:new Map(),printed:'',beforeSeq:null,loadingOlder:false,headVersion:0,refreshAfterOlder:false,more:null};let key=crypto.randomUUID(),prior='';
    card.taskId=r.guided_task_id;card.taskButton=act('查看关联任务',()=>window.MindPondOfficeGuidedTasks.openTask(card.taskId));card.taskButton.hidden=!card.taskId;
    card.taskLabel=node('fieldset');card.taskLabel.className='office-task-outcome';card.taskLabel.hidden=!card.taskId;
    card.taskLabel.append(node('legend','结束时带回任务（可选）'));
@@ -142,7 +157,10 @@
    }
    card.title=r.title;card.lockBusy=false;card.lockButton=act('锁定会议室',async()=>{if(!card.policy||!current(officeId,epoch))return;const desired=!card.policy.locked;card.lockBusy=true;try{const result=await api('discussion-lock',{id:r.id,locked:desired,expectedLockRevision:card.policy.lockRevision});if(!current(officeId,epoch)||cards.get(r.id)!==card)return;updateRoomState(card,result);card.summary.textContent=roomSummary(card.title,card.roomStatus,card.policy.locked);notice(card.policy.locked?'会议室已锁定，成员进出由你控制。':'会议室已解锁，角色可以正常进出。');await refresh(true);}catch(error){if(current(officeId,epoch))card.message.textContent=errorText(error);throw error;}finally{card.lockBusy=false;}});updateRoomState(card,r);
    form.onsubmit=e=>{e.preventDefault();void run(async()=>{if(!card.record||!current(officeId,epoch)||!form.reportValidity())return;const payload={id:r.id,expectedRevision:card.record.revision,content:conclusion.value.trim()};if(prior){const pending=JSON.parse(prior);if(pending.content!==payload.content)throw Error('上次保存结果未确认，请先核对记忆与最新讨论。');payload.expectedRevision=pending.expectedRevision;}prior=JSON.stringify(payload);save.disabled=true;conclusion.disabled=true;try{const saved=await api('discussion-memory',{...payload,key});if(current(officeId,epoch)){conclusion.value='';prior='';key=crypto.randomUUID();notice('结论已保存到办公室记忆：'+saved.memoryId);await draw(r.id,card,officeId,epoch);}}catch(error){if(error.status>=400&&error.status<500){prior='';key=crypto.randomUUID();}throw error;}finally{save.disabled=false;conclusion.disabled=false;}});};
-   const more=act('加载更早消息',()=>draw(r.id,card,officeId,epoch,true));more.hidden=true;card.more=more;details.append(summary,card.taskButton,card.lockButton,progress,question,meta,members,requests,messages,more,exports,form,card.taskLabel,message,act('结束并删除临时讨论',async()=>{if(!card.record)return;
+   const more=act('加载更早消息',()=>draw(r.id,card,officeId,epoch,true));more.hidden=true;card.more=more;const actions=node('div');
+   actions.className='discussion-actions';
+   actions.append(card.taskButton,card.lockButton);
+   details.append(summary,actions,question,meta,progress,members,requests,message,messages,more,exports,form,card.taskLabel,act('结束并删除临时讨论',async()=>{if(!card.record)return;
     const fields=Object.entries(card.taskOutcome).map(([key,input])=>[key,input.value.trim()]);
     const keep=card.taskId&&fields.some(([,value])=>value);
     if(keep&&fields.some(([,value])=>!value))throw Error('带回任务时，请填写决定、依据和下一步。');
@@ -154,13 +172,27 @@
     if(current(officeId,epoch))await refresh(true);}));details.addEventListener('toggle',()=>{if(details.open)void draw(r.id,card,officeId,epoch);});return card;
   }
   async function refresh(force=false){const state=getState(),officeId=state.office?.office.id,epoch=state.authEpoch;if(!state.logged||!officeId)return;
-   if(loadedRoom!==officeId){generation++;inflight=false;loadedRoom=officeId;signature='';cards.clear();body.replaceChildren();}
+   if(loadedRoom!==officeId){generation++;inflight=null;loadedRoom=officeId;signature='';cards.clear();body.replaceChildren();}
    if(!panels.scripts.hidden&&scriptRoom!==officeId){scriptRoom=officeId;panels.scripts.replaceChildren();scriptLibrary=library({container:panels.scripts,scope:{officeId},api,current:()=>current(officeId,epoch),notice,confirmAction,download});}
-   if(panel.hidden||inflight)return;inflight=true;const version=generation,order=++snapshotOrder;
-   try{const data=await api('discussions',{action:'list',officeId,limit:20,contextBudgetBytes:65536});if(version!==generation||!current(officeId,epoch))return;const nextSignature=JSON.stringify(data.rooms);if(force||nextSignature!==signature){signature=nextSignature;const ids=new Set(data.rooms.map(r=>r.id));for(const [id,card] of cards)if(!ids.has(id)){card.details.remove();cards.delete(id);}for(const r of data.rooms){let card=cards.get(r.id);if(!card){card=makeRoom(r,officeId,epoch);cards.set(r.id,card);body.append(card.details);}updateRoomState(card,r,order);card.summary.textContent=roomSummary(card.title,card.roomStatus,card.policy.locked);if(card.details.open)void draw(r.id,card,officeId,epoch);}status.textContent=data.rooms.length?'当前 '+data.rooms.length+' 间临时讨论室。':'暂无讨论室。可以让 agent 选择办公室中的同事发起讨论。';}}
-   catch(e){if(version===generation&&current(officeId,epoch))status.textContent=errorText(e);}finally{if(version===generation)inflight=false;}
+   if(panel.hidden)return;
+   if(inflight)return inflight;
+   const version=generation,order=++snapshotOrder;
+   const pending=loadDiscussionList(officeId,epoch,version,order,force);
+   inflight=pending;
+   try{await pending;}finally{if(inflight===pending)inflight=null;}
   }
-  return {refresh,async openDiscussion(id){const state=getState(),officeId=state.office?.office.id,epoch=state.authEpoch;if(!officeId||!state.logged)return;setRoomTab(panel.id);await refresh(true);if(!current(officeId,epoch))return;const card=cards.get(id);if(card){card.details.open=true;await draw(id,card,officeId,epoch);card.details.scrollIntoView?.({block:'nearest'});}},reset(){for(const editor of editors)editor.close();generation++;inflight=false;loadedRoom=null;scriptRoom=null;signature='';cards.clear();body.replaceChildren();panels.scripts.replaceChildren();},hasDraft(){return [...editors].some(d=>d.dataset.dirty==='true')||[...cards.values()].some(c=>c.conclusion.value||Object.values(c.taskOutcome).some(input=>input.value)||[...c.reviewDrafts.values()].some(Boolean))||scriptLibrary?.hasDraft();}};
+  async function loadDiscussionList(officeId,epoch,version,order,force){
+   try{const data=await api('discussions',{action:'list',officeId,limit:20,contextBudgetBytes:65536});if(version!==generation||!current(officeId,epoch))return;const nextSignature=JSON.stringify(data.rooms);if(force||nextSignature!==signature||listFailed){signature=nextSignature;const ids=new Set(data.rooms.map(r=>r.id));for(const [id,card] of cards)if(!ids.has(id)){card.details.remove();cards.delete(id);}for(const r of data.rooms){let card=cards.get(r.id);if(!card){card=makeRoom(r,officeId,epoch);cards.set(r.id,card);body.append(card.details);}updateRoomState(card,r,order);card.summary.textContent=roomSummary(card.title,card.roomStatus,card.policy.locked);if(card.details.open)void draw(r.id,card,officeId,epoch);}listFailed=false;
+    status.textContent=data.rooms.length?'共 '+data.rooms.length+' 间':'暂无讨论。角色可在同一办公室邀请同事开会。';}}
+   catch(e){if(version===generation&&current(officeId,epoch)){listFailed=true;status.textContent=errorText(e);}}
+  }
+  return {refresh,async openDiscussion(id){const state=getState(),officeId=state.office?.office.id,epoch=state.authEpoch;if(!officeId||!state.logged)return;setRoomTab(panel.id);await refresh(true);if(!current(officeId,epoch)||panel.hidden)return;
+    const card=cards.get(id);
+    if(card){
+      card.details.open=true;
+      card.summary.focus?.({preventScroll:true});
+      card.summary.scrollIntoView?.({block:'start'});
+    }else if(!listFailed)status.textContent='这间会议室已不在当前列表中，请刷新后查看。';},reset(){for(const editor of editors)editor.close();generation++;inflight=null;loadedRoom=null;scriptRoom=null;signature='';cards.clear();body.replaceChildren();panels.scripts.replaceChildren();},hasDraft(){return [...editors].some(d=>d.dataset.dirty==='true')||[...cards.values()].some(c=>c.conclusion.value||Object.values(c.taskOutcome).some(input=>input.value)||[...c.reviewDrafts.values()].some(Boolean))||scriptLibrary?.hasDraft();}};
  }
  window.MindPondOfficeResources={mount,library};
 })();

@@ -135,7 +135,7 @@ async function main() {
       } finally { await graph.close(); }
     }
     const sourceHashes: Record<string, string> = {};
-    for (const name of ['src/core/graph-memory.ts', 'src/core/vector-index.ts', 'scripts/eval-ripple.ts']) {
+    for (const name of ['src/core/graph-memory.ts', 'src/core/graph-schema.ts', 'src/core/graph-records.ts', 'src/core/graph-types.ts', 'src/core/graph-retrieval.ts', 'src/core/graph-recall-history.ts', 'src/core/graph-views.ts', 'src/core/vector-index.ts', 'scripts/eval-ripple.ts']) {
       sourceHashes[name] = createHash('sha256').update(await fs.readFile(path.join(root, name))).digest('hex');
     }
     const checks = results.flatMap(result => result.checks);

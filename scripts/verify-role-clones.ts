@@ -1,3 +1,4 @@
+import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Independent clone lifecycle: real Memory MCP and isolated SQLite fixtures, no host automation. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -372,7 +373,7 @@ try{
    const reset=(await db.get('SELECT revision FROM character_roles WHERE id=?',[recalled.roleId])).revision;
    const activate=(await invoke(office,'role_sync',{},'colleague-chat')).data.activation;
    await graph.roles.activate({roleId:recalled.roleId,requestId:activate.id,expectedRevision:reset},admin);
-   await graph.roles.configureOffice({id:'recall-office',title:'Recall room',state:'active',expectedRevision:0,seats:[
+   await seedHistoricalOffice(graph,{id:'recall-office',title:'Recall room',state:'active',expectedRevision:0,seats:[
     {id:'recall-parent',roleId:parent,label:'Parent'},{id:'recall-clone',roleId:recalled.roleId,label:'Clone'}
    ]},admin);
    const focus=await graph.discussions.run({action:'create',officeId:'recall-office',title:'Recall during discussion',

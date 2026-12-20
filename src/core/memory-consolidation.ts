@@ -45,8 +45,7 @@ export interface ConsolidationConfig {
   /** L3 persona re-distillation: re-run at least this often (ms) even when no
    *  new L2 scenes triggered it. Checked by nightly maintenance. */
   l3RedistillIntervalMs: number;
-  /** Nightly edge review: how many edges the LLM re-rates per run.
-   *  A persisted cursor rotates through the whole edges table. */
+  /** Number of edges per explicit operator inspection. */
   edgeReviewBatchSize: number;
   /**
    * Noise filter (host-supplied): nodes whose first 200 chars match this regex
@@ -70,7 +69,7 @@ const DEFAULT_CONFIG: ConsolidationConfig = {
   weaveMaxNodes: 20,
   weaveMinIntervalMs: 4 * 3600 * 1000, // 4h — daytime cycles throttle, nightly always runs
   l3RedistillIntervalMs: 7 * 24 * 3600 * 1000, // 7 days — persona refresh cadence
-  edgeReviewBatchSize: 12, // ~300 edges ≈ fully re-rated every month
+  edgeReviewBatchSize: 12,
 };
 
 // ─── Consolidation Engine ─────────────────────────────────────────────────────
@@ -740,43 +739,13 @@ ${relatedText}
     return { woven: applied.length, applied, skipped };
   }
 
-  // ─── Nightly Edge Review (attention hygiene) ──────────────────────────────
-  // User design 2026-09-05: edge weights are NOT reinforced by traversal —
-  // they're fixed relevance scores. But the LLM can periodically re-rate a
-  // rotating batch during nightly maintenance and nudge weights with smoothing
-  // (new = 0.7*old + 0.3*llm), so a single review never swings an edge wildly.
-
-  /**
-   * In-process edge review: LLM re-rates one rotating batch, weights nudged.
-   * Service mode (no llmClient): no-op — the host drives the two-phase
-   * buildEdgeReviewBatch / commitEdgeReviewVerdicts flow instead.
-   */
+  /** @deprecated Scores without contextual evidence cannot change a link. */
   async reviewEdgeWeights(): Promise<number> {
-    if (!this.llmClient) {
-      logger.debug('Edge review skipped — no LLM client (service mode: use /api/edges/review/*)');
-      return 0;
-    }
-    const batch = await this.buildEdgeReviewBatch();
-    if (!batch) return 0;
-    let response: any;
-    try {
-      response = await this.llmClient.chat(
-        [{ role: 'user', content: batch.prompt }],
-        { temperature: 0.1, maxTokens: 131072, maxThinkingTokens: 2000 }
-      );
-    } catch (err) {
-      logger.warn(`Edge review: LLM call failed: ${err}`);
-      return 0;
-    }
-    const raw = response.choices?.[0]?.message?.content ?? '';
-    const verdicts = this.parseEdgeReviewResponse(raw, batch.items.length);
-    return this.commitEdgeReviewVerdicts(batch.items, verdicts);
+    return 0;
   }
 
-  /**
-   * Two-phase, step 1: pick the next batch of edges (cursor persisted in
-   * memory_meta rotates through the whole table) + build the re-rating prompt.
-   */
+  /** Read-only evidence for operators identifying links that need review.
+   * The cursor advances only on explicit inspection, never during maintenance. */
   async buildEdgeReviewBatch(): Promise<{
     items: Array<{ idx: number; edgeId: string; label: string; weight: number; fromContent: string; toContent: string }>;
     prompt: string;
@@ -801,61 +770,15 @@ ${relatedText}
       fromContent: r.fromContent,
       toContent: r.toContent,
     }));
-    return { items, prompt: this.buildEdgeReviewPrompt(items) };
+    return { items, prompt: 'Inspect the original context before reviewing links. Use memory_association_review or the organization workflow. Score-only updates are deferred.' };
   }
 
-  /**
-   * Two-phase, step 2: apply the LLM's relevance scores with smoothing.
-   * The smoothing base is the edge's CURRENT weight in the DB — the batch
-   * snapshot may be stale (weave could have reinforced the edge in between).
-   * Deltas < 0.03 are ignored as noise. Returns how many edges changed.
-   * Every change is audited as edge_reweighted in memory_action_log.
-   */
+  /** @deprecated Existing callers receive zero changes. */
   async commitEdgeReviewVerdicts(
-    items: Array<{ idx: number; edgeId: string; label: string; weight: number }>,
-    verdicts: Array<{ idx: number; score: number }>
+    _items: Array<{ idx: number; edgeId: string; label: string; weight: number }>,
+    _verdicts: Array<{ idx: number; score: number }>
   ): Promise<number> {
-    if (verdicts.length) logger.debug('Legacy score-only review deferred: use memory_association_review or organization with full contextual evidence');
     return 0;
-  }
-
-  private buildEdgeReviewPrompt(items: Array<{ idx: number; label: string; weight: number; fromContent: string; toContent: string }>): string {
-    const edgesText = items.map(i =>
-      `[${i}] (${i.label}, current weight ${i.weight})\n  A: ${i.fromContent.slice(0, 300)}\n  B: ${i.toContent.slice(0, 300)}`
-    ).join('\n');
-    return `这是旧版缺少关联依据的边列表，仅供查找需要补充背景的记忆。不要基于正文相似度重新评分；原始场景缺失不代表无关。请使用 organization 接口读取完整场景依据后再判断。
-
-${edgesText}
-
-规则:
-- score: 0-1。0=毫无关联, 1=强相关(同一问题/因果关系/直接支撑)
-- 只是话题沾边不算强相关，给低分
-- 不具备原始情境时不评分，返回空 scores；旧 score-only 提交不会改动权重
-
-必须只输出 JSON，不要任何解释文字
-输出格式:
-{"scores":[{"idx":0,"score":0.5}]}`;
-  }
-
-  private parseEdgeReviewResponse(raw: string, batchSize: number): Array<{ idx: number; score: number }> {
-    try {
-      // 容错提取：思考模型可能输出解释文字+JSON 混合体，从中挖出第一个 {..} 块
-      let cleaned = raw.replace(/```json?\n?/g, '').replace(/```\n?/g, '').trim();
-      if (!cleaned.startsWith('{')) {
-        const start = cleaned.indexOf('{');
-        const end = cleaned.lastIndexOf('}');
-        if (start >= 0 && end > start) cleaned = cleaned.slice(start, end + 1);
-      }
-      const parsed = JSON.parse(cleaned);
-      const scores = parsed.scores;
-      if (!Array.isArray(scores)) return [];
-      return scores.filter((s: any) =>
-        typeof s.idx === 'number' && s.idx >= 0 && s.idx < batchSize && typeof s.score === 'number'
-      );
-    } catch {
-      logger.warn(`Edge review parse failed (raw head: ${raw.slice(0, 120)})`);
-      return [];
-    }
   }
 
   /**
@@ -962,8 +885,8 @@ ${edgesText}
       await this.distillL3();
     }
 
-    // Edge review — LLM re-rates a rotating batch, weights nudged smoothly
-    const reweighted = await this.reviewEdgeWeights();
+    // Keep the existing maintenance receipt shape.
+    const reweighted = 0;
 
     // Community detection — cluster tightly-connected memories (no LLM, pure topology)
     const community = await this.detectCommunities();

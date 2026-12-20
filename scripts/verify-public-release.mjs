@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import {isDeepStrictEqual} from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -12,8 +13,13 @@ const fixtureAddresses = policy.syntheticPrivateAddresses ?? {};
 const screenshots = new Set(policy.reviewedScreenshotAssets ?? []);
 const topFiles = new Set(['.env.example', '.gitignore', '.npmrc', 'LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md', 'package.json', 'npm-shrinkwrap.json', 'tsconfig.json']);
 const failures = [];
-const envExamples = new Set(['.env.example', 'companions/pondbridge/.env.example']);
-const pondbridgeSource = /^companions\/pondbridge\/(?:\.env\.example|\.gitignore|package\.json|README\.md|(?:src|public|scripts|test|deploy)\/[a-zA-Z0-9_\/-]+(?:\.test)?\.(?:mjs|js|css|html|py|sh|service|conf|LICENSE))$/;
+const locked=JSON.parse(fs.readFileSync(path.join(root,'npm-shrinkwrap.json'),'utf8')).packages[''];
+for (const key of ['name','version','dependencies','devDependencies','peerDependencies','peerDependenciesMeta','engines']) {
+  if (!isDeepStrictEqual(pkg[key],locked[key])) failures.push('npm-shrinkwrap.json differs from package.json in '+key);
+}
+const bins=Object.fromEntries(Object.entries(pkg.bin).map(([name,file])=>[name,file.replace(/^\.\//,'')]));
+if (!isDeepStrictEqual(bins,locked.bin)) failures.push('CLI entry points differ from npm-shrinkwrap.json');
+const envExamples = new Set(['.env.example']);
 const forbid = /(?:^|\/)(?:\.env(?:\.[^/]+)?|id_rsa|id_ed25519)(?:$)|\.(?:db(?:-[^/]*)?|sqlite(?:3)?(?:-[^/]*)?|bak|pem|key|p12|pfx|onnx|node|log|tgz|png|jpg|pdf|docx|zip)$/i;
 const secrets = /(?:sk-[A-Za-z0-9_-]{16,}|(?:ghp|github_pat|gho)_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|LTAI[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9_.=-]{25,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:api[_-]?key|secret|password|access[_-]?token)["']?\s*[:=]\s*["']([A-Za-z0-9+/_=-]{16,})["']|(?:api[_-]?key|secret|password|access[_-]?token)\s*=\s*([A-Za-z0-9+/_=-]{16,}))/gi;
 const personalPath = /\/home\/[^\s/"'<>`]+(?:\/[^\s"'<>`]+)?/g;
@@ -36,10 +42,8 @@ function inspect(name, data) {
     if (!value || !fixtureSecrets[fixturePath]?.includes(value))
       failures.push(`${name}: credential signature (value suppressed)`);
   }
-  for (const [location] of text.matchAll(personalPath)) {
-    const sandboxHome = name === 'companions/pondbridge/src/sandbox.mjs'
-      && /^\/home\/agent;?$/.test(location);
-    if (!sandboxHome) failures.push(`${name}: hardcoded home-directory path`);
+  if (text.match(personalPath)) {
+    failures.push(`${name}: hardcoded home-directory path`);
   }
   for (const [address] of text.matchAll(/\b192\.168\.\d{1,3}\.\d{1,3}\b/g)) {
     if (!fixtureAddresses[name]?.some(octets => octets.join('.') === address)) failures.push(`${name}: private network address`);
@@ -54,7 +58,7 @@ for (const name of new Set(sourceFiles)) {
   const full = path.join(root, name);
   if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue;
   if (!envExamples.has(name) && !screenshots.has(name) && forbid.test(name)) failures.push(`${name}: private/binary file type`);
-  const permitted = topFiles.has(name) || pondbridgeSource.test(name) || /^(?:src|web|scripts|examples|licenses|\.github)\//.test(name)
+  const permitted = topFiles.has(name) || /^(?:src|web|scripts|examples|licenses|\.github)\//.test(name)
     || /^evals\/(?:anchors|datasets|fixtures)\//.test(name)
     || (name.startsWith('docs/') && (pkg.files.includes(name) || name === 'docs/adr/0001-product-boundaries.md'));
   if (!permitted) failures.push(`${name}: source publication allowlist`);

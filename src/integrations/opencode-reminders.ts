@@ -1,7 +1,10 @@
+import {createHash} from 'node:crypto';
 /** No stored prompt or text cache. The OpenCode request transform edits only
  * the outgoing copy. Tool steps refresh authorized IDs only. */
-export function reminderHooks(fetchHints:(session:string,query:string,signal:AbortSignal,refresh?:{stamp:string;refreshIds:string[]})=>Promise<any>){
-  const chats=new Map<string,{id:string;started:boolean;seen:Set<string>;refresh?:{stamp:string;refreshIds:string[]}}>();
+export function reminderHooks(fetchHints:(session:string,query:string,signal:AbortSignal,refresh?:{stamp:string;refreshIds:string[];receipt?:string})=>Promise<any>,
+  register?:(session:string,input:{key:string;goal:string})=>Promise<any>){
+  type Entry={id:string;started:boolean;seen:Set<string>;receipt?:string;refresh?:{stamp:string;refreshIds:string[]}};
+  const chats=new Map<string,Entry>();
   return {
     'chat.message':async(input:{sessionID:string},output:any)=>{
       const id=output?.message?.id,session=input.sessionID;
@@ -9,7 +12,35 @@ export function reminderHooks(fetchHints:(session:string,query:string,signal:Abo
       const seen=chats.get(session)?.seen??new Set<string>();
       chats.delete(session);
       if(chats.size>=128)chats.delete(chats.keys().next().value!);
-      chats.set(session,{id,started:false,seen});
+      const chat:Entry={id,started:false,seen};
+      chats.set(session,chat);
+      // Only a literal, standalone user command can register a task. Never
+      // interpret messages being replayed through the model's history hook.
+      const parts=output.parts;
+      if(!register||output.message.role!=='user'||output.message.sessionID!==session||
+         !Array.isArray(parts)||parts.length!==1||parts[0].type!=='text'||parts[0].ignored||
+         parts[0].synthetic||typeof parts[0].text!=='string')return;
+      const command=/^#交办(?:\[([A-Za-z0-9_.:-]{1,96})\])?(?:\s+([\s\S]*))?$/u.exec(parts[0].text);
+      if(!command)return;
+      const goal=command[2]?.trim();
+      if(!goal||goal.length>2000){
+        chat.receipt='未登记。请用 #交办 加空格和 1–2000 字的任务目标。';
+        return;
+      }
+      const key=command[1]??('oc-'+createHash('sha256').update(JSON.stringify([session,id])).digest('hex'));
+      try{
+        const result=await register(session,{key,goal});
+        if(!/^task_[a-f0-9]{32}$/.test(result?.uid)||!Number.isSafeInteger(result.revision)||
+           !['todo','doing','waiting','blocked','cancelled','done'].includes(result.status))throw Error();
+        chat.receipt='已登记，勿再建单。先用 memory_resume 核对任务和控制请求。'+
+          (result.status==='todo'?'按 intake.claim 领取。':'仅恢复已有状态。')+
+          JSON.stringify({uid:result.uid,status:result.status,revision:result.revision});
+      }catch(error){
+        const message=error instanceof Error?error.message:'';
+        chat.receipt=message.includes('idempotency_conflict')?'此编号已被使用，目标不一致。请核对原任务，不要另建或改写。':
+          /identity_required|scope_denied|no bound role/.test(message)?'无法确认角色权限。请核对 memory_identity 和绑定状态，不要切换到人类身份登记。':
+          '未确认登记。检查 memory_identity 和 memory_resume。若需重试，仅用原目标与同一键调用 memory_action 的 memory_task_create。key='+key;
+      }
     },
     'experimental.chat.messages.transform':async(_input:unknown,output:any)=>{
       const messages=output?.messages;
@@ -24,6 +55,14 @@ export function reminderHooks(fetchHints:(session:string,query:string,signal:Abo
       }
       const msg=messages[index],info=msg?.info;
       if(info?.role!=='user'||info.sessionID!==session||chat.id!==info.id||!Array.isArray(msg.parts))return;
+      if(chat.receipt){
+        if(last===msg&&!msg.parts.some((p:any)=>p.id==='prt-mp-task-'+info.id)){
+          const part={id:'prt-mp-task-'+info.id,sessionID:session,messageID:info.id,type:'text',synthetic:true,
+            text:'[MindPond · 任务回执] '+chat.receipt};
+          output.messages[index]={...msg,parts:[part,...msg.parts]};
+        }
+        return;
+      }
       const refresh=chat.refresh;
       if(chat.started){
         if(!refresh||last===msg||!last.parts?.some((p:any)=>p.type==='tool'&&!p.state?.time?.compacted))return;
@@ -96,6 +135,10 @@ export function reminderHooks(fetchHints:(session:string,query:string,signal:Abo
         // Do not mutate the persisted user message or append tool output.
         output.messages[index]={...msg,parts:[{id:'prt-mindpond-'+info.id,sessionID:session,messageID:info.id,type:'text',synthetic:true,text},...msg.parts]};
         chat.refresh={stamp:reply.stamp,refreshIds:ids};
+        // Only a deep-recording server asks for a receipt. Report the selected
+        // IDs that actually survived filtering, never the conversation.
+        if(reply.receipt)void fetchHints(session,'',AbortSignal.timeout(3000),
+          {...chat.refresh,receipt:reply.receipt}).catch(()=>{});
         for(const id of ids)chat.seen.add(id);
         while(chat.seen.size>128)chat.seen.delete(chat.seen.values().next().value!);
       }catch{/* An unavailable pond never blocks the user's request. */}

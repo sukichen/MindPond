@@ -4,7 +4,7 @@ import {RuntimeStatus} from '../core/runtime-status.js';
 import {releaseInfo} from '../core/release-info.js';
 import express from 'express';
 import {createOwnerMemoryServer} from '../role-memory-service.js';
-import {hostChatIdentity,verifyHostSession} from './host-correlation.js';
+import {hostChatIdentity,verifyHostSession,verifiedHostCall} from './host-correlation.js';
 import type { Server as HttpServer } from 'node:http';
 import { randomUUID, createHash } from 'node:crypto';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -91,7 +91,7 @@ export function createNetworkMcpApp(
     }
     next();
   });
-  app.all(['/mcp','/memory/mcp','/artifacts/:artifactId/content'], async (req, res, next) => {
+  app.all(['/mcp','/memory/mcp','/task-usage','/artifacts/:artifactId/content'], async (req, res, next) => {
     try {
       if (closing) {
         res.status(503).json(httpError('temporarily_unavailable','Server is closing'));
@@ -135,6 +135,24 @@ export function createNetworkMcpApp(
       next();
     } catch {
       res.status(503).json(httpError('temporarily_unavailable','Account configuration unavailable'));
+    }
+  });
+  app.post('/task-usage',express.json({limit:'8kb'}),async(req,res)=>{
+    try{
+      const grant:NetworkGrant=res.locals.grant;
+      const agentId=networkHostId(grant)!;
+      if(res.locals.memoryRole||grant.toolProfile==='memory'||req.header('x-mindpond-identity'))
+        throw new MindPondError('scope_denied','Task usage requires a per-chat Office host.');
+      const token=req.header('authorization')?.replace(/^Bearer /,'')??'';
+      const session=verifyHostSession(req.header('x-mindpond-host-context'),'task_usage',req.body,token);
+      const identity=await graph.roles.identity({v:1,principal:grant.principal,agentId,transport:'http-mcp',
+        runtimeId:roleRuntimeId(grant.principal,agentId,'opencode',session),runtimeMode:'opencode_metadata',
+        nativeChatId:session,issuedAt:Date.now(),expiresAt:Date.now()+30000});
+      if(!identity)throw new MindPondError('scope_denied','Task usage requires an active role binding.');
+      res.json(await graph.taskRecording.hostReceipt(req.body,identity));
+    }catch(error){
+      if(error instanceof MindPondError)res.status(httpStatus(error.code)).json(error.toJSON());
+      else res.status(500).json(httpError('internal','Unable to record host measurement'));
     }
   });
   const artifactTransfers=mountArtifactTransfers(app,graph,async(req,res)=>{
@@ -354,8 +372,11 @@ export function createNetworkMcpApp(
         for(const message of Array.isArray(req.body)?req.body:[req.body]){
           if(message?.method!=='tools/call')continue;
           const params=message.params,args=params?.arguments??{};
-          if(params?._meta)delete params._meta['mindpond/verifiedSessionID'];
-          if(args.hostContext!==undefined){const session=verifyHostSession(args.hostContext,params.name,args,req.header('authorization')?.replace(/^Bearer /,'')??'');delete args.hostContext;params._meta={...params._meta,'mindpond/verifiedSessionID':session};}
+          if(params?._meta){
+            delete params._meta['mindpond/verifiedSessionID'];
+            delete params._meta['mindpond/verifiedModel'];
+          }
+          if(args.hostContext!==undefined){const proof=verifiedHostCall(args.hostContext,params.name,args,req.header('authorization')?.replace(/^Bearer /,'')??'');delete args.hostContext;params._meta={...params._meta,'mindpond/verifiedSessionID':proof.sessionId,'mindpond/verifiedModel':proof.model};}
           // Explicit connection scope is selected in host configuration, never tool arguments.
           // Both MCP endpoints derive one stable identity from the authenticated credential.
           if(c.connectionIdentity)continue; // Preserve progress/task metadata for standard MCP clients.

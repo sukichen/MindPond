@@ -1,3 +1,7 @@
+import {randomUUID} from 'node:crypto';
+import {captureDelivery} from './task-acceptance.js';
+import {advanceRun,observeExecutor,runChange,runSnapshot,runTarget,runView,type RunState} from './task-runs.js';
+import {observeTask} from './task-recording.js';
 import {memoryAccess,type MemoryAuthority} from './memory-access.js';
 /** Role-owned working state. Exact recovery, not similarity retrieval or a
  * transcript dump. Semantic lessons remain in the canonical memory graph. */
@@ -18,6 +22,15 @@ const refs=z.array(z.discriminatedUnion('kind',[
 ])).max(16).default([]);
 export const continuitySummarySchema=z.object({goal:text(1000),progress:text(3000),nextSteps:lines,blockers:lines,constraints:lines,sources:refs}).strict();
 export const continuityTaskSchema=z.object({id,expectedRevision:z.number().int().min(0),title:text(200),status:z.enum(['todo','doing','blocked','waiting','done','cancelled']),priority:z.number().int().min(0).max(3).default(1),progress:text(3000),nextSteps:lines,blockers:lines,sources:refs}).strict();
+export const taskAssignmentSchema=z.object({goal:text(2000),key:text(256)}).strict();
+export const roleAssignmentSchema=taskAssignmentSchema.extend({start:z.literal(true).optional()});
+export const taskClaimSchema=z.object({uid:z.string().regex(/^task_[a-f0-9]{32}$/),expectedRevision:z.number().int().positive()}).strict();
+export const taskExecutionChangeSchema=taskClaimSchema.extend({key:text(256),change:runChange});
+const taskProjection=`SELECT t.*,r.uid,i.origin,i.goal,i.claimed_at,
+ (SELECT a.verdict FROM task_deliveries d LEFT JOIN task_assessments a USING(uid,version)
+   WHERE d.uid=r.uid ORDER BY d.version DESC,a.revision DESC LIMIT 1) verdict
+ FROM role_continuity_tasks t LEFT JOIN task_registry r ON r.role_id=t.role_id AND r.task_id=t.id
+ LEFT JOIN role_task_intake i ON i.uid=r.uid`;
 const writeBase={officeId:id.optional(),key:text(256),reason:text(1000)};
 export const continuityCheckpointSchema=z.object({...writeBase,expectedRevision:z.number().int().min(0),summary:continuitySummarySchema,tasks:z.array(continuityTaskSchema).max(8).default([])}).strict();
 export const continuityTaskWriteSchema=z.object({...writeBase,task:continuityTaskSchema}).strict();
@@ -94,7 +107,14 @@ export class RoleContinuityStore{
   const hash=digest(input);if(prior){if(prior.hash!==hash)throw new MindPondError('idempotency_conflict','This working-state key already has a different payload');const payload=JSON.parse(prior.payload);if(payload._roleReorganization)throw new MindPondError('stale_version','Role ownership changed after this working-state write. Read memory_resume and use a new key for a new write; the previous receipt cannot restore moved work.');return payload;}
   const result=await run();await this.db.run('INSERT INTO role_continuity_receipts VALUES(?,?,?,?,?)',[a.roleId,op,input.key,hash,stableJSON(result)]);return result;
  }
- private present(row:Row,kind='task'){return {kind,id:row.id??null,officeId:row.scope||null,revision:row.revision,updatedAt:row.updated_at,...(kind==='task'?{archivedAt:row.archived_at??null}:{}),...JSON.parse(row.payload)};}
+ private present(row:Row,kind='task'){
+  const payload=JSON.parse(row.payload);
+  const intake=row.origin?{origin:row.origin,claimedAt:row.claimed_at,...(payload.title!==row.goal?{goal:row.goal}:{}),
+    ...(row.status==='todo'?{claim:{tool:'memory_action',arguments:{tool:'memory_task_claim',arguments:{uid:row.uid,expectedRevision:row.revision}}}}:{})}:undefined;
+  const submission=kind==='task'&&payload.status==='done'
+    ?{verification:row.verdict??'unverified',sourceCount:payload.sources?.length??0}:undefined;
+  return {...(submission?{submission}:{}),...(intake?{intake}:{}),...(row.uid?{uid:row.uid}:{}),
+    ...(row.run?{run:runView(row.run)}:{}),kind,id:row.id??null,officeId:row.scope||null,revision:row.revision,updatedAt:row.updated_at,...(kind==='task'?{archivedAt:row.archived_at??null}:{}),...payload};}
  private async event(a:ContinuityAccess,scope:string,kind:string,entity:string|null,revision:number,payload:unknown,reason:string){
   const binding=a.human?null:await this.graph.memoryOwners.roleBinding(a.roleId);
   const result=await this.db.run('INSERT INTO role_continuity_history(role_id,scope,kind,entity_id,revision,payload,reason,binding_id,binding_epoch,ts) VALUES(?,?,?,?,?,?,?,?,?,?)',[a.roleId,scope,kind,entity,revision,stableJSON(payload),reason,binding?.id??null,binding?.epoch??null,this.clock()]);
@@ -104,12 +124,121 @@ export class RoleContinuityStore{
   const {expectedRevision,...payload}=input;bounded(payload);
   const old=await this.db.get<Row>('SELECT * FROM role_continuity_tasks WHERE role_id=? AND id=?',[a.roleId,input.id]);
   if(old&&old.scope!==scope)throw new MindPondError('invalid_input','A task cannot change its office scope; create a new task with explicit source references');
-  if((old?.revision??0)!==expectedRevision)throw version();
+  if((old?.revision??0)!==expectedRevision)throw new MindPondError('stale_version',
+    'Task version changed. Read memory_resume or memory_continuity_tasks and use task.revision, not run.revision, for task.expectedRevision.');
   if(!terminal(payload.status)&&(!old||old.archived_at||terminal(old.status))){const active=await this.db.get<Row>("SELECT COUNT(*) n FROM role_continuity_tasks WHERE role_id=? AND archived_at IS NULL AND status NOT IN ('done','cancelled')",[a.roleId]);if(active!.n>=200)throw new MindPondError('invalid_input','At most 200 unfinished tasks may be active for one role. Review commitments before adding more.');}
   const revision=expectedRevision+1,at=this.clock();
+  if(!a.human&&old?.status==='doing'&&['doing','done','blocked','waiting'].includes(payload.status))
+    await observeExecutor(this.db,{roleId:a.roleId,taskId:input.id},a.roleId,at);
   await this.db.run('INSERT INTO role_continuity_tasks VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(role_id,id) DO UPDATE SET revision=excluded.revision,status=excluded.status,priority=excluded.priority,payload=excluded.payload,archived_at=NULL,updated_at=excluded.updated_at',[a.roleId,input.id,scope,revision,payload.status,payload.priority,stableJSON(payload),null,at]);
+  if(payload.status==='done'&&!(old?.archived_at&&old.payload===stableJSON(payload))){
+    const target=await runTarget(this.db,{roleId:a.roleId,taskId:input.id});
+    if(!target)throw new MindPondError('not_found','Task identity unavailable.');
+    await captureDelivery(this.db,target.uid,revision,a.human?'human':a.roleId,payload,at);
+  }
   const row=this.present({id:input.id,scope,revision,payload:stableJSON(payload),updated_at:at});
-  await this.event(a,scope,'task',input.id,revision,row,reason);return row;
+  await observeTask(this.db,{roleId:a.roleId,taskId:input.id},payload.status,revision,at,
+    payload.sources.length?payload.sources:null);
+  await this.event(a,scope,'task',input.id,revision,row,reason);
+  if(!a.human&&payload.status==='doing'&&old?.status!=='doing'){
+    const target=await runTarget(this.db,{roleId:a.roleId,taskId:input.id});
+    if(target)await advanceRun(this.db,target.uid,a.roleId,at);
+  }
+  return row;
+ }
+ // Web assignment and role registration share the private task store. Only a
+ // manager route can supply human=true. Replay looks up current state, never
+ // reissues a past instruction after completion, transfer or revocation.
+ private async intake(a:ContinuityAccess,uid:string){
+  const row=await this.db.get<Row>(`SELECT t.*,r.uid,i.origin,i.goal,i.claimed_at
+   FROM task_registry r JOIN role_continuity_tasks t ON t.role_id=r.role_id AND t.id=r.task_id
+   JOIN role_task_intake i ON i.uid=r.uid WHERE r.uid=? AND r.role_id=? AND t.scope=''`,[uid,a.roleId]);
+  if(!row)throw new MindPondError('not_found','Private assignment unavailable. Read memory_resume for the current role.');
+  return row;
+ }
+ private async intakeResult(a:ContinuityAccess,row:Row,replayed:boolean,access:Awaited<ReturnType<RoleContinuityStore['access']>>){
+  if(!await access.references(JSON.parse(row.payload),row.scope))throw denied();
+  const run=await runSnapshot(this.db,row.uid,a.roleId);
+  return {uid:row.uid,taskId:row.id,...(run?{run}:{}),origin:row.origin,revision:row.revision,status:row.status,
+    claimedAt:row.claimed_at,archivedAt:row.archived_at,replayed,
+    next:terminal(row.status)?'Closed. Do not repeat this task.':
+      replayed&&row.status!=='todo'?'Already registered. Read memory_resume before continuing. Do not start a second execution.':
+      a.human?'Available via memory_resume. No host was started.':
+      row.status==='todo'?'Read memory_resume, honor controls, then use the claim action for the selected task.':
+      'Verify memory with memory_brief before investigating. Update via memory_continuity_task using task.id=taskId and task.expectedRevision=revision (not run.revision). Reuse task.title (max 200); put results in task.progress (max 3000).'};
+ }
+ async assign(a:ContinuityAccess,value:unknown){
+  const input=roleAssignmentSchema.parse(value);
+  if(a.human&&input.start)throw denied();
+  return this.write(async()=>{
+   const access=await this.writable(a,'');
+   if(a.human)await this.graph.memoryOwners.role(a.roleId);
+   const origin=a.human?'manager':'role';
+   let replayed=true;
+   const receipt=await this.receipt(a,'assign-'+origin,input,async()=>{
+    replayed=false;
+    const id=randomUUID(),chars=Array.from(input.goal);
+    const title=chars.length>72?chars.slice(0,71).join('')+'…':input.goal;
+    const task=continuityTaskSchema.parse({id,title,status:'todo',expectedRevision:0,progress:'待领取'});
+    await this.saveTask(a,'',task,a.human?'用户交办':'当前角色登记');
+    const {uid}=await this.db.get('SELECT uid FROM task_registry WHERE role_id=? AND task_id=?',[a.roleId,id]);
+    // A role credential may not have a live chat binding. Preserve the
+    // authenticated actor even when the history event has no binding_id.
+    if(!a.human)await this.db.run('UPDATE task_registry SET creator=? WHERE uid=? AND creator IS NOT ?',[a.roleId,uid,a.roleId]);
+    await this.db.run('INSERT INTO role_task_intake(uid,origin,goal) VALUES(?,?,?)',[uid,origin,input.goal]);
+    if(input.start)await this.startAssignment(a,await this.intake(a,uid));
+    return {uid};
+   });
+   return this.intakeResult(a,await this.intake(a,receipt.uid),replayed,access);
+  });
+ }
+ private async startAssignment(a:ContinuityAccess,row:Row){
+   if(await this.db.get("SELECT 1 FROM office_control_requests WHERE role_id=? AND state='requested'",[a.roleId]))
+    throw new MindPondError('scope_denied','Handle pending pause/stop requests via role_sync before claiming work.');
+   const payload=JSON.parse(row.payload);
+   const task=continuityTaskSchema.parse({...payload,id:row.id,expectedRevision:row.revision,status:'doing',
+      progress:payload.progress==='待领取'?'已领取':payload.progress});
+   const updated=await this.saveTask(a,'',task,'角色显式领取');
+   await this.db.run('UPDATE role_task_intake SET claimed_at=? WHERE uid=?',[updated.updatedAt,row.uid]);
+ }
+ async claim(a:ContinuityAccess,value:unknown){
+  const input=taskClaimSchema.parse(value);
+  if(a.human)throw denied();
+  return this.write(async()=>{
+   const access=await this.writable(a,'');
+   const row=await this.intake(a,input.uid);
+   const payload=JSON.parse(row.payload);
+   if(!await access.references(payload,row.scope))throw denied();
+   let replayed=true;
+   await this.receipt(a,'claim',{...input,key:input.uid+':'+input.expectedRevision},async()=>{
+    if(row.revision!==input.expectedRevision||row.status!=='todo'||row.archived_at!=null)throw version();
+    replayed=false;
+    await this.startAssignment(a,row);
+    return {uid:input.uid};
+   });
+   return this.intakeResult(a,await this.intake(a,input.uid),replayed,access);
+  });
+ }
+ async execution(a:ContinuityAccess,value:unknown){
+  const input=taskExecutionChangeSchema.parse(value);
+  if(a.human)throw denied();
+  return this.write(async()=>{
+   await a.authorize?.();
+   const row=await this.db.get<Row>(taskProjection+' WHERE r.uid=? AND t.role_id=?',[input.uid,a.roleId]);
+   if(!row)throw new MindPondError('not_found','Task unavailable. Read memory_resume.');
+   const access=await this.writable(a,row.scope);
+   if(!await access.references(JSON.parse(row.payload),row.scope))throw denied();
+   let replayed=true;
+   await this.receipt(a,'execution',input,async()=>{
+    if(row.revision!==input.expectedRevision||row.status!=='doing'||row.archived_at!=null)throw version();
+    await advanceRun(this.db,input.uid,a.roleId,this.clock(),input.change);
+    replayed=false;
+    return {uid:input.uid};
+   });
+   return {uid:input.uid,revision:row.revision,status:row.status,replayed,
+     run:await runSnapshot(this.db,input.uid,a.roleId)??null,
+     ...(replayed?{notice:'Identical retry. No new event. Current task and run versions returned.'}:{})};
+  });
  }
  async checkpoint(a:ContinuityAccess,value:unknown){
   const input=continuityCheckpointSchema.parse(value),scope=input.officeId??'';bounded(input,32000);bounded(input.summary);
@@ -145,14 +274,19 @@ export class RoleContinuityStore{
  });}
  private async visible(a:ContinuityAccess,state='active',officeId?:string,taskId?:string){
   const access=await this.access(a);if(officeId&&!access.allowed(officeId))throw denied();
-  const rows=await this.db.all<Row[]>('SELECT * FROM role_continuity_tasks WHERE role_id=?'+(state==='active'?" AND archived_at IS NULL AND status NOT IN ('done','cancelled')":'')+(officeId?' AND scope=?':'')+(taskId?' AND id=?':'')+' ORDER BY priority DESC,updated_at DESC,id',[a.roleId,...(officeId?[officeId]:[]),...(taskId?[taskId]:[])]);
+  const rows=await this.db.all<Row[]>(taskProjection+' WHERE t.role_id=?'+(state==='active'?" AND archived_at IS NULL AND status NOT IN ('done','cancelled')":'')+(officeId?' AND scope=?':'')+(taskId?' AND id=?':'')+' ORDER BY priority DESC,updated_at DESC,id',[a.roleId,...(officeId?[officeId]:[]),...(taskId?[taskId]:[])]);
+  const runs=await this.db.all<(RunState & {uid:string})[]>(`SELECT uid,attempt,revision,state,segment,parallel
+    FROM task_runs WHERE role_id=? AND state<>'closed' AND policy_revision=(
+      SELECT revision FROM task_recording_policy WHERE id=1 AND mode<>'off')`,[a.roleId]);
+  const byUid=new Map(runs.map(r=>[r.uid,r]));
   const tasks=[];for(const row of rows){if(!access.allowed(row.scope))continue;
+   row.run=byUid.get(row.uid);
    if(state==='active'&&(row.archived_at||terminal(row.status))||state==='completed'&&(row.archived_at||!terminal(row.status))||state==='archived'&&!row.archived_at)continue;
    const task=this.present(row);if(await access.references(task,row.scope))tasks.push(task);
   }return {access,tasks};
  }
  private page(records:Row[],scope:unknown,input:{cursor?:string;contextBudgetBytes:number},reserved=1024){
-  const signature=digest({scope,records:records.map(r=>[r.kind,r.officeId,r.id,r.revision])});let offset=0;
+  const signature=digest({scope,records:records.map(r=>[r.kind,r.officeId,r.id,r.revision,r.run?.revision])});let offset=0;
   if(input.cursor){try{const c=JSON.parse(Buffer.from(input.cursor,'base64url').toString());if(c.signature!==signature||!Number.isInteger(c.offset)||c.offset<0||c.offset>records.length)throw version();offset=c.offset;}catch(error){if(error instanceof MindPondError)throw error;throw new MindPondError('invalid_input','Invalid continuity cursor');}}
   const page:Row[]=[];let bytes=reserved;
   for(const record of records.slice(offset)){const size=Buffer.byteLength(stableJSON(record))+1;if(bytes+size>input.contextBudgetBytes){if(!page.length)throw new MindPondError('material_over_budget','First complete working record exceeds the page budget',{details:{requiredBytes:bytes+size},nextAction:'Raise contextBudgetBytes. Working records are never truncated.'});break;}page.push(record);bytes+=size;}
@@ -180,7 +314,7 @@ export class RoleContinuityStore{
   const clone=await this.graph.roleClones.describe(a.roleId);
   const base={protocol:'mindpond.role-continuity.v1',...(clone.lineage||clone.returns.packages?{clone}:{}),role:{id:access.role.id,name:access.role.name,introduction:access.role.introduction},
    recordedCheckpoints:checkpoints.length,activeTasks:tasks.length,observedAt:this.clock(),
-   attention:{pendingMessages:inbox.find(m=>m.state==='pending')?.n??0,processingMessages:inbox.find(m=>m.state==='processing')?.n??0,controlRequests:controls.slice(0,20),controlsHasMore:controls.length>20,controlDetails:'Read full reasons via role_sync and acknowledge through office_host before further side effects.'},
+   attention:{pendingMessages:inbox.find(m=>m.state==='pending')?.n??0,processingMessages:inbox.find(m=>m.state==='processing')?.n??0,controlRequests:controls.slice(0,20),controlsHasMore:controls.length>20,controlDetails:'Check role_sync and acknowledge via office_host before writes.'},
    next:'Honor pending pause/stop and call role_sync. Read every resume page, then list processing mail from afterSeq=0 and check new messages/office_context. Checkpoint time is recorded progress, not proof all earlier events were reviewed. Verify linked material versions before continuing. If no checkpoint exists, reconstruct from authorized messages/materials; never invent missing work. At milestones/before handoff or context loss update continuity; save reusable skills separately. A stopped host is not started by this tool.'};
   const page=this.page([...checkpoints,...tasks],{roleId:a.roleId,mode:'resume',offices:access.offices.map(o=>[o.id,o.state,o.revision])},input,Buffer.byteLength(JSON.stringify(base))+512);
   const payload={...base,...page,checkpoints:page.records.filter(r=>r.kind==='checkpoint'),tasks:page.records.filter(r=>r.kind==='task'),records:undefined};
@@ -188,12 +322,18 @@ export class RoleContinuityStore{
   // Never displace continuity records, page twice, or prefetch on a pending stop.
   const remaining=input.contextBudgetBytes-result.contextBudget.used;
   if(a.human||input.cursor||page.nextCursor||controls.length||remaining<2600)return result;
+  // Do not prefetch a different office task while working on a private one.
+  if(tasks.some(t=>t.run?.state==='active'&&!t.run.parallel))return result;
   const active=access.offices.filter(o=>o.state==='active').map(o=>o.id);
   if(!active.length)return result;
   const task=await this.db.get<Row>(`SELECT t.id,t.office_id,t.memory_query,t.revision FROM office_guided_tasks t
     JOIN offices o ON o.id=t.office_id WHERE t.owner_id=? AND t.status='working' AND t.memory_query IS NOT NULL
     AND t.office_id IN (SELECT value FROM json_each(?)) AND o.state='active' AND (o.deadline IS NULL OR o.deadline>?)
-    ORDER BY t.updated_at DESC,t.id LIMIT 1`,[a.roleId,JSON.stringify(active),this.clock()]);
+    AND (NOT EXISTS(SELECT 1 FROM task_runs x JOIN task_registry r ON r.uid=x.uid
+      WHERE r.guided_id=t.id AND x.state<>'closed') OR EXISTS(
+      SELECT 1 FROM task_runs x JOIN task_registry r ON r.uid=x.uid WHERE r.guided_id=t.id AND x.state='active'))
+    ORDER BY EXISTS(SELECT 1 FROM task_runs x JOIN task_registry r ON r.uid=x.uid
+      WHERE r.guided_id=t.id AND x.state='active' AND x.parallel=0) DESC,t.updated_at DESC,t.id LIMIT 1`,[a.roleId,JSON.stringify(active),this.clock()]);
   if(!task?.memory_query)return result;
   const ref={taskId:task.id,officeId:task.office_id,revision:task.revision};
   try{
@@ -223,12 +363,12 @@ export class RoleContinuityStore{
   const latest=(await this.db.get<Row>('SELECT MAX(seq) seq FROM role_continuity_history WHERE role_id=?',[a.roleId]))?.seq??0;
   const signature=digest({role:a.roleId,state:input.state,officeId:input.officeId,taskId:input.taskId,latest,offices:access.offices.map(o=>[o.id,o.state,o.revision])});
   let after:Row|undefined;if(input.cursor){try{const c=JSON.parse(Buffer.from(input.cursor,'base64url').toString());if(c.signature!==signature)throw version();if(!Number.isInteger(c.after?.priority)||!Number.isInteger(c.after?.updated_at)||!id.safeParse(c.after?.id).success)throw new Error();after=c.after;}catch(error){if(error instanceof MindPondError)throw error;throw new MindPondError('invalid_input','Invalid task cursor');}}
-  const where=['role_id=?'],params:any[]=[a.roleId];
+  const where=['t.role_id=?'],params:any[]=[a.roleId];
   if(!a.human){where.push('scope IN (SELECT value FROM json_each(?))');params.push(JSON.stringify(['',...access.offices.map(o=>o.id)]));}
   if(input.officeId){where.push('scope=?');params.push(input.officeId);}if(input.taskId){where.push('id=?');params.push(input.taskId);}
   if(input.state==='active')where.push("archived_at IS NULL AND status NOT IN ('done','cancelled')");if(input.state==='completed')where.push("archived_at IS NULL AND status IN ('done','cancelled')");if(input.state==='archived')where.push('archived_at IS NOT NULL');
   if(after){where.push('(priority<? OR (priority=? AND updated_at<?) OR (priority=? AND updated_at=? AND id>?))');params.push(after.priority,after.priority,after.updated_at,after.priority,after.updated_at,after.id);}
-  const rows=await this.db.all<Row[]>('SELECT * FROM role_continuity_tasks WHERE '+where.join(' AND ')+' ORDER BY priority DESC,updated_at DESC,id LIMIT 101',params);
+  const rows=await this.db.all<Row[]>(taskProjection+' WHERE '+where.join(' AND ')+' ORDER BY priority DESC,updated_at DESC,id LIMIT 101',params);
   const records:Row[]=[];let used=512,last:Row|undefined,more=rows.length>100;
   for(const row of rows.slice(0,100)){
    const record=this.present(row);if(!await access.references(record,row.scope)){last=row;continue;}

@@ -33,7 +33,7 @@ const mock=createServer(async(req,res)=>{
     requests.push(body);
     const frame={id:'fixture',object:'chat.completion.chunk',created:1,model:'fixture',choices:[{index:0,delta:{role:'assistant',content:'verified'},finish_reason:null}]};
     res.writeHead(200,{'Content-Type':'text/event-stream'});
-    res.end('data: '+JSON.stringify(frame)+'\n\ndata: '+JSON.stringify({...frame,choices:[{index:0,delta:{},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
+    res.end('data: '+JSON.stringify(frame)+'\n\ndata: '+JSON.stringify({...frame,choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{prompt_tokens:20,completion_tokens:3,total_tokens:23}})+'\n\ndata: [DONE]\n\n');
 });
 try {
     await graph.init();
@@ -60,7 +60,7 @@ try {
     await new Promise<void>(r => reserve.listen(0, '127.0.0.1', r));
     const hostPort = (reserve.address() as net.AddressInfo).port;
     await new Promise<void>(r => reserve.close(() => r()));
-    child = spawn(process.env.MINDPOND_TEST_OPENCODE_BIN!, ['--print-logs', 'serve', '--hostname', '127.0.0.1', '--port', String(hostPort)], { cwd: dir, env: { PATH:process.env.PATH,HOME:dir,npm_config_registry:'http://127.0.0.1:'+mockPort+'/offline/',NPM_CONFIG_REGISTRY:'http://127.0.0.1:'+mockPort+'/offline/',HTTPS_PROXY:'http://127.0.0.1:1',HTTP_PROXY:'http://127.0.0.1:1',NO_PROXY:'127.0.0.1,localhost',OPENCODE_DISABLE_AUTOUPDATE:'true',OPENCODE_CONFIG: configFile, OPENCODE_CONFIG_CONTENT: JSON.stringify(cfg), XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_DATA_HOME: path.join(dir, 'data'), XDG_CACHE_HOME: path.join(dir, 'cache'), OPENCODE_SERVER_PASSWORD: '', OPENCODE_DISABLE_DEFAULT_PLUGINS: 'true', OPENCODE_DISABLE_MODELS_FETCH: 'true' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(process.env.MINDPOND_TEST_OPENCODE_BIN!, ['--print-logs', 'serve', '--hostname', '127.0.0.1', '--port', String(hostPort)], { cwd: dir, env: { MINDPOND_USAGE_SERVER:'mindpond_office',PATH:process.env.PATH,HOME:dir,npm_config_registry:'http://127.0.0.1:'+mockPort+'/offline/',NPM_CONFIG_REGISTRY:'http://127.0.0.1:'+mockPort+'/offline/',HTTPS_PROXY:'http://127.0.0.1:1',HTTP_PROXY:'http://127.0.0.1:1',NO_PROXY:'127.0.0.1,localhost',OPENCODE_DISABLE_AUTOUPDATE:'true',OPENCODE_CONFIG: configFile, OPENCODE_CONFIG_CONTENT: JSON.stringify(cfg), XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_DATA_HOME: path.join(dir, 'data'), XDG_CACHE_HOME: path.join(dir, 'cache'), OPENCODE_SERVER_PASSWORD: '', OPENCODE_DISABLE_DEFAULT_PLUGINS: 'true', OPENCODE_DISABLE_MODELS_FETCH: 'true' }, stdio: ['ignore', 'pipe', 'pipe'] });
     child.stdout?.on('data', d => logs = (logs + d).slice(-5000));
     child.stderr?.on('data', d => logs = (logs + d).slice(-5000));
     const api = async (url: string, body?: unknown) => { const r = await fetch(`http://127.0.0.1:${hostPort}` + url, { method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(150000) }); if (!r.ok)
@@ -124,6 +124,27 @@ try {
           assert(!JSON.stringify(history).includes(hint),'injected hints must stay out of persistent chat history');
           console.log('PASS OpenCode sends a reviewed hint to the loopback fixture without persisting it in the chat');
         }
+        const goal='Inspect the synthetic release '+name;
+        await api('/session/'+session.id+'/message',{model:{providerID:'fixture',modelID:'fixture'},parts:[{type:'text',text:'#交办[release-check] '+goal}]});
+        const assigned=await graph.roleContinuity.resume({roleId:owner.id,human:true});
+        assert.equal(assigned.activeTasks,1,'Only explicit commands register a task for this session');
+        const task=assigned.tasks[0];
+        assert.equal(task.title,goal);
+        assert.equal(task.intake.origin,'role');
+        assert(requests.some(body=>body.includes(task.uid)&&body.includes('任务回执')));
+        assert(!JSON.stringify(await api('/session/'+session.id+'/message')).includes('任务回执'));
+        await api('/session/'+session.id+'/message',{noReply:true,parts:[{type:'text',text:'#交办[release-check] '+goal}]});
+        assert.equal((await graph.roleContinuity.resume({roleId:owner.id,human:true})).activeTasks,1);
+        console.log('PASS OpenCode explicit assignment, transient receipt and deduplicated retry');
+        await graph.roleContinuity.claim({roleId:owner.id},{uid:task.uid,expectedRevision:task.revision});
+        await api('/session/'+session.id+'/message',{model:{providerID:'fixture',modelID:'fixture'},parts:[{type:'text',text:'Perform the synthetic task'}]});
+        const summary=()=>graph.taskRecording.roleSummary({roleId:owner.id,taskId:task.id,officeId:null},admin);
+        for(let n=0;n<50&&!(await summary()).usage.direct.records;n++)await new Promise(r=>setTimeout(r,100));
+        const report=await summary();
+        assert.equal(report.usage.direct.records,1);
+        assert.equal(report.usage.groups[0].source,'signed');
+        assert.equal(report.usage.direct.knownTokens,23);
+        console.log('PASS OpenCode signed receipt, only during claimed work');
         seen.push(owner.id);
     }
     assert.notEqual(seen[0], seen[1]);

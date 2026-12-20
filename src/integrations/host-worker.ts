@@ -11,7 +11,7 @@ const graph=new GraphMemory();
 await graph.init();
 // Native adapters use the same layered-identity MCP implementation. No parallel
 // personal-domain or lifecycle path may choose an identity for an agent.
-const service=createOwnerMemoryServer(graph),client=new Client({name:'mindpond-native-adapter',version:'1'});
+const service=createOwnerMemoryServer(graph,{nativeWorker:true}),client=new Client({name:'mindpond-native-adapter',version:'1'});
 const [serverTransport,clientTransport]=InMemoryTransport.createLinkedPair();
 await Promise.all([service.server.connect(serverTransport),client.connect(clientTransport)]);
 let closing=false;
@@ -25,7 +25,7 @@ const close=async()=>{
 process.once('SIGTERM',()=>{void close().finally(()=>process.exit());});
 async function execute(request:any,signal:AbortSignal){
   try{
-    const response=await client.callTool({name:request.tool,arguments:request.args??{},_meta:{'ai.opencode/sessionID':request.sessionId}},undefined,{signal});
+    const response=await client.callTool({name:request.tool,arguments:request.args??{},_meta:{'ai.opencode/sessionID':request.sessionId,'mindpond/localModel':request.model}},undefined,{signal});
     const text=(response.content as Array<{type:string;text:string}>).find(c=>c.type==='text')!.text;
     let payload;try{payload=JSON.parse(text);}catch{throw new MindPondError(response.isError?'invalid_input':'internal',response.isError?text:'Invalid Memory response');}
     if(response.isError){process.stdout.write(JSON.stringify({id:request.id,error:payload.error??payload})+'\n');return;}

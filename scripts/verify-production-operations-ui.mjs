@@ -17,6 +17,13 @@ const api=(route,input)=>new Promise((resolve,reject)=>calls.push({route,input,r
 const operations=context.window.MindPondOfficeOperations.mount({getState:()=>state,api,run,showDetail(){elements.officeDetail.replaceChildren();},notice:(...v)=>notices.push(v),confirmAction:async()=>true,download:(...v)=>downloads.push(v),openOffice(){},refreshOffice:async()=>{}});
 const all=n=>[n,...n.children.flatMap(all)],button=(root,text)=>all(root).find(n=>n.tagName==='button'&&n.textContent===text),tick=()=>new Promise(r=>setImmediate(r));
 const snapshot={release:{version:'0.2.0',platform:'test',arch:'test'},schemaVersion:5,integrity:{healthy:true},storage:{databaseBytes:100,walBytes:0,filesystem:{availableBytes:200}},runtime:{memoryBytes:{rss:100},uptimeSeconds:60,failed:0},mcpProcesses:[],backups:[],processing:[],backlog:[],capacity:{},observedAt:1};
+for(const [buildId,status] of [['current','最近有通信记录'],['different','发现运行版本不一致'],[undefined,'构建版本未确认']]){
+ const refresh=operations.refresh();
+ calls.at(-1).resolve({...snapshot,release:{...snapshot.release,buildId:'current'},mcpProcesses:[{payload:{release:{...snapshot.release,buildId}}}]});
+ await refresh;
+ assert(all(elements.officeOperationsBody).some(n=>n.textContent===status));
+}
+elements.officeOperationsBody.replaceChildren();
 let pending=operations.refresh();state.authEpoch++;calls.at(-1).resolve(snapshot);await pending;assert.equal(elements.officeOperationsBody.children.length,0,'responses from a logged-out management session never render');
 state.logged=true;pending=operations.refresh();calls.at(-1).resolve(snapshot);await pending;assert(button(elements.officeOperationsBody,'下载脱敏诊断'));await button(elements.officeOperationsBody,'下载脱敏诊断').onclick();assert.equal(downloads.length,1);
 pending=operations.refresh();

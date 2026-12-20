@@ -10,9 +10,9 @@ MindPond 独立于 harness：普通接入使用标准 MCP，不要求指定启�
 
 > 新功能：[办公室守则与分档提醒](docs/office-rules.md)；[通用附件、不可变制品与宿主字节传输](docs/artifacts.md)；[角色断开与切换连接、临时讨论室和脚本库](docs/discussions-and-scripts.md)。生产升级请同时阅读[迁移说明](docs/history.md)。
 
-## 附带产品
+## 独立宿主
 
-[PondBridge](companions/pondbridge/README.md) 是可独立启动的网页和 QQ 助手宿主。它把 OpenCode、Codex 与 MindPond 的角色、记忆、消息和附件接在一起。首次体验可运行 `npm --prefix companions/pondbridge run demo`。
+PondBridge 独立维护，提供网页和 QQ 入口，通过 MCP 接入 MindPond。两个项目分别部署和测试，不需要互相复制源码。MindPond 可以单独运行。
 
 ## 记忆归属与办公室
 
@@ -36,9 +36,15 @@ npm run mcp                # 分层 Memory MCP stdio；未绑定聊天为人类�
 npm run check              # 构建、契约、传播、整理与真实 HTTP/MCP 回归
 ```
 
-新安装默认使用用户数据目录，HTTP/MCP 可共享该库；已有安装保留各自旧库，不自动迁移。共享既有库时显式设置相同的 MEMORY_DB_PATH。独立打包、可信身份与缺模型降级见 [独立安装与最小宿主](docs/standalone-installation.md)。Codex、Claude Code、OpenCode 的连接配置、移除与实际验收边界见 [客户端接入](docs/client-connections.md)。整理质量对照及独立评分见 [质量评估手册](docs/quality-evaluation.md)。公开验证范围和部署边界见 [部署指南](docs/deployment.md)。
+在协作空间打开「效能中心」，可核对角色、模型和宿主的表现，管理知识授权，预览岗位交接，以及用合成任务进行经批准的配对评测。详见[四阶段实施清单](docs/insights-plan.md)、[50 项设计决策](docs/insights-decisions.md)和[验收手册](docs/insights-acceptance.md)。生产观察与对照实验分开统计。
 
-服务根地址提供搜索、记忆库、人工整理、空间图谱和 action log。搜索直接调用 agent 使用的 GraphMemory.search，支持仅直接命中的对照、传播路径与逐段关联依据。高级参数与原始 JSON 可展开；详情支持正文编辑、关联理由、适用场景、逐条复核与停用/恢复。
+新安装默认使用用户数据目录，HTTP/MCP 可共享该库；已有安装保留各自旧库，不自动迁移。共享既有库时显式设置相同的 MEMORY_DB_PATH。作为 tgz 依赖安装前，请在消费项目中配置 SQLite 的 tar 版本，具体步骤见 [独立安装与最小宿主](docs/standalone-installation.md)。Codex、Claude Code、OpenCode 的连接配置、移除与实际验收边界见 [客户端接入](docs/client-connections.md)。整理质量对照及独立评分见 [质量评估手册](docs/quality-evaluation.md)。公开验证范围和部署边界见 [部署指南](docs/deployment.md)。
+
+打开服务根地址进入「搜索记忆」。在桌面按 `Ctrl+K` 或 `⌘K` 查找页面，手机点底栏「更多」。第一次使用可以直接打开 [图解指南](http://127.0.0.1:7903/collaboration/guide)，远程部署请在自己的服务地址后加上 `/collaboration/guide`。
+
+- **记忆空间**提供搜索、记忆库、记忆图谱、整理、自动提醒和维度设置。搜索和 agent 共用检索逻辑，可比较直接命中和关联带出的结果。打开详情可编辑正文、核对关联依据、查看和恢复版本。
+- **协作空间**把办公室全景、控制台、任务和通信放在同一间办公室中。右上角「切换办公室」可以查找或新建办公室。角色、项目、效能中心和协作上下文各有独立入口。
+- **管理**集中放置宿主连接、连接设置、运行状态和操作日志。管理登录与聊天所用的宿主令牌分开。
 
 ## 中心账户与局域网
 
@@ -184,7 +190,7 @@ npm run check 覆盖规范化写入、上下文依据、复核停用/恢复、�
 
 自动化检查证明接口与内核行为，不能证明真实 LLM 的记忆质量已经达标。下一阶段需在固定召回/token 预算下验证多 agent 保存与反复整理的条件保留率、错误停用率、场景适用精确率与回答质量。
 
-实时图谱：启动 HTTP 服务后访问 `/graph`，查看 agent 读写记忆的节点动画与正文卡片。渲染、权限和断线行为见 [实时空间图谱](docs/live-graph.md)。
+实时图谱：启动 HTTP 服务后访问 `/graph`，查看 agent 读写记忆的节点动画与正文卡片。渲染、权限和断线行为见 [记忆图谱](docs/live-graph.md)。
 
 用户可在工作台「维度与提示词」定义分类数量、含义、默认值、节点颜色和 agent 规则。原四维只是默认模板；详见 [自定义维度](docs/custom-dimensions.md)。
 

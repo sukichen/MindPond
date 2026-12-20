@@ -1,3 +1,4 @@
+import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Role location, attention and knowledge authority are distinct. Exercise the
  * real independent Office/Memory HTTP MCPs across their complete transitions. */
 import assert from 'node:assert/strict';
@@ -30,7 +31,7 @@ try{
  const roles:any[]=[];
  for(const chat of ['worker','peer','outside']){const app=await call(office,'role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Transition fixture',reason:'User authorized test',key:'apply'},chat);roles.push(await graph.roles.review({applicationId:app.applicationId,expectedRevision:1,action:'approve'},admin));}
  const seats=(prefix:string)=>roles.slice(0,2).map((r,n)=>({id:prefix+'-'+n,roleId:r.roleId,label:'Duty '+n,role:'member'}));
- for(const id of ['a','b'])await graph.roles.configureOffice({id,title:'Office '+id,state:'active',expectedRevision:0,seats:seats(id)},admin);
+ for(const id of ['a','b'])await seedHistoricalOffice(graph,{id,title:'Office '+id,state:'active',expectedRevision:0,seats:seats(id)},admin);
  const own=await call(memory,'memory_save',{content:'Private worker technique',idempotencyKey:'own'});
  const peer=await call(memory,'memory_save',{content:'Peer private sentinel',idempotencyKey:'peer'},'peer');
  const human=await call(memory,'memory_save',{content:'Human private sentinel',idempotencyKey:'human'},'unbound');

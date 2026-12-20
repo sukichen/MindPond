@@ -30,11 +30,14 @@ try {
   assert.equal((await fetch(base + '/api/memory/spaces')).status, 401);
   assert((await fetch(base).then(r => r.text())).includes('记忆工作台'));
   assert.equal((await fetch(base + '/assets/app.js')).status, 200);
+  const health=await api('/health');
+  assert.match(health.buildId,/^[0-9a-f]{64}$/);
+  assert.equal(health.buildId,(await api('/health')).buildId);
   const notices=await fetch(base+'/licenses/third-party.txt');
   assert.equal(notices.status,200);
   assert.match(notices.headers.get('content-type')??'',/text\/plain/);
   const licenseText=await notices.text();
-  assert.match(licenseText,/vis-network@/);
+  assert.match(licenseText,/marked@/);
   assert.match(licenseText,/Permission is hereby granted, free of charge/);
   const a = await api('/api/memory/save', { content: '本地调试服务使用 7903 端口。', memberships: [{ spaceId: 'P', memoryType: 'config' }] });
   const b = await api('/api/memory/save', { content: '本地服务仅绑定 127.0.0.1，远程访问须经代理。', memberships: [{ spaceId: 'P', memoryType: 'config' }] });

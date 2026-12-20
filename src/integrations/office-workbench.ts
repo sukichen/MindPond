@@ -23,7 +23,7 @@ import { issueNetworkGrant, readNetworkConfiguration, revokeNetworkAgent, single
 import { MindPondError, httpStatus, toStructuredError, httpError } from '../core/errors.js';
 import { parseContainerInput } from '../core/building-tools.js';
 import { roleReviewSchema, roleConfigureSchema, roleLinkSchema } from '../core/role-tools.js';
-import {continuityReadSchema,continuityCheckpointSchema,continuityTaskWriteSchema,continuityTasksSchema,continuityHistorySchema,continuityArchiveSchema} from '../core/role-continuity.js';
+import {taskAssignmentSchema,continuityReadSchema,continuityCheckpointSchema,continuityTaskWriteSchema,continuityTasksSchema,continuityHistorySchema,continuityArchiveSchema} from '../core/role-continuity.js';
 
 export function officeWorkbench(
   graph: GraphMemory,
@@ -206,13 +206,24 @@ export function officeWorkbench(
     const choices=conditionalProjection(await graph.offices.choices(operator),known.choicesRevision);
     const templates=conditionalProjection(settings.mcpUrl?Object.fromEntries(registry.agents.map((a:any)=>[a.id,officeConnection({host:a.host,id:a.id,url:settings.mcpUrl,accountAccess:a.accountAccess})])):{},known.connectionTemplatesRevision);
     return {
-      ...registry, choices:choices.value,choicesRevision:choices.revision, selectedOffice:req.body.selectedOfficeId?{id:z.string().min(1).max(160).parse(req.body.selectedOfficeId),exists:await graph.offices.officeExists(req.body.selectedOfficeId,operator)}:null, settings, replyWaitPolicy:await graph.building.replyWaitPolicy.get(), release:releaseInfo(),capabilities: OFFICE_CAPABILITIES,hostReports:await graph.officeCollaboration.observations(operator),modelChecks:await graph.officeModelChecks.list(registry.agents.map((a:any)=>a.id),operator),
+      ...registry, choices:choices.value,choicesRevision:choices.revision, selectedOffice:req.body.selectedOfficeId?{id:z.string().min(1).max(160).parse(req.body.selectedOfficeId),exists:await graph.offices.officeExists(req.body.selectedOfficeId,operator)}:null, settings, taskRecording:await graph.taskRecording.get(operator), replyWaitPolicy:await graph.building.replyWaitPolicy.get(), release:releaseInfo(),capabilities: OFFICE_CAPABILITIES,hostReports:await graph.officeCollaboration.observations(operator),modelChecks:await graph.officeModelChecks.list(registry.agents.map((a:any)=>a.id),operator),
       connectionTemplates:templates.value,connectionTemplatesRevision:templates.revision,
       characters: await graph.roles.state(operator, req.body.roleAfterSeq,windows,req.body.roleDirectoryRevision),
       credentialIssuance: !!options.configFile, credentialPolicies, credentialPolicyError, oauth: false
     };
   });
   route('/connection-template',async req=>{const i=z.object({agentId:z.string().min(1).max(128),identityMode:z.enum(['connection','native']),approvalProfile:codexApprovalProfile.optional()}).strict().parse(req.body);const agent=await graph.offices.agent(i.agentId,operator);if(!agent)throw new MindPondError('not_found','Connection not found');const settings=await graph.offices.settings(operator);if(!settings.mcpUrl)throw new MindPondError('invalid_input','Save the public MCP address first');return officeConnection({host:agent.host,id:agent.id,url:settings.mcpUrl,identityMode:i.identityMode,accountAccess:agent.accountAccess,approvalProfile:i.approvalProfile});});
+  route('/task-registry/assessment',req=>graph.taskRegistry.assess(req.body,operator));
+  route('/insights/membership',req=>graph.membershipInsights.run(req.body,operator));
+  route('/insights/task',req=>graph.taskInsights.run(req.body,operator));
+  route('/insights/experiments',req=>graph.experiments.run(req.body,operator));
+  route('/insights/performance',req=>graph.performanceInsights.run(req.body,operator));
+  route('/insights/knowledge',req=>graph.knowledge.run(req.body,operator));
+  route('/task-registry/get',req=>graph.taskRegistry.get(req.body,operator));
+  route('/task-registry/parents',req=>graph.taskRegistry.parents(req.body,operator));
+  route('/task-registry/configure',req=>graph.taskRegistry.configure(req.body,operator));
+  route('/task-recording',req=>graph.taskRecording.configure(req.body,operator));
+  route('/task-recording/role',req=>graph.taskRecording.roleSummary(req.body,operator));
   route('/reply-wait-policy',req=>graph.building.replyWaitPolicy.manage(req.body,operator));
   route('/settings', (req) => graph.offices.settings(operator, req.body.mcpUrl));
   officeAdminServices(graph,route,operator);
@@ -241,6 +252,10 @@ export function officeWorkbench(
   route('/role/reorganization/apply',req=>graph.roleReorganization.apply(z.object({previewId:z.string().uuid()}).strict().parse(req.body).previewId,operator));
   route('/role/continuity',req=>{const {roleId,...input}=continuityReadSchema.extend({roleId:z.string().uuid()}).parse(req.body);return graph.roleContinuity.resume({roleId,human:true},input);});
   route('/role/continuity/checkpoint',req=>{const {roleId,...input}=continuityCheckpointSchema.extend({roleId:z.string().uuid()}).parse(req.body);return graph.roleContinuity.checkpoint({roleId,human:true},input);});
+  route('/role/continuity/assign',req=>{
+    const {roleId,...input}=taskAssignmentSchema.extend({roleId:z.string().uuid()}).parse(req.body);
+    return graph.roleContinuity.assign({roleId,human:true},input);
+  });
   route('/role/continuity/task',req=>{const {roleId,...input}=continuityTaskWriteSchema.extend({roleId:z.string().uuid()}).parse(req.body);return graph.roleContinuity.updateTask({roleId,human:true},input);});
   route('/role/continuity/tasks',req=>{const {roleId,...input}=continuityTasksSchema.extend({roleId:z.string().uuid()}).parse(req.body);return graph.roleContinuity.tasks({roleId,human:true},input);});
   route('/role/continuity/history',req=>{const {roleId,...input}=continuityHistorySchema.extend({roleId:z.string().uuid()}).parse(req.body);return graph.roleContinuity.history({roleId,human:true},input);});

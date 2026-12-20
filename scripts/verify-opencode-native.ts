@@ -62,6 +62,39 @@ try{
  assert.equal(JSON.parse(await wrong.tool.memory_directory.execute({},{sessionID:'a'})).total,0);
  await plugin['chat.message']({sessionID:'a'},{parts:[]});
  assert.equal((await (graph as any).db.get("SELECT COUNT(*) n FROM nodes WHERE layer='L0'")).n,0,'No silent transcript ingestion to a personal/session domain');
+ const marker={role:'user',id:'test-id',sessionID:'a'};
+ const command={type:'text',text:'#交办[case-01] Prepare native report'};
+ for(const part of [{...command,ignored:true},{...command,synthetic:true},{...command,text:'Example: #交办 something'}])
+   await plugin['chat.message']({sessionID:'a'},{message:marker,parts:[part]});
+ assert.equal((await call('memory_resume')).activeTasks,0);
+ await plugin['chat.message']({sessionID:'a'},{message:marker,parts:[command]});
+ const reply={messages:[{info:marker,parts:[command]}]};
+ await plugin['experimental.chat.messages.transform']({},reply);
+ const registered=await call('memory_action',{tool:'memory_task_create',arguments:{goal:'Prepare native report',key:'case-01'}});
+ assert(registered.replayed&&JSON.stringify(reply).includes(registered.uid));
+ assert.equal((await call('memory_resume',{},'b')).activeTasks,0);
+ // Session A owns the task. A later model request in B must never
+ // change the model recorded for A, even with a multiplexed transport.
+ await plugin['chat.params']({sessionID:'a',model:{id:'alpha',providerID:'local',version:'v1',apiKey:'not-recorded'}});
+ await plugin['chat.params']({sessionID:'b',model:{id:'beta',providerID:'local'}});
+ const claimed=await call('memory_action',{tool:'memory_task_claim',arguments:{uid:registered.uid,expectedRevision:1}});
+ const inspect=async()=> (await graph.taskRecording.roleSummary({roleId:roles[0].roleId,taskId:claimed.taskId,officeId:null},admin)).timeline!;
+ const snapshot=(await inspect()).environments[1];
+ assert.deepEqual(snapshot.model,{id:'alpha',provider:'local',version:'v1'});
+ assert.equal(snapshot.source,'local_host');
+ assert(!JSON.stringify(snapshot).includes('not-recorded'));
+ await plugin['chat.params']({sessionID:'a',model:{id:'beta',providerID:'local'}});
+ const finish={tool:'memory_continuity_task',arguments:{task:{id:claimed.taskId,expectedRevision:2,title:'Native fixture',progress:'五行序列',status:'done'},reason:'Synthetic',key:'native-finish'}};
+ const completion=await call('memory_action',finish);
+ assert.deepEqual(completion.submission,{verification:'unverified',sourceCount:0});
+ await plugin['chat.params']({sessionID:'a',model:{id:'gamma',providerID:'local'}});
+ await call('memory_action',finish);
+ const timeline=await inspect();
+ assert.deepEqual(timeline.events.map(e=>e.event),['submit','model_start','model_change','claim']);
+ assert.deepEqual(timeline.environments[1],snapshot);
+ assert.equal(timeline.environments[2].model.id,'beta');
+ assert.equal(timeline.environments[3],undefined);
+ console.log('PASS native host model selection isolated per chat, switch on submission, replay and unverified completion');
  await plugin.dispose();
  const resumed=await createOpenCodeMemoryPlugin(host,options);plugins.push(resumed);
  assert.equal(JSON.parse(await resumed.tool.memory_get.execute({nodeId:saved.id},{sessionID:'a'})).content,'Native A role knowledge');

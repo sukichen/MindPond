@@ -1,93 +1,1010 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MindPond · 记忆工作台</title><link rel="stylesheet" href="./assets/app.css?v=reminders-1214"><script src="./assets/marked.js" defer></script><script src="./assets/office-markdown.js" defer></script><script src="./assets/app.js?v=reminders-1214" defer></script></head>
-<body>
-<header><div class="brand"><span class="pond"></span>MindPond <span class="subbrand">记忆管理</span></div><span id="currentPage" class="breadcrumb">搜索记忆</span><span id="memoryConnectionStatus" role="status">正在连接…</span><span id="stats" class="muted"></span><details id="memoryConnectionSettings" class="memory-login"><summary>管理登录</summary><div class="connection"><p>填写部署时设置的服务与管理密钥。未启用认证的本机服务可直接连接。</p><label for="apiKey">服务密钥</label><input id="apiKey" type="password" placeholder="服务启用认证时填写" autocomplete="off"><label for="operatorKey">管理密钥</label><input id="operatorKey" type="password" placeholder="用于管理记忆与角色配置" autocomplete="off"><button id="connect" type="button">连接记忆管理</button><p>请使用人类用户的管理密钥；角色的 MCP 凭据用于 agent 连接。</p></div></details></header>
-<div class="layout"><aside class="nav" aria-label="主导航"><small>记忆与协作</small><button data-view="search" class="active">◎　搜索记忆</button><button data-view="library">▤　记忆库</button><a class="nav-link" href="./collaboration">▦　协作办公室 ↗</a><details class="nav-advanced"><summary>高级工具</summary><button data-view="auto">◈　自动记忆</button><button data-view="organize">◇　整理记忆</button><button data-view="work">☑　协作任务</button><button id="openGraphPage">◌　记忆图谱 ↗</button><button data-view="dimensions">◈　分类与提示词</button><button data-view="log">↳　操作日志</button></details><div class="foot"><strong>人类查看全部记忆。<br>角色维护私有与办公室共享知识。</strong><p>添加给角色会创建独立副本。</p></div></aside><main>
-<section id="view-search" class="view">
-<div class="recall-hero"><div><div class="eyebrow">记忆管理 / 搜索</div><h1>搜索记忆</h1><p>搜索全部记忆，或按角色、办公室查看知识。勾选后可添加独立副本给角色。</p></div></div>
-<form id="searchForm" class="search-panel panel"><label class="search-label" for="query">你想回想什么？</label><div class="searchline"><span aria-hidden="true">⌕</span><input id="query" aria-label="搜索内容" placeholder="一个问题、一段经历，或当时的情境…" required><button id="searchSubmit" class="primary" disabled>搜索记忆 <span aria-hidden="true">↗</span></button></div>
-<div class="search-controls"><div class="scope-controls"><label>记忆归属<select id="searchOwner"><option value="">全部记忆（人类管理）</option></select></label><span class="filter-divider"></span><label>维度<select id="searchDimension"></select></label></div><label class="check"><input id="compare" type="checkbox">对比直接检索</label></div>
-<details class="advanced"><summary>调整召回参数 <span>与 agent 使用相同接口</span></summary><div class="filters"><label>向量模型<select id="searchProfile"><option value="">服务默认</option></select></label><label>索引算法<select id="searchAlgorithm"><option value="">配置默认</option><option value="exact">Exact · 精确检索</option><option value="hnsw">HNSW · 可选加速</option></select></label><label>结果重排<select id="searchReranker"><option value="">关闭</option></select></label><label title="按来源注明的生效区间标记，保留所有历史结果">核对适用日期<input type="date" id="sourceAsOf"></label><label>优先日期<input type="date" id="preferDate"></label><label>时间依据<select id="preferField"><option value="createdAt">写入时间</option><option value="updatedAt">更新时间</option></select></label><label>来源环境<input id="sourceContext" placeholder="例如：checkout/main"></label><label>结果上限<input id="searchLimit" type="number" min="1" max="500" value="10"></label><label>涟漪深度<select id="searchDepth"><option value="0">0 · 仅直接命中</option><option value="1">1 · 第一波</option><option value="2" selected>2 · 第二波</option><option value="3">3 · 第三波</option><option value="4">4 · 第四波</option><option value="5">5 · 第五波</option></select></label><label>最低得分<input id="searchScore" type="number" min="0" max="1" step=".05" placeholder="自动"></label><label class="check"><input id="includeL0" type="checkbox">包含原始记录 L0</label></div></details></form>
-<details class="panel retrieval-manager"><summary>模型与计算设备 · 构建状态</summary><p class="muted">模型由管理员安装并配置。新索引完整后才能启用；原文与基础索引保留，可随时切回。缺少加速插件时使用精确检索。</p><div class="row"><button type="button" id="refreshRetrieval">刷新状态</button><button type="button" id="probeDevices">查看本机设备</button></div><p id="retrievalStatus" class="muted" aria-live="polite"></p><div id="retrievalProfiles" class="cards"></div><pre id="retrievalDevices" hidden></pre></details>
-<div class="results-layout"><div class="result-main"><div class="sectiontitle"><h2>召回结果</h2><button id="copySearch" class="smallbtn" disabled>导出请求 ↗</button></div><label class="check"><input type="checkbox" id="onlyReview">仅显示本次召回中待复核的记忆</label><p id="searchSummary" class="muted result-summary">等待一次回想</p><div class="row"><span id="assignmentCount">勾选记忆或打开详情，可添加独立副本给角色</span><button type="button" id="assignSelected" disabled>添加给角色</button><details class="memory-advanced"><summary>高级：角色连接</summary><p>通常在协作办公室的“连接设置”接入。独立角色配置适用于需要固定角色的客户端。</p><button type="button" id="roleMemoryConfig">设置角色专用连接</button></details></div><p id="assignmentLastResult" role="status" hidden></p><div id="searchResults" class="cards"><div class="empty"><div class="empty-mark" aria-hidden="true">◎</div><strong>下一段线索，从这里开始</strong><span>输入具体的问题或情境，查看记忆与它的关联路径。</span></div></div><details id="searchRaw" hidden><summary>请求与原始响应 JSON</summary><pre id="searchJson"></pre></details></div>
-<aside class="recall-guide"><details><summary>记忆检索如何工作？</summary><div class="eyebrow">THE RIPPLE EFFECT</div><h2>记忆如何被唤起</h2><div id="searchInsights"></div><ol><li><strong>多个入口，并行命中</strong><p>一次查询可以找到多条独立记忆。</p></li><li><strong>顺着关联，带出线索</strong><p>沿同一空间与类型的关联继续寻找；权重只沿各自路径相乘。</p></li><li><strong>回到当时的情境</strong><p>查看为何相关、何时适用。被召回不等于适用于当前问题。</p></li></ol><div class="guide-note">关联是有条件的。<br>好的记忆，也记得这些条件。</div></details></aside></div></section>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <link rel="stylesheet" href="./assets/workspace.css?v=production-0.2.0-workspace-1" />
+    <script src="./assets/workspace.js?v=production-0.2.0-workspace-1" defer></script>
+    <script src="./assets/memory-activity.js?v=production-0.2.0-workspace-1" defer></script>
+    <title>MindPond · 记忆工作台</title>
+    <link rel="stylesheet" href="./assets/app.css?v=production-0.2.0-workspace-1" />
+    <script src="./assets/marked.js" defer></script>
+    <script src="./assets/office-markdown.js" defer></script>
+    <script src="./assets/memory-workspace.js?v=production-0.2.0-workspace-1" defer></script>
+    <script src="./assets/app.js?v=production-0.2.0-workspace-1" defer></script>
+  </head>
+  <body class="mp-app" data-surface="memory">
+    <aside class="mp-rail" id="workspaceNav" data-navigation></aside>
+    <header class="mp-bar">
+      <button
+        class="mp-icon-btn"
+        type="button"
+        id="navToggle"
+        aria-label="收起侧栏"
+        aria-controls="workspaceNav"
+      ></button>
+      <div class="mp-location">
+        <span id="navGroup"></span>
+        <span data-icon="next"></span>
+        <strong id="navTitle"></strong>
+      </div>
 
-<section id="view-library" class="view" hidden><div class="pagehead"><div><div class="eyebrow">COLLECTION / 记忆库</div><h1>记忆库</h1><p class="muted">查看人类、角色与办公室的分层知识。办公室成员共享知识；人类可将条目锁定为角色只读。</p></div><button class="primary" id="newMemory">新增记忆</button></div>
-<div class="panel"><div class="filters"><label>记忆归属<select id="libraryOwner"><option value="">全部记忆（人类管理）</option></select></label><label>维度<select id="libraryDimension"></select></label><button id="loadLibrary">刷新记忆库</button><button id="openLibraryGraph">查看记忆图谱 ↗</button></div><details class="library-advanced"><summary>高级：分类与整理范围</summary><p class="muted">分类用于整理记忆，不决定角色权限。仅在人工整理时选择同一分类中的成员。</p><div class="filters"><label>分类范围<select id="librarySpace"></select></label><label>分类类型<select id="libraryType"></select></label><label>层级<select id="libraryLayer"><option value="">全部层级</option><option>L0</option><option>L1</option><option>L2</option><option>L3</option></select></label><label>状态<select id="libraryState"><option value="true">当前记忆</option><option value="false">含已整合来源</option></select></label></div></details></div><p class="muted">“全部记忆”包含所有归属；卡片标注实际归属。角色筛选显示私有知识，办公室筛选显示成员共享知识。</p><div id="librarySummary" class="muted"></div><div id="libraryResults" class="cards" style="margin-top:14px"></div><div class="pager"><button id="prevPage">上一页</button><span id="pageLabel"></span><button id="nextPage">下一页</button></div><div id="selectionBar" class="selection row between" hidden><span id="selectionCount"></span><div class="row"><button id="clearSelection">清空选择</button><button id="organizeSelection">整理所选记忆</button></div></div></section>
+      <div class="mp-actions">
+        <details id="memoryConnectionSettings" class="memory-login">
+          <summary title="管理登录">
+            <i></i>
+            <span id="memoryConnectionStatus" role="status">连接中</span>
+            <span class="login-brief" aria-hidden="true">管理</span>
+          </summary>
+          <div class="connection" id="memorySignIn">
+            <h2>登录记忆空间</h2>
+            <p class="muted">只填写服务已启用的密钥。请勿使用聊天工具的 MCP 令牌。</p>
+            <label for="apiKey">服务密钥</label>
+            <input id="apiKey" type="password" placeholder="MEMORY_API_KEY" autocomplete="off" />
+            <label for="operatorKey">管理密钥</label>
+            <input id="operatorKey" type="password" placeholder="MEMORY_OPERATOR_KEY" autocomplete="off" />
+            <p id="memoryAuthIssue" class="mp-auth-issue" role="alert" hidden></p>
+            <button id="connect" class="primary" type="button">连接记忆管理</button>
+            <button type="button" id="roleMemoryConfig">设置角色专用连接</button>
+            <a href="./licenses/third-party.txt" target="_blank" rel="noopener">第三方许可</a>
+          </div>
+        </details>
+        <button class="primary" id="newMemory" data-icon="plus" disabled>新增记忆</button>
+      </div>
+    </header>
+    <main class="mp-main" id="memoryWorkspace">
+      <section id="memoryAccess" class="mp-access" aria-label="记忆管理登录" hidden></section>
+      <section id="view-search" class="view">
+        <form id="searchForm" class="search-panel" role="search">
+          <div class="search-copy">
+            <h1><label for="query">搜索记忆</label></h1>
+            <p id="memoryTotals">
+              <span id="stats"></span>
+              <span id="knowledgeScope"></span>
+            </p>
+          </div>
+          <div class="searchline">
+            <span data-icon="search"></span>
+            <input
+              id="query"
+              type="search"
+              autocomplete="off"
+              aria-label="搜索内容"
+              placeholder="搜索关键词，或描述你想回忆的事情…"
+              required
+            />
+            <kbd aria-hidden="true">/</kbd>
+            <button id="searchSubmit" type="submit" class="primary" disabled>搜索</button>
+          </div>
+          <div class="search-controls">
+            <label data-icon="officeCharacters" title="选择记忆归属">
+              <select id="searchOwner" aria-label="记忆归属">
+                <option value="">全部记忆</option>
+              </select>
+            </label>
+            <label data-icon="dimensions" title="选择记忆维度">
+              <select id="searchDimension" aria-label="维度">
+                <option value="">全部维度</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              id="searchOptions"
+              aria-expanded="false"
+              aria-controls="searchFilters"
+              data-icon="officeSetup"
+            >
+              高级筛选
+            </button>
+          </div>
+          <section class="search-options" id="searchFilters" hidden>
+            <div class="sectiontitle">
+              <h2>检索选项</h2>
+              <button type="button" id="resetOptions" class="text-btn">重置选项</button>
+            </div>
+            <div class="filters">
+              <label>
+                向量模型
+                <select id="searchProfile">
+                  <option value="">服务默认</option>
+                </select>
+              </label>
+              <label>
+                索引算法
+                <select id="searchAlgorithm">
+                  <option value="">配置默认</option>
+                  <option value="exact">Exact · 精确检索</option>
+                  <option value="hnsw">HNSW · 可选加速</option>
+                </select>
+              </label>
+              <label>
+                结果重排
+                <select id="searchReranker">
+                  <option value="">关闭</option>
+                </select>
+              </label>
+              <label title="按来源注明的生效区间标记，保留所有历史结果">
+                核对适用日期
+                <input type="date" id="sourceAsOf" />
+              </label>
+              <label>
+                优先日期
+                <input type="date" id="preferDate" />
+              </label>
+              <label>
+                时间依据
+                <select id="preferField">
+                  <option value="createdAt">写入时间</option>
+                  <option value="updatedAt">更新时间</option>
+                </select>
+              </label>
+              <label>
+                来源环境
+                <input id="sourceContext" placeholder="例如：checkout/main" />
+              </label>
+              <label>
+                结果上限
+                <input id="searchLimit" type="number" min="1" max="500" value="10" />
+              </label>
+              <label>
+                涟漪深度
+                <select id="searchDepth">
+                  <option value="0">0 · 仅直接命中</option>
+                  <option value="1">1 · 第一波</option>
+                  <option value="2" selected>2 · 第二波</option>
+                  <option value="3">3 · 第三波</option>
+                  <option value="4">4 · 第四波</option>
+                  <option value="5">5 · 第五波</option>
+                </select>
+              </label>
+              <label>
+                最低得分
+                <input id="searchScore" type="number" min="0" max="1" step=".05" placeholder="自动" />
+              </label>
+              <label class="check">
+                <input id="includeL0" type="checkbox" />
+                包含原始记录 L0
+              </label>
+              <label class="check">
+                <input id="compare" type="checkbox" />
+                对比直接检索
+              </label>
+            </div>
+          </section>
+        </form>
+        <section id="memoryHome" class="home-grid">
+          <section class="panel recent">
+            <div class="sectiontitle">
+              <h2>最近写入</h2>
+              <button id="browseAll" class="text-btn">
+                查看全部
+                <span data-icon="arrow"></span>
+              </button>
+            </div>
+            <div id="recentMemories" aria-live="polite"></div>
+          </section>
+          <aside class="panel distribution">
+            <div class="sectiontitle">
+              <h2>记忆维度</h2>
+              <button id="openGraphPage" class="text-btn" data-icon="graph">查看图谱</button>
+            </div>
+            <div id="dimensionList"></div>
+            <p class="muted" id="dimensionNote">同一条记忆可以属于多个维度。</p>
+          </aside>
+        </section>
+        <section id="recallPanel" hidden>
+          <div class="sectiontitle">
+            <h2>召回结果</h2>
+            <button id="resetSearch" class="text-btn" data-icon="close">结束搜索</button>
+          </div>
+          <p id="searchSummary" class="muted result-summary" role="status"></p>
+          <div class="recall-actions">
+            <label class="check">
+              <input type="checkbox" id="onlyReview" />
+              只看待复核
+            </label>
+            <button id="copySearch" class="smallbtn" disabled>导出请求</button>
+            <span id="assignmentCount"></span>
+            <button type="button" id="assignSelected" disabled>批量添加给角色</button>
+          </div>
+          <p id="assignmentLastResult" role="status" hidden></p>
+          <div id="searchResults" class="cards"></div>
+          <p id="noReview" class="empty" hidden>这批结果里没有待复核的记忆。</p>
+          <details id="searchRaw">
+            <summary>请求与原始响应 JSON</summary>
+            <pre id="searchJson"></pre>
+          </details>
+        </section>
+        <div class="memory-tools">
+          <button class="text-btn" id="openRetrieval" data-icon="screen">模型与计算设备</button>
+          <button class="text-btn" id="openRecallHelp" data-icon="guide">如何检索</button>
+        </div>
+      </section>
+      <section id="view-library" class="view" hidden>
+        <div class="pagehead">
+          <div>
+            <h1>记忆库</h1>
+            <p class="muted">按归属和维度浏览记忆。可勾选多条记录一起整理。</p>
+          </div>
+          <div class="row">
+            <button id="loadLibrary" data-icon="refresh">刷新</button>
+            <button id="openLibraryGraph" data-icon="graph">查看图谱</button>
+          </div>
+        </div>
+        <div class="panel library-filter">
+          <div class="filters">
+            <label>
+              记忆归属
+              <select id="libraryOwner">
+                <option value="">全部记忆</option>
+              </select>
+            </label>
+            <label>
+              维度
+              <select id="libraryDimension"></select>
+            </label>
+          </div>
+          <details class="library-advanced">
+            <summary>更多筛选</summary>
+            <p class="muted">分类用于整理记忆，不决定角色权限。仅在人工整理时选择同一分类中的成员。</p>
+            <div class="filters">
+              <label>
+                分类范围
+                <select id="librarySpace"></select>
+              </label>
+              <label>
+                分类类型
+                <select id="libraryType"></select>
+              </label>
+              <label>
+                层级
+                <select id="libraryLayer">
+                  <option value="">全部层级</option>
+                  <option>L0</option>
+                  <option>L1</option>
+                  <option>L2</option>
+                  <option>L3</option>
+                </select>
+              </label>
+              <label>
+                状态
+                <select id="libraryState">
+                  <option value="true">当前记忆</option>
+                  <option value="false">含已整合来源</option>
+                </select>
+              </label>
+            </div>
+          </details>
+        </div>
 
-<section id="view-auto" class="view" hidden>
-  <div class="pagehead"><div><div class="eyebrow">MEMORY / 自动记忆</div><h1>自动记忆</h1>
-  <p class="muted">提前写好提示，聊天时只匹配已批准的内容。无需配置整理模型。</p></div>
-  <button id="applyAuto" class="primary" disabled>保存设置</button></div>
-  <div class="auto-grid">
-    <section class="panel">
-      <div class="row between"><h2>聊天提醒</h2><span id="autoStatus" class="badge">读取中</span></div>
-      <p class="muted">按聊天身份选择来源。设置对这台服务上的所有接入端生效。</p>
-      <label class="auto-switch"><span>角色私有记忆<small>只匹配当前角色自己的知识</small></span><input id="autoRoles" type="checkbox" role="switch"></label>
-      <label class="auto-switch"><span>办公室共享记忆<small>只匹配角色目前有权访问的办公室</small></span><input id="autoOffices" type="checkbox" role="switch"></label>
-      <label class="auto-switch"><span>个人账户的未绑定聊天<small>可匹配全部归属，包括人类和其他角色的私有知识</small></span><input id="autoHuman" type="checkbox" role="switch"></label>
-      <div class="auto-limits"><label>每轮最多<select id="autoLimit"><option value="1">1 条</option><option value="2">2 条</option><option value="3">3 条</option></select></label>
-      <label>整段提示上限<select id="autoBytes"><option value="384">384 字节</option><option value="768">768 字节</option><option value="1536">1536 字节</option></select></label></div>
-      <p class="muted">含引用和提示头，超出预算的整条跳过。无匹配时不添加内容。</p>
-    </section>
-    <section class="panel">
-      <h2>提示从哪里来</h2>
-      <p>保存记忆时由工作 Agent 撰写，或在记忆详情里手动补充。提示需注明触发场景和原文依据。</p>
-      <div class="row"><button id="autoLibrary">去记忆库</button><button id="autoCurator">授权整理角色</button></div>
-      <p id="autoRoleStatus" class="muted"></p>
-      <label class="auto-switch"><span>允许内置整理助手<small id="autoModelStatus"></small></span><input id="autoModel" type="checkbox" role="switch"></label>
-      <p class="muted">只在整理时按批次确认调用。聊天提醒不会调用生成模型，也不会自动保存对话。</p>
-      <button id="autoDraft">整理一批记忆 ↗</button>
-      <details class="auto-plugin"><summary>接入 OpenCode</summary>
-        <p>远程逐聊天连接请保留身份插件，再将下方文件放到 OpenCode 的 plugins 目录并重启。原生数据库插件已包含提醒功能，无需重复安装。</p>
-        <p>仅当有可用提示时，插件才会把当前问题的文字发送到已配置的 MindPond Memory MCP。支持一个启用的 mindpond_memory 连接，不支持共享身份。</p>
-        <button id="downloadReminder">下载提醒插件</button>
-      </details>
-    </section>
-  </div>
-  <section class="panel auto-review"><div class="row between"><h2>提示审核</h2>
-    <div class="row"><select id="hintFilter" aria-label="提示状态"><option value="pending">待审核</option><option value="approved">已批准</option><option value="stale">原文已变</option></select><button id="hintRefresh">刷新</button></div></div>
-    <p class="muted">只批准有依据、适用条件明确且可发送给该聊天模型的提示。正文修改后自动停用。</p>
-    <div id="hintRows" aria-live="polite"></div><div class="row"><button id="hintPrev" hidden>上一页</button><button id="hintNext" hidden>下一页</button></div>
-  </section>
-</section>
-<section id="view-organize" class="view" hidden><div class="pagehead"><div><div class="eyebrow">CURATION / 记忆整理</div><h1>整理记忆</h1><p class="muted">阅读完整来源，精简重复内容、整合互补细节，或补上遗漏的关联。</p></div><div class="row"><button id="showWork">宿主整理队列</button><button id="showPolicy">主 agent 提示词与规则</button></div></div><div class="panel filters"><label>记忆归属<select id="orgOwner"><option value="user">人类记忆</option></select></label><label>整理空间<select id="orgSpace"></select></label><label>记忆类型<select id="orgType"></select></label><label>选取范围<select id="reviewMode"><option value="incremental">增量 · 新增与变化</option><option value="maintenance">复核 · 优先孤立记忆</option><option value="batch">常规 · 轮换一批</option></select></label><button class="primary" id="claim">领取一批待整理记忆</button><button id="release" disabled>释放当前任务</button><button id="renew" disabled>续期 5 分钟</button></div>
-<p id="reviewHelp" class="muted" aria-live="polite">优先检查新增、变更和未复核的记忆，带上同一范围内的相关旧记录。首次使用时，存量记忆也需要复核。领取不会调用模型。</p><div class="panel" style="margin:16px 0"><h2>整理请求 · 可恢复的整次工作</h2><p class="muted">创建请求会固定本次候选范围。没有 agent 执行时，可由你逐批阅读、编辑和提交；不会自动调用模型。</p><div class="filters"><span class="muted">使用上方选择的记忆归属与分类。</span><label>每批成员<input id="requestBatch" type="number" min="2" max="24" value="4"></label><label>本次候选上限<input id="requestLimit" type="number" min="1" max="500" value="100"></label><button id="startRequest" class="primary">在所选空间创建请求</button><button id="listRequests">刷新请求记录</button></div><div id="requestList" class="cards"></div><div id="requestDetail" hidden><h3 id="requestHeading"></h3><p id="requestProgress" class="source" aria-live="polite"></p><div class="row"><button id="nextRequestBatch">人工领取下一批</button><button id="cancelRequest">取消未提交工作</button><button id="retryRequest" hidden>新建同范围请求</button></div><p class="muted">领取后可复制完整材料给 agent，或在下方人工编辑。已提交变更不会因取消而撤销。</p><details><summary>请求事件与原因</summary><pre id="requestEvents" class="source"></pre></details></div></div>
-<section class="panel" style="margin:16px 0" aria-label="辅助整理">
-<div class="row"><h2>辅助整理</h2><button id="refreshCurator" class="smallbtn">刷新状态</button></div>
-<p class="muted">先领取一批记忆，再选择处理方式。角色和模型只提交方案，由你核对后写入。</p>
-<details><summary>专属整理角色 · <span id="curatorStatus">未加载</span></summary>
-<p class="muted">授权后，该聊天可通过专用工具查阅全部人类、角色和办公室知识，包括未选中的记忆。授权持续 1 小时，换绑失效。仅显示个人账户已绑定的原生聊天，不含分身。</p>
-<div class="filters"><label style="min-width:0;flex:1 1 300px">角色与聊天<select id="curatorPick" style="width:100%"></select></label>
-<button id="curatorGrant" disabled>授权 1 小时</button><button id="curatorRevoke" disabled>撤销授权</button></div>
-<p id="curatorHint" class="muted" aria-live="polite"></p>
-<div class="row"><button id="curatorAssign" disabled>交给整理角色</button><button id="curatorFetch" disabled>取回并预览方案</button></div>
-</details>
-<details><summary>内置整理助手 · <span id="modelStatus">未加载</span></summary>
-<p class="muted" id="modelHint"></p>
-<label class="check"><input id="modelEnabled" type="checkbox" disabled autocomplete="off">允许发送本批完整材料和关联依据（可能包含关联的其他原文及自定义提示词）</label>
-<button id="modelDraft" disabled>生成并预览方案</button>
-<p id="modelUsage" class="muted" aria-live="polite"></p>
-</details></section>
-<div id="jobSummary" class="note">也可以从「记忆库」勾选 2–24 条记忆，精确选择本次整理范围。</div>
-<div id="orgEditor" hidden style="margin-top:18px"><div class="split"><div><h2>01　来源与关联依据</h2><p class="muted">勾选本次操作的成员。未选成员保持原样。</p><div id="orgSources"></div><div id="orgAssociations"></div><button id="copyTask">复制给主 agent 的完整任务</button></div><div class="panel"><h2>02　整理工作区</h2><label>整理方式<select id="opKind"><option value="consolidate">整合 / 去重为一条完整记忆</option><option value="synthesize">形成 / 修订画像，保留所有来源</option><option value="associate">保留两条正文，建立关联</option><option value="add_dimensions">给一条记忆补充维度</option><option value="keep">保持原样，标记已复查</option><option value="defer">暂缓，记录缺少的证据</option></select></label><div id="extraDimensionFields" hidden><p class="muted">选择一条来源，勾选要补充的维度。正文和已有维度保持不变。</p><div class="row" id="extraDimensions"></div></div><div id="consolidateFields"><label>整合后的完整正文<textarea id="orgContent" placeholder="保留对象、条件、数值、版本、否定和例外。相同主题不代表可以合并。"></textarea></label><button id="combineSources" class="smallbtn">将所选原文放入编辑框</button><p class="muted" style="font-size:12px">这里只拼接原文供你编辑，不会自动生成摘要。</p></div><div id="profileFields" hidden><label>目标画像<select id="profileTarget"><option value="">新建画像</option></select></label><label>画像标题<input id="profileTitle" placeholder="例如：作业提交与批改的数据流"></label><label>实际覆盖范围（每行一项）<textarea id="profileCoverage" placeholder="写清审查过的路径和条件，不代表全项目覆盖"></textarea></label><label>未知 / 未审查范围（每行一项）<textarea id="profileUnknowns" placeholder="明确尚未验证的部分"></textarea></label><h3>每个来源支撑什么认识</h3><div id="profileSupports"></div></div><div id="weightField" hidden><label>两条来源的关系<select id="orgRelation"></select></label><label>关联权重<input id="orgWeight" type="number" min="0" max="1" step=".05" value=".9"></label><label>适用场景 / 条件与例外<textarea id="orgContext" placeholder="例如：项目 P 的本地调试与代理访问；更改端口后一起核对。不适用于生产部署。"></textarea></label></div><label>整理说明 / 保留信息与来源对应<textarea id="orgReason" style="min-height:90px" placeholder="整合时说明保留了哪些信息；关联时说明一起回想的具体价值与观察依据。"></textarea></label><div class="modalactions"><button class="primary" id="previewPlan">预览变更</button></div><div id="planPreview" hidden></div><button id="commitPlan" class="primary" hidden style="margin-top:14px">应用已预览的整理计划</button><details><summary>导入主 agent 返回的计划 JSON</summary><textarea id="agentPlan" aria-label="Agent 计划 JSON" placeholder='{"operations":[...]}'></textarea><button id="previewAgent">校验并预览 agent 计划</button></details></div></div></div></section>
+        <div class="between library-toolbar">
+          <div id="librarySummary" class="muted" role="status"></div>
+          <div class="library-modes" role="group" aria-label="显示方式">
+            <button type="button" id="libraryCompact" aria-pressed="true" data-icon="menu">列表</button>
+            <button type="button" id="libraryFull" aria-pressed="false" data-icon="record">正文</button>
+          </div>
+        </div>
+        <div id="libraryResults" class="cards compact-list"></div>
+        <div class="pager">
+          <button id="prevPage">上一页</button>
+          <span id="pageLabel"></span>
+          <button id="nextPage">下一页</button>
+        </div>
+        <div id="selectionBar" class="selection row between" hidden>
+          <span id="selectionCount"></span>
+          <div class="row">
+            <button id="clearSelection">清空选择</button>
+            <button id="assignLibrary">添加给角色</button>
+            <button class="primary" id="organizeSelection">整理所选记忆</button>
+          </div>
+        </div>
+      </section>
 
-<section id="view-work" class="view" hidden><div class="pagehead"><div><div class="eyebrow">COORDINATION / 协作办公室</div><h1>协作办公室</h1><a class="primary" href="./collaboration">打开协作办公室 ↗</a><p class="muted">安排会话分工，查看任务、交付材料和协作过程。下方保留结构化任务的高级入口。</p></div></div><div class="panel filters"><label>域<select id="workDomainKind"><option value="personal">personal</option><option value="session">session</option><option value="team">team</option></select></label><label>域 ID<input id="workDomainId" value="default"></label><label>协作目标<input id="workGoal" placeholder="例如：审查一个固定代码快照"></label><label>团队发布凭据（仅 team）<input id="workTeamAuthorization" type="password" placeholder="由宿主按用户请求签发"></label><button id="createWorkContext" class="primary">新建协作上下文</button><button id="refreshWork">刷新</button></div><div id="workContexts" class="cards"></div><div id="workTasks" class="panel" hidden></div></section>
+      <section id="view-auto" class="view" hidden>
+        <div class="pagehead">
+          <div>
+            <h1>自动记忆</h1>
+            <p class="muted">提前写好提示，聊天时只匹配已批准的内容。无需配置整理模型。</p>
+          </div>
+          <button id="applyAuto" class="primary" disabled>保存设置</button>
+        </div>
+        <div class="auto-grid">
+          <section class="panel">
+            <div class="row between">
+              <h2>聊天提醒</h2>
+              <span id="autoStatus" class="badge">读取中</span>
+            </div>
+            <p class="muted">按聊天身份选择来源。设置对这台服务上的所有接入端生效。</p>
+            <label class="auto-switch">
+              <span>
+                角色私有记忆
+                <small>只匹配当前角色自己的知识</small>
+              </span>
+              <input id="autoRoles" type="checkbox" role="switch" />
+            </label>
+            <label class="auto-switch">
+              <span>
+                办公室共享记忆
+                <small>只匹配角色目前有权访问的办公室</small>
+              </span>
+              <input id="autoOffices" type="checkbox" role="switch" />
+            </label>
+            <label class="auto-switch">
+              <span>
+                个人账户的未绑定聊天
+                <small>可匹配全部归属，包括人类和其他角色的私有知识</small>
+              </span>
+              <input id="autoHuman" type="checkbox" role="switch" />
+            </label>
+            <div class="auto-limits">
+              <label>
+                每轮最多
+                <select id="autoLimit">
+                  <option value="1">1 条</option>
+                  <option value="2">2 条</option>
+                  <option value="3">3 条</option>
+                </select>
+              </label>
+              <label>
+                整段提示上限
+                <select id="autoBytes">
+                  <option value="384">384 字节</option>
+                  <option value="768">768 字节</option>
+                  <option value="1536">1536 字节</option>
+                </select>
+              </label>
+            </div>
+            <p class="muted">含引用和提示头，超出预算的整条跳过。无匹配时不添加内容。</p>
+          </section>
+          <section class="panel">
+            <h2>提示从哪里来</h2>
+            <p>保存记忆时由工作 Agent 撰写，或在记忆详情里手动补充。提示需注明触发场景和原文依据。</p>
+            <div class="row">
+              <button id="autoLibrary">去记忆库</button>
+              <button id="autoCurator">授权整理角色</button>
+            </div>
+            <p id="autoRoleStatus" class="muted"></p>
+            <label class="auto-switch">
+              <span>
+                允许内置整理助手
+                <small id="autoModelStatus"></small>
+              </span>
+              <input id="autoModel" type="checkbox" role="switch" />
+            </label>
+            <p class="muted">只在整理时按批次确认调用。聊天提醒不会调用生成模型，也不会自动保存对话。</p>
+            <button id="autoDraft">整理一批记忆 ↗</button>
+            <details class="auto-plugin">
+              <summary>接入 OpenCode</summary>
+              <p>
+                远程逐聊天连接请保留身份插件，再将下方文件放到 OpenCode 的 plugins
+                目录并重启。原生数据库插件已包含提醒功能，无需重复安装。
+              </p>
+              <p>普通聊天只在有可用提示时发送当前问题。远程插件需要唯一启用的 mindpond_memory 逐聊天连接。</p>
+              <p>
+                显式交办与记忆提示开关独立。以
+                <code>#交办</code>
+                加空格开头的单条纯文本会将目标发给 MindPond，登记到当前绑定角色。可用
+                <code>#交办[review-01] 目标</code>
+                指定重试编号，编号限英文、数字和 . _ : -。
+              </p>
+              <button id="downloadReminder">下载提醒插件</button>
+            </details>
+          </section>
+        </div>
+        <section class="panel auto-review">
+          <div class="row between">
+            <h2>提示审核</h2>
+            <div class="row">
+              <select id="hintFilter" aria-label="提示状态">
+                <option value="pending">待审核</option>
+                <option value="approved">已批准</option>
+                <option value="stale">原文已变</option>
+              </select>
+              <button id="hintRefresh">刷新</button>
+            </div>
+          </div>
+          <p class="muted">只批准有依据、适用条件明确且可发送给该聊天模型的提示。正文修改后自动停用。</p>
+          <div id="hintRows" aria-live="polite"></div>
+          <div class="row">
+            <button id="hintPrev" hidden>上一页</button>
+            <button id="hintNext" hidden>下一页</button>
+          </div>
+        </section>
+      </section>
+      <section id="view-organize" class="view" hidden>
+        <div class="pagehead">
+          <div>
+            <h1>整理记忆</h1>
+            <p class="muted">阅读完整来源，精简重复内容、整合互补细节，或补上遗漏的关联。</p>
+          </div>
+          <div class="row">
+            <button id="showPolicy" data-icon="guide">整理规则</button>
+          </div>
+        </div>
+        <div class="panel filters">
+          <label>
+            记忆归属
+            <select id="orgOwner">
+              <option value="user">人类记忆</option>
+            </select>
+          </label>
+          <label>
+            整理空间
+            <select id="orgSpace"></select>
+          </label>
+          <label>
+            记忆类型
+            <select id="orgType"></select>
+          </label>
+          <label>
+            选取范围
+            <select id="reviewMode">
+              <option value="incremental">增量 · 新增与变化</option>
+              <option value="maintenance">复核 · 优先孤立记忆</option>
+              <option value="batch">常规 · 轮换一批</option>
+            </select>
+          </label>
+          <button class="primary" id="claim">领取一批</button>
+          <button id="showWork">宿主队列</button>
+          <button id="seeAssist" aria-controls="organizeAssist">辅助整理</button>
+          <button id="release" disabled>释放任务</button>
+          <button id="renew" disabled>续期 5 分钟</button>
+        </div>
+        <p id="reviewHelp" class="muted" aria-live="polite">
+          优先检查新增、变更和未复核的记忆，带上同一范围内的相关旧记录。首次使用时，存量记忆也需要复核。领取不会调用模型。
+        </p>
+        <div id="jobSummary" class="note">也可以从「记忆库」勾选 2–24 条记忆，精确选择本次整理范围。</div>
+        <div id="orgEditor" hidden>
+          <div class="split">
+            <div>
+              <h2>01　来源与关联依据</h2>
+              <p class="muted">勾选本次操作的成员。未选成员保持原样。</p>
+              <div id="orgSources"></div>
+              <div id="orgAssociations"></div>
+              <button id="copyTask">复制给主 agent 的完整任务</button>
+            </div>
+            <div class="panel">
+              <h2>02　整理工作区</h2>
+              <label>
+                整理方式
+                <select id="opKind">
+                  <option value="consolidate">整合 / 去重为一条完整记忆</option>
+                  <option value="synthesize">形成 / 修订画像，保留所有来源</option>
+                  <option value="associate">保留两条正文，建立关联</option>
+                  <option value="add_dimensions">给一条记忆补充维度</option>
+                  <option value="keep">保持原样，标记已复查</option>
+                  <option value="defer">暂缓，记录缺少的证据</option>
+                </select>
+              </label>
+              <div id="extraDimensionFields" hidden>
+                <p class="muted">选择一条来源，勾选要补充的维度。正文和已有维度保持不变。</p>
+                <div class="row" id="extraDimensions"></div>
+              </div>
+              <div id="consolidateFields">
+                <label>
+                  整合后的完整正文
+                  <textarea
+                    id="orgContent"
+                    placeholder="保留对象、条件、数值、版本、否定和例外。相同主题不代表可以合并。"
+                  ></textarea>
+                </label>
+                <button id="combineSources" class="smallbtn">将所选原文放入编辑框</button>
+                <p class="muted" style="font-size: 12px">这里只拼接原文供你编辑，不会自动生成摘要。</p>
+              </div>
+              <div id="profileFields" hidden>
+                <label>
+                  目标画像
+                  <select id="profileTarget">
+                    <option value="">新建画像</option>
+                  </select>
+                </label>
+                <label>
+                  画像标题
+                  <input id="profileTitle" placeholder="例如：作业提交与批改的数据流" />
+                </label>
+                <label>
+                  实际覆盖范围（每行一项）
+                  <textarea id="profileCoverage" placeholder="写清审查过的路径和条件，不代表全项目覆盖"></textarea>
+                </label>
+                <label>
+                  未知 / 未审查范围（每行一项）
+                  <textarea id="profileUnknowns" placeholder="明确尚未验证的部分"></textarea>
+                </label>
+                <h3>每个来源支撑什么认识</h3>
+                <div id="profileSupports"></div>
+              </div>
+              <div id="weightField" hidden>
+                <label>
+                  两条来源的关系
+                  <select id="orgRelation"></select>
+                </label>
+                <label>
+                  关联权重
+                  <input id="orgWeight" type="number" min="0" max="1" step=".05" value=".9" />
+                </label>
+                <label>
+                  适用场景 / 条件与例外
+                  <textarea
+                    id="orgContext"
+                    placeholder="例如：项目 P 的本地调试与代理访问；更改端口后一起核对。不适用于生产部署。"
+                  ></textarea>
+                </label>
+              </div>
+              <label>
+                整理说明 / 保留信息与来源对应
+                <textarea
+                  id="orgReason"
+                  style="min-height: 90px"
+                  placeholder="整合时说明保留了哪些信息；关联时说明一起回想的具体价值与观察依据。"
+                ></textarea>
+              </label>
+              <div class="modalactions"><button class="primary" id="previewPlan">预览变更</button></div>
+              <div id="planPreview" hidden></div>
+              <button id="commitPlan" class="primary" hidden>应用已预览的整理计划</button>
+              <details>
+                <summary>导入主 agent 返回的计划 JSON</summary>
+                <textarea id="agentPlan" aria-label="Agent 计划 JSON" placeholder='{"operations":[...]}'></textarea>
+                <button id="previewAgent">校验并预览 agent 计划</button>
+              </details>
+            </div>
+          </div>
+        </div>
+        <details class="panel org-batch">
+          <summary>分批整理 · 创建或继续整次请求</summary>
+          <p class="muted">
+            创建请求会固定本次候选范围。没有 agent 执行时，可由你逐批阅读、编辑和提交；不会自动调用模型。
+          </p>
+          <div class="filters">
+            <span class="muted">使用上方选择的记忆归属与分类。</span>
+            <label>
+              每批成员
+              <input id="requestBatch" type="number" min="2" max="24" value="4" />
+            </label>
+            <label>
+              本次候选上限
+              <input id="requestLimit" type="number" min="1" max="500" value="100" />
+            </label>
+            <button id="startRequest" class="primary">在所选空间创建请求</button>
+            <button id="listRequests">刷新请求记录</button>
+          </div>
+          <div id="requestList" class="cards"></div>
+          <div id="requestDetail" hidden>
+            <h3 id="requestHeading"></h3>
+            <p id="requestProgress" class="source" aria-live="polite"></p>
+            <div class="row">
+              <button id="nextRequestBatch">人工领取下一批</button>
+              <button id="cancelRequest">取消未提交工作</button>
+              <button id="retryRequest" hidden>新建同范围请求</button>
+            </div>
+            <p class="muted">领取后可复制完整材料给 agent，或在整理工作区人工编辑。已提交变更不会因取消而撤销。</p>
+            <details>
+              <summary>请求事件与原因</summary>
+              <pre id="requestEvents" class="source"></pre>
+            </details>
+          </div>
+        </details>
+        <section class="panel" id="organizeAssist" aria-label="辅助整理">
+          <div class="row">
+            <h2>辅助整理</h2>
+            <button id="refreshCurator" class="smallbtn">刷新状态</button>
+          </div>
+          <p class="muted">先领取一批记忆，再选择处理方式。角色和模型只提交方案，由你核对后写入。</p>
+          <details>
+            <summary>
+              专属整理角色 ·
+              <span id="curatorStatus">未加载</span>
+            </summary>
+            <p class="muted">
+              授权后，该聊天可通过专用工具查阅全部人类、角色和办公室知识，包括未选中的记忆。授权持续 1
+              小时，换绑失效。仅显示个人账户已绑定的原生聊天，不含分身。
+            </p>
+            <div class="filters">
+              <label style="min-width: 0; flex: 1 1 300px">
+                角色与聊天
+                <select id="curatorPick"></select>
+              </label>
+              <button id="curatorGrant" disabled>授权 1 小时</button>
+              <button id="curatorRevoke" disabled>撤销授权</button>
+            </div>
+            <p id="curatorHint" class="muted" aria-live="polite"></p>
+            <div class="row">
+              <button id="curatorAssign" disabled>交给整理角色</button>
+              <button id="curatorFetch" disabled>取回并预览方案</button>
+            </div>
+          </details>
+          <details>
+            <summary>
+              内置整理助手 ·
+              <span id="modelStatus">未加载</span>
+            </summary>
+            <p class="muted" id="modelHint"></p>
+            <label class="check">
+              <input id="modelEnabled" type="checkbox" disabled autocomplete="off" />
+              允许发送本批完整材料和关联依据（可能包含关联的其他原文及自定义提示词）
+            </label>
+            <button id="modelDraft" disabled>生成并预览方案</button>
+            <p id="modelUsage" class="muted" aria-live="polite"></p>
+          </details>
+        </section>
+      </section>
 
-<section id="view-log" class="view" hidden><div class="pagehead"><div><div class="eyebrow">HISTORY / ACTION LOG</div><h1>操作日志</h1><p class="muted">查看写入、编辑、关联和整理的持久操作记录。</p></div><button id="refreshLog">刷新日志</button></div><div class="panel filters"><label>操作类型<select id="logAction"><option value="">全部操作</option></select></label><label>记忆 / 成员 ID<input id="logNode" placeholder="按记忆标识追踪操作"></label><button id="filterLog">筛选</button></div><div id="logResults" class="panel"></div><button id="moreLog" hidden>加载更早记录</button></section>
-<section id="view-dimensions" class="view" hidden><div class="pagehead"><div><div class="eyebrow">CLASSIFICATION / 用户定义</div><h1>维度与提示词</h1><p class="muted">由你定义记忆的分类方式。名称、含义和使用规则会传给 agent；不会自动重分类已有记忆。</p></div><button id="reloadDimensions">重新读取</button></div><form id="dimensionForm" class="panel"><label>通用分类提示词<textarea id="dimensionPrompt" rows="4" maxlength="20000" placeholder="所有维度共同遵循的分类规则"></textarea></label><div class="row"><label>默认维度<select id="dimensionDefault"></select></label><span id="dimensionRevision" class="muted"></span></div><div id="dimensionDefinitions" class="dimension-definitions"></div><div class="modalactions"><button type="button" id="addDimension">添加维度</button><button type="submit" class="primary">保存配置与提示词</button></div><p class="muted">ID 是稳定身份，可使用中英文、数字、点、下划线、冒号或连字符。已有记忆使用的 ID 请停用而非删除。event 保留给原始证据。配置修改需要管理凭据，agent 只有读取能力。</p></form></section></main></div>
+      <section id="view-work" class="view" hidden>
+        <div class="pagehead">
+          <div>
+            <h1>协作上下文</h1>
+            <p class="muted">按个人、会话或团队记录目标与待办。给办公室里的角色派任务，请使用办公室的任务页。</p>
+          </div>
+          <a class="mp-button" href="./collaboration#officeRooms" data-icon="officeRooms">打开办公室</a>
+        </div>
+        <form class="panel filters" id="workScope">
+          <label>
+            协作范围
+            <select id="workDomainKind">
+              <option value="personal">个人</option>
+              <option value="session">会话</option>
+              <option value="team">团队</option>
+            </select>
+          </label>
+          <label>范围 ID<input id="workDomainId" value="default" required /></label>
+          <button id="refreshWork" data-icon="refresh" type="submit">读取列表</button>
+        </form>
+        <div class="work-layout">
+          <div class="work-list">
+            <form class="panel" id="workCreate">
+              <label>协作目标<input id="workGoal" placeholder="例如，核对上线前的检查清单" required /></label>
+              <label id="teamPermission" hidden>团队发布凭据<input id="workTeamAuthorization" type="password" autocomplete="off" placeholder="由宿主按用户请求签发" /></label>
+              <button id="createWorkContext" class="primary" data-icon="plus" type="submit">新建协作上下文</button>
+            </form>
+            <div id="workContexts" class="cards"></div>
+          </div>
+          <div class="panel" id="workTasks">
+            <div class="empty"><strong>待办和验收条件</strong><span>选择一个协作目标，在这里添加和跟进待办。</span></div>
+          </div>
+        </div>
+      </section>
 
-<dialog id="assignmentDialog" aria-labelledby="assignmentTitle"><div class="modalhead"><h2 id="assignmentTitle">添加记忆给角色</h2><button data-close="assignmentDialog">关闭</button></div><div class="modalbody"><p>所选知识将创建独立副本，保留来源与版本。角色可以修改副本；原记忆不受影响。已有副本不会被覆盖。</p><p id="assignmentNote"></p><ul id="assignmentPreview"></ul><label>接收角色<select id="assignmentRole" required><option value="">请选择角色</option></select></label><p id="assignmentError" role="alert" hidden></p><button id="confirmAssignment" class="primary" disabled>确认添加副本</button></div></dialog>
-<dialog id="roleConnectionDialog" aria-labelledby="roleConnectionTitle"><div class="modalhead"><h2 id="roleConnectionTitle">角色专用连接</h2><button data-close="roleConnectionDialog">关闭</button></div><div class="modalbody"><p>配置固定到一个角色，包含 Office 与 Memory 两个连接。通常使用<a href="./collaboration#officeSetup">办公室的连接设置</a>即可。</p><label>连接角色<select id="roleConnectionRole"><option value="">请选择角色</option></select></label><p id="roleConnectionStatus" role="status"></p><p id="roleConnectionAddress" class="muted"></p><label id="roleRotationLabel" class="check" hidden><input id="roleRotationConfirm" type="checkbox">我确认替换此角色的专用配置；当前专用配置将立即失效。</label><button id="downloadRoleMemory" class="primary" disabled>生成并下载角色配置</button><p id="roleConnectionResult" role="status" hidden></p><p class="muted">配置按角色当前宿主生成，包含凭据，只放入该角色专用的宿主设置。OpenCode 需安装“宿主连接”提供的会话插件。切换聊天或宿主请先在办公室确认，再重新生成专用配置；常规宿主配置不需要重新签发。</p></div></dialog>
-<dialog id="profileDialog"><div class="modalhead"><h2 id="profileHeading">画像与依据</h2><button data-close="profileDialog">关闭</button></div><div class="modalbody" id="profileBody"></div></dialog>
-<dialog id="workDialog"><div class="modalhead"><h2>宿主整理队列</h2><button data-close="workDialog">关闭</button></div><div class="modalbody"><p class="muted">队列记录来自宿主检查点。MindPond 不会自行调用 LLM；宿主领取后完成整理。</p><div id="workBody"></div></div></dialog>
+      <section id="view-log" class="view" hidden>
+        <div class="pagehead">
+          <div>
+            <h1>操作日志</h1>
+            <p class="muted">查看写入、编辑、关联和整理的持久操作记录。</p>
+          </div>
+          <button id="refreshLog">刷新日志</button>
+        </div>
+        <form id="logFilter" class="panel filters">
+          <label>
+            操作类型
+            <select id="logAction">
+              <option value="">全部操作</option>
+            </select>
+          </label>
+          <label>
+            记忆 / 成员 ID
+            <input id="logNode" placeholder="按记忆标识追踪操作" />
+          </label>
+          <button id="filterLog" class="primary" type="submit" data-icon="search">筛选</button>
+          <button id="resetLog" type="button">清空筛选</button>
+        </form>
+        <div id="logResults" class="panel"></div>
+        <button id="moreLog" hidden>加载更早记录</button>
+      </section>
+      <section id="view-dimensions" class="view" hidden>
+        <div class="pagehead">
+          <div>
+            <h1>维度与提示词</h1>
+            <p class="muted">每条记忆可以有多个维度。点开一行修改定义和提示词，已有记忆保留原分类。</p>
+          </div>
+          <button id="reloadDimensions">重新读取</button>
+        </div>
+        <form id="dimensionForm" class="panel">
+          <label>
+            通用分类提示词
+            <textarea
+              id="dimensionPrompt"
+              rows="4"
+              maxlength="20000"
+              placeholder="所有维度共同遵循的分类规则"
+            ></textarea>
+          </label>
+          <div class="row">
+            <label>
+              默认维度
+              <select id="dimensionDefault"></select>
+            </label>
+            <span id="dimensionRevision" class="muted"></span>
+          </div>
+          <div id="dimensionDefinitions" class="dimension-definitions"></div>
+          <div class="modalactions">
+            <button type="button" id="addDimension" data-icon="plus">添加维度</button>
+            <button type="submit" class="primary">保存配置与提示词</button>
+          </div>
+          <p class="muted">
+            ID 是稳定身份，可使用中英文、数字、点、下划线、冒号或连字符。已有记忆使用的 ID 请停用而非删除。event
+            保留给原始证据。配置修改需要管理凭据，agent 只有读取能力。
+          </p>
+        </form>
+      </section>
+    </main>
+    <dialog id="retrievalDialog" aria-labelledby="retrievalTitle">
+      <div class="modalhead">
+        <h2 id="retrievalTitle">模型与计算设备</h2>
+        <button data-close="retrievalDialog">关闭</button>
+      </div>
+      <div class="modalbody">
+        <p class="muted">
+          模型由管理员安装并配置。新索引完整后才能启用；原文与基础索引保留，可随时切回。缺少加速插件时使用精确检索。
+        </p>
+        <div class="row">
+          <button type="button" id="refreshRetrieval">刷新状态</button>
+          <button type="button" id="probeDevices">查看本机设备</button>
+        </div>
+        <p id="retrievalStatus" class="muted" aria-live="polite"></p>
+        <div id="retrievalProfiles" class="cards"></div>
+        <pre id="retrievalDevices" hidden></pre>
+      </div>
+    </dialog>
+    <dialog id="recallHelp" aria-labelledby="recallHelpTitle">
+      <div class="modalhead">
+        <h2 id="recallHelpTitle">如何检索</h2>
+        <button data-close="recallHelp">关闭</button>
+      </div>
+      <div class="modalbody">
+        <p>写下关键词、问题或当时的情境。比如“上次离线部署怎样回退？”</p>
+        <p>先选择记忆归属，再按需限定维度。人类管理可以查阅所有记忆，选中一个角色时只检索它的私有记忆。</p>
+        <p>直接命中来自本次查询。关联结果沿记忆间的连接找到，展开「检索依据与详情」可以核对来源和适用条件。</p>
+        <div id="searchInsights" class="row"></div>
+        <p>使用高级筛选可调整关联深度、来源日期和排序。勾选搜索结果后可以把独立副本分配给角色。</p>
+      </div>
+    </dialog>
+    <dialog id="assignmentDialog" aria-labelledby="assignmentTitle">
+      <div class="modalhead">
+        <h2 id="assignmentTitle">添加记忆给角色</h2>
+        <button data-close="assignmentDialog">关闭</button>
+      </div>
+      <div class="modalbody">
+        <p>所选知识将创建独立副本，保留来源与版本。角色可独立修改副本，原记忆不受影响。已有副本不会被覆盖。</p>
+        <p id="assignmentNote"></p>
+        <ul id="assignmentPreview"></ul>
+        <label>
+          接收角色
+          <select id="assignmentRole" required>
+            <option value="">请选择角色</option>
+          </select>
+        </label>
+        <p id="assignmentError" role="alert" hidden></p>
+        <button id="confirmAssignment" class="primary" disabled>确认添加副本</button>
+      </div>
+    </dialog>
+    <dialog id="roleConnectionDialog" aria-labelledby="roleConnectionTitle">
+      <div class="modalhead">
+        <h2 id="roleConnectionTitle">角色专用连接</h2>
+        <button data-close="roleConnectionDialog">关闭</button>
+      </div>
+      <div class="modalbody">
+        <p>
+          配置固定到一个角色，包含 Office 与 Memory 两个连接。通常使用
+          <a href="./collaboration#officeSetup">办公室的连接设置</a>
+          即可。
+        </p>
+        <label>
+          连接角色
+          <select id="roleConnectionRole">
+            <option value="">请选择角色</option>
+          </select>
+        </label>
+        <p id="roleConnectionStatus" role="status"></p>
+        <p id="roleConnectionAddress" class="muted"></p>
+        <label id="roleRotationLabel" class="check" hidden>
+          <input id="roleRotationConfirm" type="checkbox" />
+          我确认替换此角色的专用配置；当前专用配置将立即失效。
+        </label>
+        <button id="downloadRoleMemory" class="primary" disabled>生成并下载角色配置</button>
+        <p id="roleConnectionResult" role="status" hidden></p>
+        <p class="muted">
+          配置按角色当前宿主生成，包含凭据，只放入该角色专用的宿主设置。OpenCode
+          需安装“宿主连接”提供的会话插件。切换聊天或宿主请先在办公室确认，再重新生成专用配置；常规宿主配置不需要重新签发。
+        </p>
+      </div>
+    </dialog>
+    <dialog id="profileDialog">
+      <div class="modalhead">
+        <h2 id="profileHeading">画像与依据</h2>
+        <button data-close="profileDialog">关闭</button>
+      </div>
+      <div class="modalbody" id="profileBody"></div>
+    </dialog>
+    <dialog id="workDialog">
+      <div class="modalhead">
+        <h2>宿主整理队列</h2>
+        <button data-close="workDialog">关闭</button>
+      </div>
+      <div class="modalbody">
+        <p class="muted">队列记录来自宿主检查点。MindPond 不会自行调用 LLM；宿主领取后完成整理。</p>
+        <div id="workBody"></div>
+      </div>
+    </dialog>
 
-<dialog id="memoryDialog"><div class="modalhead"><h2 id="memoryTitle">记忆详情</h2><button data-close="memoryDialog" aria-label="关闭记忆详情">关闭</button></div><div class="modalbody"><div id="memoryScope" class="note"></div><div class="row" id="memoryOwnerActions"></div><label id="memoryOwnerField">保存到<select id="memoryNewOwner"></select></label><div id="officeMemoryPolicy" class="panel" hidden><p id="officeMemoryPolicyStatus"></p><button id="toggleOfficeMemoryPolicy" type="button"></button><p class="muted">只读限制所有角色的修改与删除。人类管理员始终可以编辑；复制不会解除原条目的限制。</p></div><form id="memoryForm"><details class="memory-classification"><summary>知识维度与分类（可选调整）</summary><fieldset class="dimension-picker"><legend>知识维度 · 可多选</legend><div id="memoryDimensionChoices" class="dimension-choices"></div><details><summary>查看 / 输入维度 ID</summary><label>已选维度（逗号分隔）<input id="memoryDimensions" placeholder="填写已配置维度 ID"></label></details></fieldset></details><label>完整正文<textarea id="memoryContent" required></textarea></label><div class="row"><label>重要度<input id="memoryImportance" type="number" min="1" max="10" value="5" required></label><label style="flex:1">标签（逗号分隔）<input id="memoryTags"></label></div><details class="hint-editor" id="hintEditor"><summary>添加检索摘要或聊天提醒</summary>
-<p class="muted">检索摘要供主动搜索使用。聊天提醒需在「自动记忆」中另行批准。修改检索入口后需重新审核提醒。</p>
-<label>触发场景<input id="hintTrigger" maxlength="240" placeholder="例如：离线升级时出现 TS2769"></label>
-<label>原文依据<input id="hintBasis" maxlength="1000" placeholder="从上方正文复制能证明提示内容的一句话"></label>
-<label>检索摘要<textarea id="recallSummary" maxlength="1600" rows="3" placeholder="保留关键事实、日期、数值和例外。原文可随时展开。"></textarea></label>
-<label>聊天提示<input id="hintText" maxlength="160" placeholder="写清适用条件和值得提醒的事实，最多 160 字符"></label>
-<label>适用范围<select id="hintPlacement"></select></label>
-</details><details><summary>检索入口（最多 6 个）</summary><p class="muted">每项包含 text、正文原文 basis、spaceId、memoryType，可选摘要 summary（最多 1600 字符）和聊天提示 hint。带摘要的入口可加 details 数组，每项填写主题 topic 和逐字摘自正文的 basis，最多 32 项。正文修改后须复核入口。</p><p id="anchorStatus" class="note"></p><textarea id="memoryAnchors" aria-label="检索锚点 JSON"></textarea><label class="check"><input type="checkbox" id="reviewAnchors">已核对所有入口的依据与适用条件，确认替换</label></details><details><summary>结构化来源 / 版本引用</summary><p class="muted">由实际查看过的文件、版本和内容指纹填写。改变来源后，相关画像需要重新整理。可选日期用 YYYY-MM-DD 填写。observedAt 表示观察日，effectiveFrom 为生效日，effectiveUntil 为失效日（不含当天），lastVerifiedAt 为最近核实日。未知可省略。</p><textarea id="memorySources" aria-label="结构化来源 JSON" placeholder="[]"></textarea></details><label id="memoryEditReasonField" hidden>本次修改原因<textarea id="memoryEditReason" placeholder="依据哪份来源、为何修改；保留适用条件与例外"></textarea></label><div class="modalactions"><button type="submit" class="primary">保存记忆</button><button type="button" id="nodeLog">查看操作记录</button><button type="button" id="nodeHistory">编辑历史 / 撤销</button></div></form><label id="editTeamGrant" hidden>团队编辑 / 删除凭据<input id="memoryTeamAuthorization" type="password"></label><div id="memoryHistory" hidden></div><div id="memoryRelations"></div><details id="deleteArea"><summary class="danger">删除记忆本体</summary><p class="warning">永久删除所有空间中的该记忆、关联和编辑历史；此操作不可撤销。整合去重请使用「人工整理」。</p><label class="check"><input id="deleteConfirm" type="checkbox">我确认要删除此记忆的所有空间成员</label><button id="deleteMemory" class="danger" disabled>删除所有空间中的此记忆</button></details></div></dialog>
-<dialog id="policyDialog"><div class="modalhead"><h2>主 agent 执行规则</h2><button data-close="policyDialog">关闭</button></div><div class="modalbody"><p class="note">MindPond 提供规则、快照、校验和提交。LLM 与密钥由主 agent 提供。人工整理直接使用相同的接口。</p><pre id="policyText"></pre><button id="copyPolicy">复制规则</button></div></dialog><div id="notice" role="status" aria-live="polite" hidden></div><a class="license-link" href="/licenses/third-party.txt" target="_blank" rel="noopener">第三方许可</a></body></html>
+    <dialog id="memoryConfirm" aria-labelledby="memoryConfirmTitle" aria-describedby="memoryConfirmText">
+      <form method="dialog">
+        <h2 id="memoryConfirmTitle"></h2>
+        <p id="memoryConfirmText"></p>
+        <div class="row">
+          <button value="cancel" autofocus>取消</button>
+          <button value="confirm">确认</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="memoryDialog" aria-labelledby="memoryTitle">
+      <div class="modalhead">
+        <h2 id="memoryTitle">记忆详情</h2>
+        <button data-close="memoryDialog" aria-label="关闭记忆详情">关闭</button>
+      </div>
+      <div class="modalbody">
+        <div id="memoryScope" class="muted"></div>
+        <nav class="editor-tabs" aria-label="记忆详情" id="memoryTabs">
+          <button data-editor-tab="read" aria-pressed="true">阅读</button>
+          <button data-editor-tab="edit">编辑</button>
+          <button data-editor-tab="relations">关联</button>
+          <button data-editor-tab="history">版本与管理</button>
+        </nav>
+        <div id="readingPane" data-editor-panel="read"></div>
+        <div class="row" data-editor-panel="read" id="memoryOwnerActions"></div>
+        <label id="memoryOwnerField">
+          保存到
+          <select id="memoryNewOwner"></select>
+        </label>
+        <div id="officeMemoryPolicy" class="panel" hidden>
+          <p id="officeMemoryPolicyStatus"></p>
+          <button id="toggleOfficeMemoryPolicy" type="button"></button>
+          <p class="muted">只读限制所有角色的修改与删除。人类管理员始终可以编辑；复制不会解除原条目的限制。</p>
+        </div>
+        <form id="memoryForm" data-editor-panel="edit">
+          <details class="memory-classification">
+            <summary>知识维度与分类（可选调整）</summary>
+            <fieldset class="dimension-picker">
+              <legend>知识维度 · 可多选</legend>
+              <div id="memoryDimensionChoices" class="dimension-choices"></div>
+              <details>
+                <summary>查看 / 输入维度 ID</summary>
+                <label>
+                  已选维度（逗号分隔）
+                  <input id="memoryDimensions" placeholder="填写已配置维度 ID" />
+                </label>
+              </details>
+            </fieldset>
+          </details>
+          <section id="memoryConflict" class="warning" role="alert" hidden>
+            <strong>这条记忆已有更新，本次修改未保存。</strong>
+            <p>草稿还在下方。请保留需要的内容，再载入最新版本核对。</p>
+            <div class="row">
+              <button type="button" id="copyMemoryDraft">复制草稿正文</button>
+              <button type="button" id="refreshMemoryEditor">载入最新版本</button>
+            </div>
+          </section>
+          <label>
+            完整正文
+            <textarea
+              id="memoryContent"
+              placeholder="写下原始经验、事实和适用条件，支持 Markdown。"
+              required
+            ></textarea>
+          </label>
+          <label id="memoryEditReasonField" hidden>
+            修改原因（必填）
+            <textarea id="memoryEditReason" placeholder="为什么修改？写明依据、条件和例外。"></textarea>
+          </label>
+          <div class="row">
+            <label>
+              重要度
+              <input id="memoryImportance" type="number" min="1" max="10" value="5" required />
+            </label>
+            <label style="flex: 1">
+              标签（逗号分隔）
+              <input id="memoryTags" />
+            </label>
+          </div>
+          <details class="hint-editor" id="hintEditor">
+            <summary>添加检索摘要或聊天提醒</summary>
+            <p class="muted">
+              检索摘要供主动搜索使用。聊天提醒需在「自动记忆」中另行批准。修改检索入口后需重新审核提醒。
+            </p>
+            <label>
+              触发场景
+              <input id="hintTrigger" maxlength="240" placeholder="例如：离线升级时出现 TS2769" />
+            </label>
+            <label>
+              原文依据
+              <input id="hintBasis" maxlength="1000" placeholder="从上方正文复制能证明提示内容的一句话" />
+            </label>
+            <label>
+              检索摘要
+              <textarea
+                id="recallSummary"
+                maxlength="1600"
+                rows="3"
+                placeholder="保留关键事实、日期、数值和例外。原文可随时展开。"
+              ></textarea>
+            </label>
+            <label>
+              聊天提示
+              <input id="hintText" maxlength="160" placeholder="写清适用条件和值得提醒的事实，最多 160 字符" />
+            </label>
+            <label>
+              适用范围
+              <select id="hintPlacement"></select>
+            </label>
+          </details>
+          <details>
+            <summary>检索入口（最多 6 个）</summary>
+            <p class="muted">
+              每项包含 text、正文原文 basis、spaceId、memoryType，可选摘要 summary（最多 1600 字符）和聊天提示
+              hint。带摘要的入口可加 details 数组，每项填写主题 topic 和逐字摘自正文的 basis，最多 32
+              项。正文修改后须复核入口。
+            </p>
+            <p id="anchorStatus" class="note"></p>
+            <textarea id="memoryAnchors" aria-label="检索锚点 JSON"></textarea>
+            <label class="check">
+              <input type="checkbox" id="reviewAnchors" />
+              已核对所有入口的依据与适用条件，确认替换
+            </label>
+          </details>
+          <details>
+            <summary>结构化来源 / 版本引用</summary>
+            <p class="muted">
+              由实际查看过的文件、版本和内容指纹填写。改变来源后，相关画像需要重新整理。可选日期用 YYYY-MM-DD
+              填写。observedAt 表示观察日，effectiveFrom 为生效日，effectiveUntil 为失效日（不含当天），lastVerifiedAt
+              为最近核实日。未知可省略。
+            </p>
+            <textarea id="memorySources" aria-label="结构化来源 JSON" placeholder="[]"></textarea>
+          </details>
+          <div class="modalactions">
+            <button type="submit" class="primary">保存记忆</button>
+          </div>
+        </form>
+        <label id="editTeamGrant" hidden>
+          团队编辑 / 删除凭据
+          <input id="memoryTeamAuthorization" type="password" />
+        </label>
+        <div id="memoryRelations" data-editor-panel="relations"></div>
+        <div data-editor-panel="history">
+          <div class="row">
+            <button type="button" id="nodeHistory">编辑历史 / 撤销</button>
+            <button type="button" id="nodeLog">查看操作记录</button>
+          </div>
+          <div id="memoryHistory" hidden></div>
+          <details id="deleteArea" class="danger-zone">
+            <summary class="danger">删除记忆本体</summary>
+            <p class="warning">
+              永久删除所有空间中的该记忆、关联和编辑历史；此操作不可撤销。整合去重请使用「整理记忆」。
+            </p>
+            <label class="check">
+              <input id="deleteConfirm" type="checkbox" />
+              我确认要删除此记忆的所有空间成员
+            </label>
+            <button id="deleteMemory" class="danger" disabled>删除所有空间中的此记忆</button>
+          </details>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="policyDialog">
+      <div class="modalhead">
+        <h2>记忆整理规则</h2>
+        <button data-close="policyDialog">关闭</button>
+      </div>
+      <div class="modalbody">
+        <p>无论自己整理还是交给 Agent，先核对完整来源，再预览变更。</p>
+        <ol class="policy-steps">
+          <li><strong>选定范围</strong><p>选择归属、空间和记忆类型。领取一批会暂时锁定任务，无需调用模型。</p></li>
+          <li><strong>整理内容</strong><p>核对版本、数值、限制和例外。可以保留原文、补充关联，或整合互补的内容。</p></li>
+          <li><strong>检查后提交</strong><p>预览将替换的条目和关联的变化，确认无误再提交。暂时不处理时可以释放任务。</p></li>
+        </ol>
+        <details>
+          <summary>查看给 Agent 的完整规则</summary>
+          <pre id="policyText"></pre>
+        </details>
+        <button class="primary" data-icon="copy" id="copyPolicy">复制完整规则</button>
+      </div>
+    </dialog>
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>

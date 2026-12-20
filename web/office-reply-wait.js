@@ -140,7 +140,7 @@
   masterLabel.append(master,el('span','全局允许发信后等待'));
   controls.append(masterLabel,rows);
   const duration=el('p');
-  container.replaceChildren(el('h3','等待回复'),
+  container.replaceChildren(
    el('p','规则按发信角色生效。选择「每次必选」后，该角色发信时须明确选择等或不等。'),
    controls,duration,status);
   controls.disabled=true;

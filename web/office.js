@@ -33,10 +33,10 @@
     renderedFacilities: null,
     roleQuery: '', roleFilter: 'all', roleView: 'main', roomQuery: '',
     roleDraft: null, expanded: null, appView: 'officeRooms', roomTab: 'officeCanvas',
-    scene: { scale: 1, x: 0, y: 0, autoFit: true, room: null }
+    scene: { scale: 1, x: 0, y: 0, autoFit: true, zone: null }
   };
   const mailRenderVersions = new WeakMap();
-  const scenePlayer = new window.MindPondOfficeScene.Scene(el('officeScene'),el('officeWires'),el('officeSceneStatus'),()=>state.scene.scale);
+  const scenePlayer = new window.MindPondOfficeScene.Scene(el('officeScene'),el('officeWires'),el('officeSceneStatus'),()=>state.scene.scale,e=>eventLabel(e));
   const officeStates = {
     active: '开放',
     paused: '已暂停',
@@ -87,15 +87,14 @@
     item_transfer_reject: '拒绝移交',
     item_cancel: '取消工作项'
   };
-  let noticeTimer;
   const notice = (text, error = false) => {
-    clearTimeout(noticeTimer);
-    if(!error)noticeTimer=setTimeout(()=>{el('officeNotice').hidden=true;},5000);
-    el('officeNotice').hidden = false;
-    el('officeNotice').textContent = text;
-    el('officeNotice').className = error ? 'is-error' : '';
-    if (error && el('officeDetailDialog').open) {el('officeDetailStatus').hidden = false;el('officeDetailStatus').textContent = text;}
-    if (error && el('officeRoleInspector').open) {el('officeRoleInspectorStatus').hidden = false;el('officeRoleInspectorStatus').textContent = text;}
+    if (error && el('officeDetailDialog').open) {
+      el('officeDetailStatus').hidden=false;
+      el('officeDetailStatus').textContent=text;
+    } else if (error && el('officeRoleInspector').open) {
+      el('officeRoleInspectorStatus').hidden=false;
+      el('officeRoleInspectorStatus').textContent=text;
+    } else window.MindPondWorkspace.announce(el('officeNotice'), text, error);
   };
   async function api(route, body = {}) {
     const r = await fetch('./api/office-admin/' + route, {
@@ -216,7 +215,7 @@
     details.append(summary);
     const url = state.data.settings.mcpUrl;
     if (!url) {
-      details.append(make('p', '先在第一步保存中心 /mcp 地址。'));
+      details.append(make('p', '打开「连接设置」保存中心服务的 MCP 地址，再回来查看配置。'));
       box.append(details);
       return;
     }
@@ -365,6 +364,189 @@
     }
     return data;
   }
+  // Only management pages render this. A mode change starts a new measurement window.
+  const recordingForm=el('taskRecording');
+  let recordingPolicy=null,recordingEpoch=-1;
+  const modeNames={off:'关闭',basic:'基础统计',deep:'深度评估'};
+  function syncRecording(policy) {
+    if(!policy||!recordingForm)return;
+    if(recordingEpoch===state.authEpoch&&recordingPolicy?.revision>=policy.revision)return;
+    const changed=recordingEpoch===state.authEpoch&&recordingPolicy;
+    recordingEpoch=state.authEpoch;
+    recordingPolicy=policy;
+    recordingForm.hidden=false;
+    recordingForm.elements.mode.value=policy.mode;
+    recordingForm.querySelector('button').disabled=true;
+    el('recordingCurrent').textContent='当前 · '+modeNames[policy.mode];
+    if(changed){
+      for(const box of document.querySelectorAll('[data-recording-window]')){
+        if(Number(box.dataset.recordingWindow)>=policy.revision)continue;
+        const draft=box.querySelector('textarea')?.value;
+        box.replaceChildren(make('p','记录档位已改变，请重新打开查看。'));
+        if(draft){
+          const input=make('textarea');
+          input.readOnly=true;input.value=draft;
+          box.append(label('未导入的用量草稿（可复制）',input));
+        }
+      }
+    }
+  }
+  function clearRecording(){
+    window.MindPondTaskInsights?.reset();window.MindPondInsights?.reset();
+    recordingPolicy=null;recordingEpoch=-1;recordingForm.hidden=true;
+    for(const box of document.querySelectorAll('[data-recording-window]'))box.replaceChildren();
+  }
+  function showTaskUsage(box,data,submit){
+    const {usage,canImport}=data;
+    const panel=make('section',null,'task-meter');
+    const fmt=n=>n.toLocaleString('zh-CN');
+    const tokens=t=>t.records?'已知 '+fmt(t.knownTokens)+' · 覆盖 '+t.known+'/'+t.records+' 条':'暂无回执';
+    const phase={assignment:'派单',work:'执行',review:'验收',memory:'记忆整理'};
+    const meter={local:'本地资源',subscription:'套餐',billable:'按量',unknown:'计费未知'};
+    const source={signed:'宿主签名',host:'导入 · 宿主',plugin:'导入 · 插件',pondbridge:'导入 · PondBridge',manual:'手工',estimate:'估计'};
+    const money=n=>n==null?'未知':'US$'+(n/1e6).toFixed(6);
+    const reasons={over_budget:'超过汇总上限，请分别查看子任务',source_overlap:'来源可能重叠，按优先级择一',source_conflict:'同一调用的数值冲突',
+      unassigned:'执行中途切换，未计入任务',counter_gap:'缺少相邻起点或跨任务',counter_reset:'累计数下降，需核对重置'};
+    const draw=d=>{
+      const {work,inclusive,unassigned,direct,groups,duplicates,excluded,warnings}=d.usage;
+      panel.replaceChildren(make('strong','Token 用量 · 已收回执'),make('div','本任务　'+tokens(direct)));
+      panel.append(make('small','各档位回执合计。自动采集限已领取的任务，不含领取前和交付后的会话。'));
+      if(work.records&&work.records!==direct.records)panel.append(make('div','其中执行　'+tokens(work)));
+      if(inclusive.records>direct.records)panel.append(make('div','含子任务　'+tokens(inclusive)));
+      if((inclusive.records&&inclusive.completeTokens===null)||unassigned.records)
+        panel.append(make('small','总量未知，缺失项未按零计入。'));
+      if(duplicates||excluded)panel.append(make('small','重复 '+duplicates+' 条 · 另排除 '+excluded+' 条'));
+      if(unassigned.records)panel.append(make('div','未归属　'+tokens(unassigned)));
+      if(warnings.length)panel.append(make('small',warnings.map(w=>reasons[w]).join(' · '),'task-meter-warning'));
+      if(groups.length){
+        const detail=make('details');
+        detail.append(make('summary','按模型与执行阶段核对 · '+groups.length+' / '+d.usage.groupCount+' 组'));
+        const list=make('div',null,'task-meter-groups');
+        for(const g of groups){
+          const line=make('div');
+          line.append(make('strong',(g.model==='unknown'?'模型未知':g.model)+' · '+phase[g.phase]+' · '+meter[g.meter]),
+            make('div',tokens(g)),
+            make('small',[g.child?'子任务 '+g.taskUid.slice(-8):'本任务',source[g.source],
+              g.attempt?'窗口 '+g.window+' / 尝试 '+g.attempt:'未指定尝试',
+              g.executor?'执行者 '+g.executor:''].filter(Boolean).join(' · ')));
+          if(g.meter==='billable')line.append(make('small','报告费用 '+money(g.reportedMicrousd)+' · 估算 '+money(g.estimatedMicrousd)+' · 缺费用 '+g.missingCostEntries+' 条'));
+          list.append(line);
+        }
+        detail.append(list);panel.append(detail);
+      }
+      if(d.entries?.length){
+        const details=make('details');
+        details.append(make('summary','本任务回执明细 · 显示 '+d.entries.length+' / '+d.entryCount+' 条'));
+        const lines=make('div',null,'task-meter-groups');
+        for(const e of d.entries)lines.append(make('div',[e.key,e.model,phase[e.phase],
+          e.totalTokens!=null?(e.counter?'累计读数 ':'总计 ')+fmt(e.totalTokens):'',
+          e.inputTokens!=null?(e.inputExcludesCache?'未缓存输入 ':'输入 ')+fmt(e.inputTokens):'',
+          e.cachedInputTokens!=null?'读缓存 '+fmt(e.cachedInputTokens):'',e.cacheWriteTokens!=null?'写缓存 '+fmt(e.cacheWriteTokens):'',
+          e.outputTokens!=null?(e.outputExcludesReasoning?'可见输出 ':'输出 ')+fmt(e.outputTokens):'',
+          e.reasoningTokens!=null?'推理 '+fmt(e.reasoningTokens):'',e.responses!=null?'响应 '+e.responses:'',
+          e.mcpCalls!=null?'MCP '+e.mcpCalls:'',e.failures!=null?'失败 '+e.failures:'',
+          e.elapsedMs!=null?'耗时 '+e.elapsedMs+' ms':''].filter(Boolean).join(' · ')));
+        details.append(lines);panel.append(details);
+      }
+      if(!canImport){panel.append(make('small','本档还没有任务变化，暂时不能补录。'));return;}
+      const edit=make('details'),field=make('textarea');
+      field.rows=4;field.maxLength=65536;
+      field.placeholder='{"key":"run-001","phase":"work","model":"DeepSeek","meter":"local","inputTokens":1400,"outputTokens":250}';
+      const save=button('导入回执',async()=>{
+        let entry;
+        try{entry=JSON.parse(field.value);}catch{throw Error('请输入有效的回执 JSON。');}
+        if(!entry||typeof entry!=='object'||Array.isArray(entry)&&!entry.length)throw Error('请提供回执对象或非空数组。');
+        const next=await submit(entry,d.policy.revision);
+        if(!panel.isConnected)return;
+        draw(next);notice('已核对回执，重复记录不会累计。');
+      });
+      edit.append(make('summary','补录用量'),make('small','粘贴单条 JSON 或 PondBridge 数组（最多 128 条），key 使用稳定编号。默认输入含缓存、输出含推理。请勿粘贴密钥和聊天原文。'),
+        label('用量回执',field),save);
+      panel.append(edit);
+    };
+    if(usage){draw(data);box.append(panel);}
+  }
+  window.MindPondTaskRecording={
+    show(box,data,page){
+      const {policy,summary,timeline}=data;
+      if(!policy)return true;
+      box.dataset.recordingWindow=String(policy.revision);
+      if(!state.logged||!recordingPolicy||recordingEpoch!==state.authEpoch||policy.revision<recordingPolicy.revision){
+        box.replaceChildren(make('p','档位已更新，请重新打开查看。'));return false;
+      }
+      syncRecording(policy);
+      if(policy.mode==='off'){
+        box.append(make('p','任务效能记录已关闭。可在「连接设置」中开启。'));return false;
+      }
+      box.append(make('p',modeNames[policy.mode]+' · '+(summary?
+        '本档记录 '+summary.updates+' 次 · 最近一次 '+new Date(summary.lastAt).toLocaleString():'当前档位下还没有任务变化。')));
+      if(summary?.sourceRevision!=null){
+        const line=make('p','任务版本 '+summary.sourceRevision+' · '+(summary.evidenceSha256?'版本 '+summary.evidenceRevision+' 的证据指纹 SHA-256':'暂无证据指纹'));
+        if(summary.evidenceSha256)line.append(make('code',summary.evidenceSha256));
+        box.append(line);
+      }
+      showTaskUsage(box,data,(entry,revision)=>page(undefined,entry,revision));
+      if(timeline?.events.length){
+        const names={model_unknown_end:'待识别阶段结束',model_identified:'识别模型或版本',
+          model_change:'换模型结束',model_start:'新模型接手',claim:'领取',pause:'暂停',resume:'恢复',switch:'切换任务',disconnect:'报告断线',unbind:'解绑',
+          control:'收到控制请求',retry:'重试前结束',submit:'提交',blocked:'阻塞',waiting:'等待',cancelled:'取消',
+          stopped:'宿主停止',failed:'宿主失败',office_pause:'办公室暂停',reassign:'转交',leave:'移出办公室',done:'完成'};
+        const section=make('section',null,'task-run-history');
+        section.append(make('strong','执行轨迹'),make('small','最新在前 · 仅显示本统计档位期间的记录'));
+        const list=make('ol');
+        section.append(list);box.append(section);
+        let seenAttempt;
+        const environment=(attempt,fact)=>{
+          const line=make('li',null,'task-environment');
+          const details=make('details');
+          const model=fact?.model;
+          const summary='尝试 '+attempt+' · '+(fact?
+            fact.roleName+' · '+fact.host+' · '+(model?model.provider+' / '+model.id:'模型未知'):'未记录执行环境');
+          details.append(make('summary',summary));
+          if(fact){
+            const fields=[
+              ['执行角色',fact.roleName+' · 档案 v'+fact.roleRevision+(fact.parentId?' · 分身 v'+fact.cloneRevision:'')],
+              ['宿主连接',fact.connectorId+' · 配置 v'+fact.connectorRevision+' · 绑定代次 '+fact.bindingEpoch],
+              ['MCP 客户端',fact.client?fact.client.name+' '+fact.client.version+'（客户端自报）':'未知'],
+              ['模型来源',model?(fact.source==='signed_host'?'连接签名上报':'本地插件上报')+' · 模型版本 '+(model.version||'未知'):'未收到宿主报告'],
+              ['任务版本','进度 v'+fact.taskRevision+' · 定义 v'+fact.definitionRevision+
+                (fact.officeRevision!=null?' · 办公室 v'+fact.officeRevision:'')]
+            ];
+            for(const [label,value] of fields)details.append(make('div',label+' · '+value));
+          }else details.append(make('small','保留原有轨迹，无法确认当时的配置。'));
+          line.append(details);list.append(line);
+        };
+        const append=data=>{
+          for(const event of data.events){
+            if(seenAttempt!==event.attempt){
+              environment(event.attempt,data.environments?.[event.attempt]);
+              seenAttempt=event.attempt;
+            }
+            const row=make('li'),time=make('time',new Date(event.at).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}));
+            row.dataset.state=event.state;
+            row.append(make('span',names[event.event]||event.event),make('small','尝试 '+event.attempt+' · 片段 '+event.segment+(event.parallel?' · 并行':'')),time);
+            list.append(row);
+          }
+          if(data.nextBefore&&page){
+            const more=button('查看更早记录',async()=>{
+              more.disabled=true;
+              try{
+                const earlier=await page(data.nextBefore);
+                if(!section.isConnected)return;
+                if(earlier.policy.revision!==policy.revision||!earlier.timeline){
+                  section.replaceChildren(make('p','统计档位已改变，请重新打开。'));return;
+                }
+                more.remove();append(earlier.timeline);
+              }finally{more.disabled=false;}
+            });
+            section.append(more);
+          }
+        };
+        append(timeline);
+      }
+      return true;
+    }
+  };
   async function refresh() {
     const epoch=state.authEpoch,ticket=++state.directoryGeneration,previous=state.data, next=await api('state',{directoryThrough:state.directoryThrough,selectedOfficeId:state.office?.office.id,choicesRevision:previous?.choicesRevision,connectionTemplatesRevision:previous?.connectionTemplatesRevision});
     if(epoch!==state.authEpoch||ticket!==state.directoryGeneration)return;
@@ -373,13 +555,13 @@
     state.logged = true;startObserver();
     el('officeLogin').hidden = true;
     el('officeSettings').hidden = false;
-    state.initializedView = true;
     el('officeShellStatus').textContent=!state.data.release?.version?'服务版本未提供，请更新并重启服务':state.data.release.version!==UI_VERSION?'页面与服务版本不同，请刷新':'人类管理已连接 · v'+UI_VERSION;
     el('officeNavRoomCount').textContent=String(state.data.directory?.offices.total??state.data.offices.length);
     el('officeLoginStatus').textContent = '已登录用户管理';
     el('officeEndpoint').elements.mcpUrl.value = state.data.settings.mcpUrl ?? '';
     if(replyWaitSettingsEpoch!==state.authEpoch){const epoch=state.authEpoch;replyWaitSettingsEpoch=epoch;replyWaitSettings=window.MindPondOfficeReplyWait?.mount({container:el('officeReplyWaitPolicy'),api,current:()=>state.logged&&state.authEpoch===epoch});}
     replyWaitSettings?.update(state.data.replyWaitPolicy);
+    syncRecording(state.data.taskRecording);
     renderAccountChoices();
     renderDiagnostics();
     el('officeInstance').textContent =
@@ -536,7 +718,10 @@
     const matches = rooms.filter(room => !query || [room.title, room.goal, room.id].join(' ').toLocaleLowerCase().includes(query));
     for (const room of matches) {
       const row=make('div');row.className='office-room-row';
-      const pick = button('', () => openOffice(room.id));
+      const pick = button('', () => {
+        if(state.office?.office.id===room.id){el('officeRoomPicker').close();return;}
+        return openOffice(room.id);
+      });
       pick.append(make('strong', room.title), make('span', officeStates[room.state] ?? room.state));
       pick.className = 'office-room-choice';
       pick.title = room.title;
@@ -553,20 +738,24 @@
     if (!matches.length) box.append(make('p', rooms.length ? '已加载的办公室中没有匹配项。' : '还没有办公室。可以直接创建一个空房间。'));
   }
   function refreshSeatChoices() {
+    const selected=new Set([...el('officeSeatRows').querySelectorAll('select')].map(n=>n.value).filter(Boolean));
+    const choices=seatChoices();
     for (const row of el('officeSeatRows').children) {
       const select = row.querySelector('[name=roleId]'),
         value = select.value;
       select.replaceChildren(new Option('请选择角色', ''));
-      for (const agent of seatChoices()) {
+      for (const agent of choices) {
         const option = make('option', agent.name);
-        option.value = agent.value;
+        option.value = agent.value;option.disabled=(!!agent.disabled||selected.has(agent.value))&&agent.value!==value;
         select.append(option);
       }
       if ([...select.options].some((o) => o.value === value)) select.value = value;
     }
   }
   function seatChoices() {
-    return roleChoices().filter(r => r.state === 'active').map(r=>({value:r.id,name:r.name+(r.introduction?' · '+r.introduction.slice(0,40):'')}));
+    const occupied=new Map((state.data?.characters?.mappings??[]).filter(m=>m.currentSeat&&m.office_id!==state.editing?.id).map(m=>[m.role_id,m.office_title]));
+    return roleChoices().filter(r=>r.state==='active').map(r=>({value:r.id,...(occupied.has(r.id)?{disabled:true}:{}),
+      name:r.name+(occupied.has(r.id)?' · 已在 '+occupied.get(r.id):r.introduction?' · '+r.introduction.slice(0,40):'')}));
   }
   function chatLabel(record) {
     const chat=record.chat??(record.native_chat_id?{source:record.chat_source,id:record.native_chat_id}:null);
@@ -654,7 +843,7 @@
       card.append(summary, make('p', new Date(m.created_at).toLocaleString() + ' · ' + m.id), window.MindPondOfficeMarkdown.render(m.body));
       if(m.bodyTruncated)card.append(make('p','此处是正文摘要。'));
       if(m.completion)card.append(make('h4','处理反馈'),window.MindPondOfficeMarkdown.render(m.completion));
-      card.append(button('打开完整消息',async()=>{const epoch=state.authEpoch;const result=await api('role/message',{messageId:m.id});if(epoch===state.authEpoch&&state.logged)showDetail('角色消息 · '+(mailStates[result.message.state]??result.message.state),result.message);}));if(m.state==='processing')card.append(button('中止 / 重新安排',()=>window.MindPondOfficeOperations?.recover({id:m.id,officeId:m.office_id??null})));messages.append(card);
+      card.append(button('打开完整消息',async()=>{const current=beginDetailRead();const result=await api('role/message',{messageId:m.id});if(current() && !el('officeRoleInspector').open)showDetail('角色消息 · '+(mailStates[result.message.state]??result.message.state),result.message);}));if(m.state==='processing')card.append(button('中止 / 重新安排',()=>window.MindPondOfficeOperations?.recover({id:m.id,officeId:m.office_id??null})));messages.append(card);
     }
     if (!data.messages.length) messages.append(make('p', '尚无角色消息。'));
   }
@@ -725,7 +914,7 @@
     el('officeRoleFilter').querySelector('[value=returned]').hidden=state.roleView!=='clones';
     if(applications)return;
     const places=new Map();
-    for(const assignment of data?.mappings??[])places.set(assignment.role_id,(places.get(assignment.role_id)??0)+1);
+    for(const assignment of data?.mappings??[])if(assignment.currentSeat!==0)places.set(assignment.role_id,(places.get(assignment.role_id)??0)+1);
     const roles=filteredRoles().sort((a,b)=>Number(b.cloneState==='returned')-Number(a.cloneState==='returned')||a.name.localeCompare(b.name,'zh-CN')||a.id.localeCompare(b.id));
     const category=state.roleView==='clones'?'clones':'roles';
     const page=data?.directory?.[category];
@@ -785,11 +974,12 @@
     await api('office/delete',{id:record.id,expectedRevision:record.revision});
     if (epoch!==state.authEpoch) return;
     await clearDeletedRoom(record.id);
-    if (state.editing?.id===record.id) el('officeCancelEdit').onclick();
+    if (state.editing?.id===record.id) closeRoomEditor();
     await refresh();notice('办公室及其中的内容已永久删除。');
   }
   async function clearDeletedRoom(id) {
     if (state.office?.office.id===id) {
+      rememberRoom(null);
       replayController.close();state.replayIndexRoom=null;
       scenePlayer.reset();
       state.generation++;state.office=null;state.loading=false;state.opening=false;
@@ -872,7 +1062,7 @@
     if (application) info.append(make('p', record.reason), make('p', '会话关联：' + record.mode));
     else {
       info.append(make('p', '资料版本 ' + record.revision));
-      const count = state.data.characters.mappings.filter(m => m.role_id === record.id).length;
+      const count = state.data.characters.mappings.filter(m => m.role_id === record.id&&m.currentSeat!==0).length;
       info.append(make('p', `已安排 ${count} 个工位`), button('前往办公室', async () => {if (await closeRoleInspector()) {setExpanded(null);showAppView('officeRooms');}}));
     }
     profile.append(info);
@@ -973,11 +1163,16 @@
     if (id) {el(id).setAttribute('role', 'dialog');el(id).setAttribute('aria-modal', 'true');el(id).classList.add('is-expanded');el(id).querySelector('input,button')?.focus();}
     else if (wasExpanded) el('officeSceneExpand').focus();
     el('officeSceneExpand').textContent = id === 'officeCanvas' ? '收起场景' : '展开场景';
+    el('officeSceneExpand').title=el('officeSceneExpand').textContent;
     el('officeSceneExpand').setAttribute('aria-expanded', String(id === 'officeCanvas'));
     if (state.scene.autoFit) requestAnimationFrame(()=>fitScene());
   }
   const meetingLocations=make('div');meetingLocations.className='office-meeting-locations';meetingLocations.hidden=true;el('officeCanvas').querySelector('.office-canvas-tools').after(meetingLocations);
-  const meetingScene=new window.MindPondOfficeMeetings.Meetings(scenePlayer,{navigation:meetingLocations,focusArea:area=>{const viewport=el('officeStage'),width=area.right-area.left,height=area.bottom-area.top,scale=Math.max(.1,Math.min(1.25,(viewport.clientWidth-40)/width,(viewport.clientHeight-40)/height));Object.assign(state.scene,{scale,x:(viewport.clientWidth-width*scale)/2-area.left*scale,y:(viewport.clientHeight-height*scale)/2-area.top*scale,autoFit:false});applyScene();},openDiscussion:id=>void window.MindPondOfficeResources?.openDiscussion?.(id)});
+  const meetingScene=new window.MindPondOfficeMeetings.Meetings(scenePlayer,{
+    navigation:meetingLocations,
+    focusArea:zone=>{state.scene.zone=zone;fitScene();},
+    openDiscussion:id=>void window.MindPondOfficeResources?.openDiscussion?.(id)
+  });
   function layoutScene(count) {
     const viewport=el('officeStage');
     const desks=el('officeDesks'),world=el('officeScene');
@@ -997,19 +1192,42 @@
   }
   function applyScene() {
     const {x, y, scale} = state.scene;
+    const { zone, autoFit }=state.scene;
+    meetingScene.select(zone,autoFit);
+    el('officeSceneFit').setAttribute('aria-pressed',String(autoFit && zone==='all'));
     el('officeScene').style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
+    el('officeScene').classList.toggle('compact-mail',scale<.8);
+    el('officeScene').style.setProperty('--seat-label-size', Math.min(46, Math.max(19, 12/scale))+'px');
     el('officeSceneZoomValue').textContent = Math.round(scale * 100) + '%';
     el('officeSceneZoomOut').disabled = scale <= .1;
     el('officeSceneZoomIn').disabled = scale >= 2;
   }
-  function fitScene(all = true) {
-    const viewport = el('officeStage'), world = el('officeScene');
-    if (!viewport.clientWidth || !viewport.clientHeight) return;
-    const scale = Math.max(all ? .1 : .8, Math.min(1.25, (viewport.clientWidth - 40) / world.offsetWidth, (viewport.clientHeight - 40) / world.offsetHeight));
-    const x=(viewport.clientWidth-world.offsetWidth*scale)/2,y=(viewport.clientHeight-world.offsetHeight*scale)/2;
-    Object.assign(state.scene, {scale, x:all?x:Math.max(20,x), y:all?y:Math.max(20,y), autoFit: true});
+  function fitScene() {
+    const viewport=el('officeStage'), world=el('officeScene');
+    if(!viewport.clientWidth||!viewport.clientHeight||!world.offsetWidth||!world.offsetHeight)return;
+    const w=viewport.clientWidth, h=viewport.clientHeight;
+    let bounds=null;
+    if (!meetingScene.replay && !scenePlayer.list) {
+      // On entry only, make a single live discussion readable. Never move the user's
+      // camera when messages arrive or a new meeting opens.
+      if(!state.scene.zone){
+        const meetings=state.office?.facilities?.meetings??[];
+        const only=meetings.length===1 ? {roomId:meetings[0].id} : null;
+        // On a cold open the room may still be hidden during the first render.
+        // Wait for the first measured layout before committing the initial camera.
+        if(only&&!meetingScene.bounds(only))return;
+        state.scene.zone=only && Math.min(w/world.offsetWidth,h/world.offsetHeight)<.42 ? only : 'all';
+      }
+      bounds=meetingScene.bounds(state.scene.zone);
+      if(!bounds)state.scene.zone='all';
+    }
+    const {left,top,right,bottom}=bounds??{left:0,top:0,right:world.offsetWidth,bottom:world.offsetHeight};
+    const inset=bounds?12:24;
+    const scale=Math.max(.1,Math.min(1.25,(w-inset)/(right-left),(h-inset)/(bottom-top)));
+    Object.assign(state.scene,{scale,x:(w-(right+left)*scale)/2,y:(h-(bottom+top)*scale)/2,autoFit:true});
     applyScene();
   }
+  function fitAll(){state.scene.zone='all';fitScene();}
   function zoomScene(scale, point) {
     const viewport = el('officeStage');
     const cx = point?.x ?? viewport.clientWidth / 2, cy = point?.y ?? viewport.clientHeight / 2;
@@ -1017,83 +1235,167 @@
     Object.assign(state.scene, {x: cx - (cx - state.scene.x) * ratio, y: cy - (cy - state.scene.y) * ratio, scale: next, autoFit: false});
     applyScene();
   }
-  // Application navigation keeps management views separate from the room workspace.
-  const appViews = {officeRooms:'办公室',officeCharacters:'角色与申请',officeProjects:'协作项目',officeAgents:'宿主连接',officeSetup:'连接设置',officeOperations:'运行状态'};
+  // A destination survives login, including links opened directly under a proxy prefix.
   function showAppView(id, updateHash = true) {
-    if (!Object.hasOwn(appViews,id)) id='officeRooms';
+    if (window.MindPondWorkspace.routes.get(id)?.surface !== 'office') id='officeRooms';
+    if(updateHash && location.hash!=='#'+id)history.pushState(null,'','#'+id);
+    if(!state.logged) id='officeSetup';
     if(state.expanded)setExpanded(null);
     state.appView=id;
+    window.MindPondWorkspace.activate(id);
     el('officeToggleRoomList').hidden=id!=='officeRooms';
-    if(id==='officeOperations'&&state.logged)void window.MindPondOfficeOperations?.refresh();
+    if(id==='officeInsights')window.MindPondInsights?.mount(api,{officeName:id=>state.data?.offices?.find(o=>o.id===id)?.title});
+    if(id==='officeOperations')void window.MindPondOfficeOperations?.refresh();
     for(const panel of document.querySelectorAll('[data-app-view]'))panel.hidden=panel.dataset.appView!==id;
-    for(const link of document.querySelectorAll('[data-app-route]')){
-      if(link.dataset.appRoute===id)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
+    if(id!=='officeRooms'){
+      if(state.opening){state.generation++;state.opening=false;}
+      replayController.pause();
+      scenePlayer.setActive(false);
+    } else if(state.office && state.roomTab==='officeCanvas') {
+      requestAnimationFrame(()=>{scenePlayer.setActive(state.appView==='officeRooms'&&state.roomTab==='officeCanvas');layoutScene(el('officeDesks').children.length);if(state.scene.autoFit)fitScene();});
+    } else if(!state.office && !state.opening && state.data?.offices.length) {
+      const last=lastRoom();
+      // The full selector directory includes rooms outside the first page of cards.
+      const known=(state.data.choices?.offices??state.data.offices).find(o=>o.id===last?.room);
+      const room=known ?? state.data.offices.find(o=>o.state==='active') ?? state.data.offices[0];
+      void run(()=>openOffice(room.id,known ? last.tab : undefined));
     }
-    el('officePageTitle').textContent=appViews[id];
-    if(updateHash && location.hash!=='#'+id)history.pushState(null,'','#'+id);
-    if(id!=='officeRooms'){if(state.opening){state.generation++;state.opening=false;}replayController.pause();scenePlayer.setActive(false);}
-    else if(state.office && state.roomTab==='officeCanvas')requestAnimationFrame(()=>{scenePlayer.setActive(true);layoutScene(el('officeDesks').children.length);if(state.scene.autoFit)fitScene();});
-    el('officeWorkspaceEmpty').hidden=Boolean(state.office);
+    el('officeWorkspaceEmpty').hidden=Boolean(state.office || state.opening);
+  }
+  // Tab-local navigation only. Never store a title, message, draft or permission.
+  function roomKey() {
+    const instance=state.data?.settings?.instanceId;
+    return instance && 'mindpond:room:'+location.pathname+':'+instance;
+  }
+  function lastRoom() {
+    const key=roomKey();
+    if(!key)return;
+    try {return JSON.parse(sessionStorage.getItem(key));} catch {return;}
+  }
+  function rememberRoom(tab) {
+    const key=roomKey();
+    if(!key)return;
+    try {
+      if(!tab)sessionStorage.removeItem(key);
+      else if(state.logged && state.office)sessionStorage.setItem(key,JSON.stringify({room:state.office.office.id,tab}));
+    } catch {} // The workspace also works with browser storage disabled.
   }
   function setRoomTab(id, focus = false) {
     const tabs=[...document.querySelectorAll('[data-room-tab]')];
     if(!tabs.some(tab=>!tab.hidden&&tab.dataset.roomTab===id))return;
+    if(state.roomTab!==id)el('officeApp').scrollTop=0;
     state.roomTab=id;
-    for(const tab of tabs){const selected=tab.dataset.roomTab===id;tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;if(selected&&focus)tab.focus();}
-    for(const panel of document.querySelectorAll('[data-room-panel]'))panel.hidden=panel.id!==id;
-    if(id!=='officeCanvas'){replayController.pause();scenePlayer.setActive(false);if(id==='officeMessagePanel'&&state.office)void run(()=>loadMail());}
-    if(id==='officeGuidedTasks'||id==='officeTaskDashboard')void window.MindPondOfficeGuidedTasks?.refresh?.();
-    if(id==='officeCanvas')requestAnimationFrame(()=>{scenePlayer.setActive(state.appView==='officeRooms');layoutScene(el('officeDesks').children.length);if(state.scene.autoFit)fitScene();});
-  }
-  function setupPanelToggle(buttonId,panelId,parent,klass,caption) {
-    const control=el(buttonId),panel=el(panelId),key='mindpond-office:'+panelId+':collapsed';
-    const label=control.querySelector('.office-panel-toggle-label');
-    let collapsed=false;
-    try{collapsed=localStorage.getItem(key)==='1';}catch{}
-    function update(){
-      if(collapsed&&panel.contains(document.activeElement))control.focus();
-      panel.hidden=collapsed;
-      parent.classList.toggle(klass,collapsed);
-      control.setAttribute('aria-expanded',String(!collapsed));
-      const action=(collapsed?'展开':'收起')+caption;
-      control.setAttribute('aria-label',action);
-      control.title=action;
-      if(label)label.textContent=action;
+    rememberRoom(id);
+    for(const tab of tabs){
+      const selected=tab.dataset.roomTab===id;
+      tab.setAttribute('aria-selected',String(selected));
+      tab.tabIndex=selected?0:-1;
+      if(selected&&focus)tab.focus();
     }
-    control.addEventListener('click',()=>{
-      collapsed=!collapsed;
-      try{localStorage.setItem(key,collapsed?'1':'0');}catch{}
-      update();
-      if(state.office&&state.appView==='officeRooms'&&state.roomTab==='officeCanvas'&&state.scene.autoFit)
-        requestAnimationFrame(()=>fitScene());
+    for(const panel of document.querySelectorAll('[data-room-panel]'))panel.hidden=panel.id!==id;
+    if(id!=='officeCanvas'){
+      if(state.expanded)setExpanded(null);
+      replayController.pause();scenePlayer.setActive(false);
+      if(id==='officeMessagePanel'&&state.office)void run(()=>loadMail());
+    }
+    if(id==='officeGuidedTasks'||id==='officeTaskDashboard')void window.MindPondOfficeGuidedTasks?.refresh?.();
+    if(id==='officeCanvas')requestAnimationFrame(()=>{
+      scenePlayer.setActive(state.appView==='officeRooms'&&state.roomTab==='officeCanvas');
+      layoutScene(el('officeDesks').children.length);
+      if(state.scene.autoFit)fitScene();
     });
-    update();
   }
-  setupPanelToggle('officeToggleSidebar','officeSidebar',document.querySelector('.office-app-layout'),'sidebar-collapsed','侧栏');
-  setupPanelToggle('officeToggleRoomList','officeRooms',el('officeWorkspace'),'room-list-collapsed','办公室列表');
   function syncAppRoute(){showAppView(location.hash.slice(1)||'officeRooms',false);}
-  document.querySelector('.office-sidebar nav').addEventListener('click',event=>{
-    const link=event.target.closest('[data-app-route]');if(!link)return;
-    event.preventDefault();showAppView(link.dataset.appRoute);
-  });
-  window.addEventListener('popstate',syncAppRoute);
+  function showRoomPicker(){
+    const picker=el('officeRoomPicker');
+    if(!picker.open)picker.showModal();
+    el('officeRoomSearch').select();
+  }
+  window.addEventListener('mindpond:navigate', e=>showAppView(e.detail));
   window.addEventListener('hashchange',syncAppRoute);
-  document.querySelector('.office-workspace-tabs').addEventListener('click',event=>{const tab=event.target.closest('[data-room-tab]');if(tab)setRoomTab(tab.dataset.roomTab);});
-  document.querySelector('.office-workspace-tabs').addEventListener('keydown',event=>{
+  el('officeToggleRoomList').onclick=showRoomPicker;
+  el('officeEmptyChoose').onclick=showRoomPicker;
+  el('officePickerClose').onclick=()=>el('officeRoomPicker').close();
+  el('officeSettingsTabs').addEventListener('click',event=>{
+    const selected=event.target.closest('button');if(!selected)return;
+    for(const tab of event.currentTarget.querySelectorAll('button')){
+      tab.setAttribute('aria-pressed',String(selected===tab));
+      el(tab.getAttribute('aria-controls')).hidden=selected!==tab;
+    }
+  });
+  const moreTools=el('officeMoreTools');
+  moreTools.onclick=()=>moreTools.setAttribute('aria-expanded',String(moreTools.getAttribute('aria-expanded')!=='true'));
+  el('roomTabs').addEventListener('click',event=>{
+    const tab=event.target.closest('[data-room-tab]');if(!tab)return;
+    // Resource and evidence tabs load their own detail views on activation.
+    if(!tab.onclick)setRoomTab(tab.dataset.roomTab);
+    moreTools.setAttribute('aria-expanded','false');
+  });
+  el('roomTabs').addEventListener('keydown',event=>{
     const tab=event.target.closest('[data-room-tab]');if(!tab||!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
-    const tabs=[...document.querySelectorAll('[data-room-tab]')].filter(tab=>!tab.hidden),index=tabs.indexOf(tab);
+    const tabs=[...event.currentTarget.querySelectorAll('[data-room-tab]')].filter(tab=>!tab.hidden),index=tabs.indexOf(tab);
     const next=event.key==='Home'?0:event.key==='End'?tabs.length-1:(index+(event.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;
-    event.preventDefault();setRoomTab(tabs[next].dataset.roomTab,true);
+    event.preventDefault();
+    tabs[next].click();
+    tabs[next].focus();
   });
-  el('officeReplayOpen').onclick=()=>{setRoomTab('officeCanvas');el('officeReplay').open=true;el('officeReplay').scrollIntoView({block:'nearest'});};
-  function createOffice(){if(!state.logged){showAppView('officeSetup');el('officeLogin').elements.operatorKey.focus();return;}el('officeCreate').open=true;}
-  el('officeCreateButton').onclick=createOffice;el('officeEmptyCreate').onclick=createOffice;
-  el('officeCreate').addEventListener('toggle',()=>{
-    const dialog=el('officeRoomEditor');
-    if(el('officeCreate').open&&!dialog.open)dialog.showModal();else if(!el('officeCreate').open&&dialog.open)dialog.close();
+  const roomActions=document.querySelector('.office-room-actions');
+  const displayOptions=document.querySelector('.office-display-options');
+  document.addEventListener('click',e=>{
+    if(displayOptions.open&&(!displayOptions.contains(e.target)||e.target.closest('button')))displayOptions.open=false;
+    if(roomActions.open&&(!roomActions.contains(e.target)||e.target.closest('button')))roomActions.open=false;
   });
-  el('officeRoomEditorClose').onclick=()=>el('officeCancelEdit').onclick();
-  el('officeRoomEditor').addEventListener('cancel',event=>{event.preventDefault();el('officeCancelEdit').onclick();});
+  document.addEventListener('keydown',e=>{
+    if(e.key!=='Escape'||document.querySelector('dialog[open]'))return;
+    if(displayOptions.open){displayOptions.open=false;displayOptions.querySelector('summary').focus();e.preventDefault();}
+    if(roomActions.open){roomActions.open=false;roomActions.querySelector('summary').focus();}
+    if(moreTools.getAttribute('aria-expanded')==='true'){moreTools.setAttribute('aria-expanded','false');moreTools.focus();}
+  });
+  el('officeReplayOpen').onclick=()=>{moreTools.setAttribute('aria-expanded','false');setRoomTab('officeCanvas');el('officeReplay').open=true;el('officeReplay').scrollIntoView({block:'nearest'});};
+  const roomEditor=el('officeRoomEditor'),roomForm=el('officeRoomForm');
+  let roomDraft='',roomSaving=false;
+  function roomValues(){return JSON.stringify([...new FormData(roomForm)]);}
+  function showRoomEditor(officeData){
+    if(roomEditor.open||roomSaving)return;
+    if(!state.logged){showAppView('officeSetup');el('officeLogin').elements.operatorKey.focus();return;}
+    const office=officeData?.office;
+    state.editing=office?{id:office.id,revision:office.revision,state:office.state}:null;
+    roomForm.reset();
+    el('officeSeatRows').replaceChildren();
+    el('officeRoomEditorTitle').textContent=office?'编辑办公室与参与者':'新建办公室';
+    if(office){
+      roomForm.elements.projectId.value=office.projectId??'';
+      roomForm.elements.title.value=office.title;
+      roomForm.elements.goal.value=office.goal;
+      for(const seat of officeData.seats.filter(s=>s.enabled))addSeat(seat);
+      refreshSeatChoices();
+      document.querySelector('.office-room-actions').open=false;
+    }
+    roomDraft=roomValues();
+    roomEditor.showModal();
+    roomForm.elements.title.focus();
+  }
+  function closeRoomEditor(){
+    state.editing=null;
+    roomEditor.close();
+    roomForm.reset();
+    el('officeSeatRows').replaceChildren();
+  }
+  async function cancelRoomEditor(){
+    if(roomSaving)return;
+    if(roomValues()!==roomDraft && !(await confirmAction('未保存的名字、介绍和参与者修改会丢失。确定退出编辑？')))return;
+    closeRoomEditor();
+  }
+  el('officeCreateButton').onclick=()=>{el('officeRoomPicker').close();showRoomEditor();};
+  el('officeEmptyCreate').onclick=()=>showRoomEditor();
+  el('officeInviteMembers').onclick=()=>{
+    if(!state.office)return;
+    showRoomEditor(state.office);
+    el('officeAddSeat').click();
+  };
+  el('officeRoomEditorClose').onclick=cancelRoomEditor;
+  el('officeCancelEdit').onclick=cancelRoomEditor;
+  roomEditor.addEventListener('cancel',event=>{event.preventDefault();void cancelRoomEditor();});
   el('officeRoomSearch').addEventListener('input', e => {state.roomQuery = e.target.value;renderRoomChoices();});
   el('officeRoleSearch').addEventListener('input', e => {state.roleQuery = e.target.value;renderRoleDirectory();});
   el('officeRoleFilter').addEventListener('change', e => {state.roleFilter = e.target.value;renderRoleDirectory();});
@@ -1113,6 +1415,11 @@
     }
     layoutScene(desks.querySelectorAll('.office-desk').length);if(state.scene.autoFit)requestAnimationFrame(()=>fitScene());
   }
+  function revealReplay(player){
+    if(!player.active||state.appView!=='officeRooms'||state.roomTab!=='officeCanvas')return;
+    el('officeReplay').open=false;
+    el('officeReplay').scrollIntoView({block:'start',behavior:'instant'});
+  }
   const replayController=new window.MindPondOfficeReplay.Player({scene:scenePlayer,fetchPage:args=>api('replay',args),prepare:prepareReplayParticipants,restore:()=>{window.MindPondOfficeCollaboration?.restoreLayout?.();if(state.office){state.deskSnapshot=null;renderOffice();}},view:{
     change(player){
       el('officeReplay').classList.toggle('is-active',player.active);el('officeReplayTransport').hidden=!player.active&&!player.loading;el('officeScenePreview').disabled=player.active||player.loading;el('officeActionPreview').disabled=player.active||player.loading;
@@ -1126,6 +1433,11 @@
     },
     loading(done,total){el('officeReplayProgress').textContent=`正在读取历史事件：${done} / ${total}`;},
     loaded(meta,player){
+      requestAnimationFrame(()=>{
+        if(player.meta!==meta || !player.active || player.loading || state.appView!=='officeRooms'||state.roomTab!=='officeCanvas')return;
+        revealReplay(player);
+        el('officeReplayPlay').focus({preventScroll:true});
+      });
       window.MindPondOfficeCollaboration?.renderParallel?.(player);
       el('officeReplayFrom').value=String(meta.fromSeq);el('officeReplayTo').value=String(meta.toSeq);
       el('officeReplayBounds').textContent=(meta.threadId?'仅此对话':'所选区间')+` · ${meta.count} 个事件 · #${meta.fromSeq} 至 #${meta.toSeq}`;
@@ -1167,7 +1479,7 @@
   }
   el('officeReplay').addEventListener('toggle',()=>{if(el('officeReplay').open)void run(refreshReplayIndex);});
   el('officeReplayRange').onsubmit=event=>{event.preventDefault();void run(async()=>{if(!state.office)return;await replayController.load(state.office.office.id,el('officeReplayFrom').valueAsNumber,el('officeReplayTo').valueAsNumber,undefined,window.MindPondOfficeCollaboration?.replayFilters?.()??{});});};
-  el('officeReplayPlay').onclick=()=>{replayController.play();if(replayController.active){el('officeReplay').open=false;el('officeStage').scrollIntoView({block:'center',behavior:'instant'});}};el('officeReplayPause').onclick=()=>replayController.pause();
+  el('officeReplayPlay').onclick=()=>{replayController.play();revealReplay(replayController);};el('officeReplayPause').onclick=()=>replayController.pause();
   el('officeReplayPrevious').onclick=()=>replayController.seek(replayController.index-1);el('officeReplayNext').onclick=()=>replayController.seek(replayController.index+1);
   el('officeReplayInspect').onclick=()=>{const e=replayController.events[replayController.index];if(e)void run(()=>e.detailAvailable?showRecord({eventSeq:e.seq},'事件 #'+e.seq):showDetail('事件 #'+e.seq,e));};
   el('officeReplaySeek').oninput=()=>replayController.seek(Number(el('officeReplaySeek').value));
@@ -1177,11 +1489,10 @@
   el('officeScenePreview').onclick = () => scenePlayer.demo(el('officeActionPreview').value);
   el('officeSceneMotion').onclick = () => {const on=!scenePlayer.motion;scenePlayer.setMotion(on);el('officeSceneMotion').setAttribute('aria-pressed',String(!on));el('officeSceneMotion').textContent=on?'暂停动态':'开启动效';};
   el('officeSceneList').onclick = () => {const list=el('officeCanvas').classList.toggle('is-list');el('officeSceneList').setAttribute('aria-pressed',String(list));el('officeSceneList').textContent=list?'场景视图':'列表视图';scenePlayer.list=list;scenePlayer.stop();if(!list)requestAnimationFrame(()=>{layoutScene(el('officeDesks').querySelectorAll('.office-desk').length);fitScene();scenePlayer.startIdle();});};
-  el('officeSceneFit').onclick = fitScene;
+  el('officeSceneFit').onclick = fitAll;
   el('officeSceneZoomOut').onclick = () => zoomScene(state.scene.scale / 1.2);
   el('officeSceneZoomIn').onclick = () => zoomScene(state.scene.scale * 1.2);
   el('officeSceneReset').onclick = () => {Object.assign(state.scene, {scale: 1, x: 20, y: 20, autoFit: false});applyScene();};
-  el('officeCancelEdit').onclick = () => {state.editing = null;el('officeCreate').querySelector('summary').textContent = '＋ 创建空办公室';el('officeRoomForm').reset();el('officeSeatRows').replaceChildren();el('officeCreate').open = false;};
   const stage = el('officeStage'), pointers = new Map();
   let gesture;
   const midpoint = () => {const p = [...pointers.values()];return {x: (p[0].x + p[1].x) / 2, y: (p[0].y + p[1].y) / 2, distance: Math.hypot(p[1].x - p[0].x, p[1].y - p[0].y)};};
@@ -1210,7 +1521,7 @@
   }, {passive: false});
   stage.addEventListener('keydown', e => {
     if (e.target !== stage) return;
-    if (e.key === '0') fitScene();
+    if (e.key === '0') fitAll();
     else if (e.key === '+' || e.key === '=') zoomScene(state.scene.scale * 1.2);
     else if (e.key === '-') zoomScene(state.scene.scale / 1.2);
     else if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
@@ -1221,7 +1532,7 @@
     e.preventDefault();
   });
   document.addEventListener('keydown', e => {
-    if (!state.expanded || el('officeRoleInspector').open || el('officeDetailDialog').open || el('officeConfirm').open) return;
+    if (e.defaultPrevented || !state.expanded || el('officeRoleInspector').open || el('officeDetailDialog').open || el('officeConfirm').open) return;
     if (e.key === 'Escape') {setExpanded(null);return;}
     if (e.key === 'Tab') {
       const focusable = [...el(state.expanded).querySelectorAll('button:not(:disabled),input,select,[tabindex="0"]')].filter(n => n.getClientRects().length);
@@ -1262,6 +1573,8 @@
         ),
         button('修改成员', () => {
           state.editingProject = p;
+          el('officeAddProject').open=true;
+          el('officeProjectForm').elements.title.focus();
           el('officeProjectForm').elements.title.value = p.title;
           for (const option of members.options) option.selected = p.members.includes(option.value);
         }),
@@ -1278,6 +1591,7 @@
       );
       box.append(n);
     }
+    if(!box.children.length)box.append(make('p','暂无项目。需要在多间办公室复用成员授权时，再创建项目。'));
     directoryFooter(box,'projects',state.data.directory?.projects,'项目');
     if ([...pick.options].some((o) => o.value === old)) pick.value = old;
   }
@@ -1289,27 +1603,28 @@
     agent.name = 'roleId';agent.required=true;agent.append(new Option('请选择角色',''));
     for (const a of seatChoices()) {
       const option = make('option', a.name);
-      option.value = a.value;
+      option.value = a.value;option.disabled=!!a.disabled;
       agent.append(option);
     }
     if (data) {
       const mapped=state.data.characters?.mappings.find(m=>m.seat_id===data.id);
       agent.value=mapped?.role_id??'';
     }
-    const name = input(data?.label ?? '', '可选，留空使用人物名字');
+    agent.onchange=refreshSeatChoices;
+    const name = input(data?.label ?? '', '留空使用角色名');
     name.name = 'label';
     name.required = false;
     name.maxLength = 120;
-    const role = input(data?.role??'member','例如：整理资料、核对证据');role.name='role';role.maxLength=80;
+    const role = input(data?.role==='member'?'':data?.role??'','例如：核对证据');role.name='role';role.maxLength=80;
     row.append(
       label('参与角色', agent),
-      label('在这里的称呼 / 分工（自定义）', name),
-      label('职责（自定义）',role),
-      button('移除', () => row.remove())
+      label('办公室称呼（可选）', name),
+      label('职责（可选）',role),
+      button('移除', () => {row.remove();refreshSeatChoices();})
     );
     el('officeSeatRows').append(row);
   }
-  async function openOffice(id) {
+  async function openOffice(id, resumeTab) {
     if ((state.containerDirty||window.MindPondOfficeRules?.hasDraft?.()||window.MindPondOfficeResources?.hasDraft?.()||window.MindPondOfficeGuidedTasks?.hasDraft?.()) && !(await confirmAction('有尚未保存的内容，仍要切换办公室？'))) return;
     state.containerDirty = false;
     replayController.close();state.replayIndexRoom=null;
@@ -1318,12 +1633,19 @@
     state.loading = false;
     let first;
     try { first = await api('view', { officeId: id }); }
-    finally { if (generation === state.generation) state.opening = false; }
+    finally {
+      if (generation === state.generation) {
+        state.opening = false;
+        if(!state.office&&!first)el('officeWorkspaceEmpty').hidden=false;
+      }
+    }
     if (generation !== state.generation || !state.logged) return;
+    el('officeRoomPicker').close();
+    el('officeMessageSearch').reset();
     scenePlayer.reset();
     state.office = first;state.mail=null;state.mailGeneration++;
     state.scene.autoFit = true;
-    state.scene.room = id;
+    state.scene.zone = null;
     state.itemsCursor = first.nextItemsAfterId;
     state.materialsCursor = first.nextMaterialsAfterId;
     state.itemsPaged = false;
@@ -1333,12 +1655,17 @@
     await closeOfficeDetail(true);
     renderOffice();
     el('officeView').hidden = false;
-    el('officeView').scrollTop = 0;
+    el('officeApp').scrollTop = 0;
     el('officeWorkspaceEmpty').hidden=true;
-    showAppView('officeRooms');setRoomTab('officeCanvas');
+    showAppView('officeRooms');
+    // Use the tab's normal activation path, including lazy reads of discussions and scripts.
+    const tab=resumeTab && [...document.querySelectorAll('[data-room-tab]')].find(
+      t=>t.dataset.roomTab===resumeTab && !t.hidden && !t.disabled
+    );
+    if(tab)tab.click();
+    else setRoomTab('officeCanvas');
     renderRoomChoices();
     requestAnimationFrame(()=>fitScene());
-
   }
   function seatName(id) {
     return state.office?.seats.find((s) => s.id === id)?.label ?? roleChoices().find(r=>r.id===id)?.name ?? id ?? '用户';
@@ -1352,10 +1679,20 @@
     const mapping=state.data?.characters?.mappings.find(m=>m.seat_id===seat.id);
     return roleChoices().find(r=>r.id===mapping?.role_id);
   }
-  function openOfficeDetail() {
+  let detailRevision=0;
+  function beginDetailRead() {
+    const version=++detailRevision;
+    const {appView,roomTab,generation,authEpoch}=state;
+    return ()=>version===detailRevision && state.logged && generation===state.generation &&
+      authEpoch===state.authEpoch && appView===state.appView && roomTab===state.roomTab;
+  }
+  function openOfficeDetail(title) {
+    detailRevision++;
+    el('officeDetailTitle').textContent=title;
     const dialog = el('officeDetailDialog');
     el('officeDetail').hidden = false;el('officeDetailStatus').hidden = true;
     if (!dialog.open) dialog.showModal();
+    dialog.scrollTop=0;
     return el('officeDetail');
   }
   el('officeReplyWaitRoles').onclick=()=>run(async()=>{
@@ -1363,13 +1700,14 @@
     if(!officeId||!await closeOfficeDetail())return;
     if(generation!==state.generation||epoch!==state.authEpoch||!state.logged)return;
     const container=document.createElement('section');
-    openOfficeDetail().replaceChildren(container);
+    openOfficeDetail('等待回复').replaceChildren(container);
     await window.MindPondOfficeReplyWait.mountRoles({container,api,officeId,
       current:()=>state.logged&&epoch===state.authEpoch&&generation===state.generation&&container.isConnected&&el('officeDetailDialog').open});
   });
   async function closeOfficeDetail(force = false) {
     if (!force && state.detailSaving) return false;
     if (!force && state.containerDirty && !(await confirmAction('放弃尚未保存的容器修改？'))) return false;
+    detailRevision++;
     state.containerDirty = false;el('officeDetailDialog').close();el('officeDetail').hidden = true;
     return true;
   }
@@ -1378,7 +1716,7 @@
   async function editContainer(record) {
     if (state.containerDirty && !(await confirmAction('放弃尚未保存的容器修改？'))) return;
     state.containerDirty = false;
-    const room=state.office.office.id, box=openOfficeDetail();box.replaceChildren();
+    const room=state.office.office.id, box=openOfficeDetail('自定义容器');box.replaceChildren();
     const title=input(record.title??'', '容器名字'), content=make('textarea'), format=make('select');
     title.maxLength=200;content.rows=12;content.maxLength=65536;
     for(const [value,name] of [['text','文本'],['json','JSON']]){const o=make('option',name);o.value=value;format.append(o);}
@@ -1401,7 +1739,7 @@
         await api('containers',{...payload,key:attempt.key});state.containerDirty=false;await closeOfficeDetail(true);await updateOffice();notice('容器已保存。');
       } finally {state.detailSaving = false;el('officeDetailClose').disabled = false;fields.forEach(n => n.disabled = false);}
     });
-    box.append(make('h3','自定义容器'),label('名字',title),label('内容格式',format),label('内容',content),save);
+    box.append(label('名字',title),label('内容格式',format),label('内容',content),save);
     if(record.revision)box.append(button('归档容器',async()=>{
       if(state.detailSaving)return;
       if(state.office?.office.id!==room)throw Error('办公室已切换。');
@@ -1453,12 +1791,15 @@
       const row=make('details');row.className='office-mail';row.dataset.message=m.id;row.dataset.state=m.state;row.open=previous?.open??false;mailRenderVersions.set(row,version);
       const summary=make('summary'),badge=make('span',mailStates[m.state]??m.state);badge.className='office-mail-state';
       summary.append(badge,make('strong',`${m.senderName} → ${m.recipientName}`),make('small',new Date(m.sentAt).toLocaleString()));
+      const snippet=make('span',(m.body??'').replace(/\s+/g,' ').trim().slice(0,160));
+      snippet.className='mail-snippet';
+      summary.append(snippet);
       row.append(summary,window.MindPondOfficeMarkdown.render(m.body));
       if(m.bodyTruncated)row.append(make('p','此处为摘要。打开完整消息查看全部正文。'));
       if(m.state==='processing')row.append(button('中止 / 重新安排',()=>window.MindPondOfficeOperations?.recover(m)));
       if(m.result)row.append(make('h4','处理反馈'),window.MindPondOfficeMarkdown.render(m.result));
       if(m.resultTruncated)row.append(make('p','处理反馈为摘要。打开完整消息查看全部反馈。'));
-      row.append(button('打开完整消息',async()=>{const room=state.office.office.id,generation=state.generation;const r=await api('message',{officeId:room,messageId:m.id});if(generation===state.generation&&state.logged)showDetail('消息 · '+(mailStates[r.message.state]??r.message.state),r.message);}));
+      row.append(button('打开完整消息',async()=>{const current=beginDetailRead();const r=await api('message',{officeId:state.office.office.id,messageId:m.id});if(current())showDetail('消息 · '+(mailStates[r.message.state]??r.message.state),r.message);}));
       row.append(button('查看相关经验',()=>window.MindPondOfficeCollaboration?.openLearning?.(m.id)));
       row.append(button('查看后续回复',()=>loadMail({threadId:m.id,reset:true})));
       row.append(button('回放这段对话',async()=>{const room=state.office.office.id,generation=state.generation;const meta=await api('replay',{action:'index',officeId:room,threadId:m.id});if(generation!==state.generation||!state.logged)return;setRoomTab('officeCanvas');el('officeReplay').open=true;await replayController.load(room,meta.firstSeq,meta.lastSeq,m.id);}));
@@ -1468,7 +1809,15 @@
     if(mail?.hasMore)nodes.push(button('加载更早消息',()=>loadMail({more:true})));
     for(let i=0;i<nodes.length;i++)if(box.children[i]!==nodes[i])box.insertBefore(nodes[i],box.children[i]??null);
     while(box.children.length>nodes.length)box.lastElementChild.remove();
-    el('officeMessageStatus').textContent=(mail?.threadId?'正在查看一条消息及其后续回复':'已展示 '+(mail?.messages.length??0)+' 条')+(mail?.query||mail?.status!=='all'||mail?.threadId?' · 保留筛选并自动同步':'')+' · 每次最多保留200条 · 查看不领取或完成消息';
+    const filters=[];
+    if(mail?.query)filters.push('“'+mail.query+'”');
+    if(mail?.status && mail.status!=='all')filters.push(mailStates[mail.status]??mail.status);
+    if(mail?.correspondent)filters.push('已按人物筛选');
+    if(mail?.since||mail?.until)filters.push('已按时间筛选');
+    if(mail?.threadId)filters.push('后续回复');
+    const count=mail?.messages.length??0;
+    el('officeMessageStatus').textContent=filters.length||mail?.hasMore?
+      [...filters,'已展示 '+count+' 条',...(mail?.hasMore?['最多保留 200 条']:[])].join(' · '):'';
   }
   async function loadMail({more=false,refresh=false,threadId,reset=false}={}){
     if(!state.office)return;
@@ -1500,6 +1849,10 @@
     el('officeGoal').textContent = o.goal;el('officeGoal').title = o.goal;
     el('officeRoomMeta').textContent =
       `${officeStates[o.state]??o.state} · ${data.seats.filter(s=>s.enabled).length} 位参与者`;
+    const archived=['completed','cancelled'].includes(o.state);
+    const occupied=data.seats.some(s=>s.enabled);
+    el('officeReplyWaitRoles').hidden=archived||!occupied;
+    el('officeInviteMembers').hidden=archived||occupied;
     const seatItemsTab=el('officeTabTasks');
     seatItemsTab.hidden=!data.items.length;
     if(seatItemsTab.hidden&&state.roomTab===seatItemsTab.dataset.roomTab)setRoomTab('officeCanvas');
@@ -1538,34 +1891,24 @@
             await updateOffice();
           })
         );
-    if (!['completed', 'cancelled'].includes(o.state))
-      controls.append(
-        button('编辑办公室与参与者', async () => {
-          if (!(await confirmAction('保存后会更新办公室分工，并撤销受影响工作项的领取凭据；角色的聊天绑定与知识保留。继续编辑？')))
-            return;
-          state.editing = { id: o.id, revision: o.revision, state: o.state };
-          el('officeCreate').querySelector('summary').textContent = '编辑办公室：' + o.title;
-          const f = el('officeRoomForm');
-          f.elements.projectId.value = o.projectId ?? '';
-          f.elements.title.value = o.title;
-          f.elements.goal.value = o.goal;
-          el('officeSeatRows').replaceChildren();
-          for (const seat of data.seats.filter((s) => s.enabled)) addSeat(seat);
-          el('officeCreate').open = true;
-          document.querySelector('.office-room-actions').open=false;
-        })
-      );
+    if(!archived)controls.append(button('编辑办公室与参与者',()=>showRoomEditor(data)));
     const removeOffice=button('永久删除办公室',()=>deleteRoom(o));removeOffice.className='office-danger';
     controls.append(button('查看删除影响',()=>window.MindPondOfficeCollaboration?.deleteImpact?.('office',o.id)),removeOffice);
     const people=el('officeMessagePerson');if(people){const selected=people.value;people.replaceChildren(new Option('全部人物',''),...roleChoices().map(r=>new Option(r.name,r.id)));people.value=selected;}
-    const deskSnapshot = JSON.stringify([o.id, data.seats, data.access, data.waits, data.items.filter(t => !t.archived && t.status === 'claimed'), data.facilities?.activity, data.facilities?.activity?.map(r=>[Boolean(r.hostSeenAt&&Date.now()-r.hostSeenAt<120000),Boolean(r.presenceAt&&Date.now()-r.presenceAt<120000)]), roleChoices().map(r => [r.id, r.name, r.state])]);
+    const deskSnapshot = JSON.stringify([o.id, o.state, data.seats, data.access, data.waits, data.items.filter(t => !t.archived && t.status === 'claimed'), data.facilities?.activity, data.facilities?.activity?.map(r=>[Boolean(r.hostSeenAt&&Date.now()-r.hostSeenAt<120000),Boolean(r.presenceAt&&Date.now()-r.presenceAt<120000)]), roleChoices().map(r => [r.id, r.name, r.state])]);
     if (state.deskSnapshot !== deskSnapshot) {
       state.deskSnapshot = deskSnapshot;
       const focusedSeat = document.activeElement?.closest('[data-seat]')?.dataset.seat;
     const desks = el('officeDesks');
+    const roster=el('officeLiveSeats');
+    const activeSeats=data.seats.filter(s=>s.enabled);
+    const focusedMember=roster.contains(document.activeElement)?document.activeElement.dataset.member:null;
+    roster.replaceChildren();
+    el('officeRosterCount').textContent=activeSeats.length+' 人';
+    el('officeLiveRoster').hidden=!activeSeats.length;
     meetingScene.prepareRebuild();scenePlayer.stop();
     desks.replaceChildren();
-    for (const seat of data.seats.filter((s) => s.enabled)) {
+    for (const seat of activeSeats) {
       const node = button('', () => showSeat(seat));
       node.className = 'office-desk';
       node.dataset.seat = seat.id;
@@ -1628,10 +1971,30 @@
       if(pending){papers.textContent=String(pending);body.append(make('small',`待处理消息 ${pending} 条`));}
       if(activity?.waitingUntil>Date.now())body.append(make('small','服务端记录：等待消息中'));
       body.title=[...body.children].map(n=>n.textContent).join('\n');
+      const member=button('',()=>showSeat(seat));
+      member.dataset.member=seat.id;
+      member.dataset.busy=node.dataset.busy;
+      const initial=make('span',Array.from(seat.label.trim())[0]??'·');
+      initial.className='office-initial';
+      initial.style.setProperty('--hue',palette[tone%palette.length]);
+      const info=make('span');
+      const memberLabel=make('strong',seat.label);
+      const memberName=characterForSeat(seat)?.name??seat.name;
+      if(memberName && memberName!==seat.label){
+        const name=make('span',memberName);
+        name.className='office-member-role';
+        memberLabel.append(name);
+      }
+      info.append(memberLabel,make('small',activity?.waitingUntil>Date.now()&&!disabled&&!activity.discussionTitle&&!taskTitle&&!processing?'正在等消息':body.children[2].textContent));
+      member.append(initial,info);
+      if(pending){const count=make('span',String(pending));count.className='office-pending';count.setAttribute('aria-label',pending+' 条待处理消息');member.append(count);}
+      member.title=body.title;
+      roster.append(member);
+      if(focusedMember===seat.id)member.focus({preventScroll:true});
       node.append(station, body);
       desks.append(node);
     }
-    if(!data.seats.some(s=>s.enabled))desks.append(make('p','这是一个空办公室，可以随时邀请角色加入。'));
+    if(!occupied)desks.append(make('p',archived?'办公室已归档，暂无在岗角色。':'还没有参与者。点击上方「邀请角色」安排工位。'));
       if (focusedSeat) [...desks.children].find(n => n.dataset.seat === focusedSeat)?.focus({preventScroll: true});
     }
     layoutScene(data.seats.filter(s => s.enabled).length);
@@ -1664,7 +2027,7 @@
         make('strong', m.label),
         make(
           'p',
-          `${m.state === 'published' ? '正文已发布' : '草稿 · 接收方不可读取'} · ${m.bytes} 字节 · ${m.chunks} 段 · ${m.version}`
+          `${m.state === 'published' ? '正文已发布' : '草稿 · 接收方不可读取'} · ${m.bytes} 字节 · ${m.chunks} 段 · ${m.version==='unversioned'?'未指定版本':m.version}`
         ),
         button('查看材料清单', () => showDetail('材料清单', m))
       );
@@ -1679,11 +2042,12 @@
     renderEvents();
   }
   function showSeat(seat) {
-    const detail = openOfficeDetail();
+    const detail = openOfficeDetail(seat.label);
     detail.replaceChildren(
-      make('h3', seat.label),
       make('p', `${characterForSeat(seat)?.name??seat.name} · ${roles[seat.role]??seat.role}`)
     );
+    const caption=[...el('officeDesks').children].find(d=>d.dataset.seat===seat.id)?.querySelector('.office-desk-caption');
+    if(caption&&!replayController.active)for(const line of [...caption.children].slice(2))detail.append(make('p',line.textContent));
     const roleId=characterForSeat(seat)?.id;
     if(roleId&&window.MindPondOfficeCollaboration?.inspectRole)detail.append(button('查看消息、材料、权限与运行控制',()=>window.MindPondOfficeCollaboration.inspectRole(roleId)));
     const prompt = `使用已配置的 MindPond HTTP MCP。用 role_sync 读取自己的身份，office_directory 查看有权访问的办公室。这里的办公室编号是 ${seat.office_id}。office_receive 取信，office_message 发信或回复，office_material 存取文本，office_container 存取自定义内容。不要读取或传递认证 token。具体如何开展工作由用户和你决定。`;
@@ -1717,12 +2081,11 @@
     }
   }
   async function showMaterial(id, number) {
-    const generation = state.generation;
+    const current=beginDetailRead();
     const r = await api('material', { materialId: id, number });
-    if (generation !== state.generation || !state.logged) return;
-    const n = openOfficeDetail();
+    if (!current()) return;
+    const n = openOfficeDetail(r.manifest.label);
     n.replaceChildren(
-      make('h3', r.manifest.label),
       make('p', `第 ${number + 1} / ${r.manifest.chunks} 段 · 用户观察读取，不替 agent 确认已读`),
       make('pre', r.chunk.content)
     );
@@ -1731,11 +2094,11 @@
     n.scrollIntoView({ block: 'nearest' });
   }
   async function showRecord(query, title) {
-    const officeId = state.office.office.id, generation = state.generation;
+    const officeId = state.office.office.id, current=beginDetailRead();
     let offset = 0, text = '', digest;
     for (let page = 0; page < 128; page++) {
       const record = await api('view', { officeId, ...query, offset });
-      if (generation !== state.generation || !state.logged) return;
+      if (!current()) return;
       if (digest && record.sha256 !== digest) throw Error('记录在分页中发生变化，请重新读取。');
       digest = record.sha256;
       if (record.offset !== offset || typeof record.content !== 'string' ||
@@ -1765,11 +2128,13 @@
     renderOffice();
   }
   function showDetail(title, data) {
-    const n = openOfficeDetail();
-    const message=typeof data.body==='string'?data.body:typeof data.body?.body==='string'?data.body.body:null;
-    n.replaceChildren(make('h3', title));
+    const n = openOfficeDetail(title);
+    const message=typeof data?.body==='string'?data.body:typeof data?.body?.body==='string'?data.body.body:null;
+    n.replaceChildren();
     if(message===null){n.append(make('pre',JSON.stringify(data,null,2)));return;}
     n.append(window.MindPondOfficeMarkdown.render(message));
+    const feedback=data.result??data.completion;
+    if(typeof feedback==='string'&&feedback.trim())n.append(make('h3','处理反馈'),window.MindPondOfficeMarkdown.render(feedback));
     if(data.quote?.body){const quote=make('blockquote');quote.append(make('strong','回复原文 · '+(data.quote.senderName??'')),window.MindPondOfficeMarkdown.render(data.quote.body));n.prepend(quote);}
     const raw=make('details');raw.append(make('summary','原始记录'),make('pre',JSON.stringify(data,null,2)));n.append(raw);
   }
@@ -1882,6 +2247,7 @@
           const changedRooms = Array.isArray(data.offices) && (JSON.stringify(data.offices)!==JSON.stringify(owner?.offices)||JSON.stringify(data.directory?.offices)!==JSON.stringify(owner?.directory?.offices));
           if (!changed) data.characters = owner?.characters;
           state.data = data;
+          if(data.taskRecording)syncRecording(data.taskRecording);
           if (changed) { renderCharacters(data.characters); refreshSeatChoices(); }
           if(JSON.stringify(data.agents)!==JSON.stringify(owner?.agents)||JSON.stringify(data.directory?.agents)!==JSON.stringify(owner?.directory?.agents)||data.connectionTemplatesRevision!==owner?.connectionTemplatesRevision||JSON.stringify(data.credentialPolicies)!==JSON.stringify(owner?.credentialPolicies)||data.credentialPolicyError!==owner?.credentialPolicyError||data.credentialIssuance!==owner?.credentialIssuance){renderAgents();el('officeAgentCount').textContent=(data.directory?.agents.total??data.agents.length)+' 个连接';}
           if (state.office && data.selectedOffice?.id===state.office.office.id && data.selectedOffice.exists===false) {
@@ -1899,7 +2265,7 @@
           }
         } catch (error) {
           if (epoch !== state.authEpoch || !state.logged) return;
-          if(error.status===401){state.logged=false;window.MindPondOfficeOperations?.reset?.();state.authEpoch++;el('officeRoleConnection').close();clearConnectionConfig();stopObserver();el('officeLogin').hidden=false;el('officeSettings').hidden=true;el('officeLoginStatus').textContent='管理会话已过期';notice('管理会话已过期，请重新登录。当前编辑草稿仍保留。',true);showAppView('officeSetup');return;}
+          if(error.status===401){clearRecording();state.logged=false;window.MindPondOfficeOperations?.reset?.();state.authEpoch++;el('officeRoleConnection').close();clearConnectionConfig();stopObserver();el('officeLogin').hidden=false;el('officeSettings').hidden=true;el('officeLoginStatus').textContent='管理会话已过期';notice('管理会话已过期，请重新登录。当前编辑草稿仍保留。',true);showAppView('officeSetup',false);return;}
           state.pollFailed = true;state.pollFailures=(state.pollFailures??0)+1;
           el('officeSync').textContent = '观察连接中断 · 正在重试，保留上次状态';
         }
@@ -1914,9 +2280,25 @@
     });
   }
   submit('officeLogin', async (data) => {
-    await api('login', {...Object.fromEntries(data),cookiePath:new URL('./api/office-admin',location.href).pathname});
+    const issue=el('officeAuthIssue');
+    issue.hidden=true;
+    try {
+      await api('login', {...Object.fromEntries(data),cookiePath:new URL('./api/office-admin',location.href).pathname});
+    } catch (error) {
+      if (error.status===403 && error.message.includes('管理凭据')) {
+        issue.textContent='请核对管理密钥。服务启用了 API 密钥时，还需展开「服务密钥与其他凭据」同时填写。';
+      } else if (error.status===429) {
+        issue.textContent='暂时无法登录。请稍后再试，或请管理员检查登录会话容量。';
+      } else {
+        issue.textContent=error.message||'连接失败，请检查服务地址与网络。';
+      }
+      issue.hidden=false;
+      issue.scrollIntoView({block:'nearest'});
+      return;
+    }
     el('officeLogin').reset();
     await refresh();
+    syncAppRoute();
     notice('用户管理已连接。');
     schedule();
   });
@@ -1924,6 +2306,31 @@
     await api('settings', { mcpUrl: data.get('mcpUrl') });
     await refresh();
     notice('接入地址已保存。请确认目标宿主可访问这个地址，并与工作台使用同一数据实例。');
+  });
+  recordingForm.addEventListener('change',()=>{
+    recordingForm.querySelector('button').disabled=recordingForm.elements.mode.value===recordingPolicy?.mode;
+  });
+  recordingForm.addEventListener('submit',async event=>{
+    event.preventDefault();
+    const epoch=state.authEpoch,button=recordingForm.querySelector('button'),fields=recordingForm.querySelector('fieldset');
+    if(!state.logged||button.disabled||fields.disabled||!recordingPolicy)return;
+    const mode=recordingForm.elements.mode.value,expectedRevision=recordingPolicy.revision;
+    fields.disabled=button.disabled=true;
+    try{
+      const updated=await api('task-recording',{mode,expectedRevision});
+      if(epoch!==state.authEpoch)return;
+      syncRecording(updated);
+      notice('当前任务效能记录 · '+modeNames[recordingPolicy.mode]);
+    }catch(error){
+      if(epoch!==state.authEpoch)return;
+      if(error.code==='stale_version'){
+        notice('其他管理页面已更改档位，请核对后再设置。',true);
+        await refresh().catch(()=>notice('读取最新档位失败，请刷新页面。',true));
+      }else notice(error.message,true);
+    }finally{
+      fields.disabled=false;
+      button.disabled=recordingForm.elements.mode.value===recordingPolicy?.mode;
+    }
   });
   el('officeAgentForm').elements.accountAccess.addEventListener('change',()=>{state.agentPrincipalEdited=false;renderAccountChoices();});
   el('officeAgentForm').elements.principal.addEventListener('input',()=>{state.agentPrincipalEdited=true;});
@@ -1937,6 +2344,7 @@
       state: 'pending',
       expectedRevision: 0
     });
+    el('officeAddAgent').open=false;
     el('officeAgentForm').reset();state.agentPrincipalEdited=false;
     await refresh();
     notice('身份已登记，尚未接入。展开该 Agent 的 HTTP MCP 配置继续。');
@@ -1950,6 +2358,7 @@
       expectedRevision: state.editingProject?.revision ?? 0
     });
     state.editingProject = null;
+    el('officeAddProject').open=false;
     el('officeProjectForm').reset();
     await refresh();
     notice('项目成员已保存，不会自动共享私人记忆或文件。');
@@ -1962,12 +2371,18 @@
       id: n.dataset.id,
       roleId,
       label: n.querySelector('[name=label]').value.trim() || character?.name || '',
-      role: n.querySelector('[name=role]').value
+      role: n.querySelector('[name=role]').value.trim()||'member'
     });});
     if (seats.some((s) => !s.roleId))
       throw Error('请先批准角色，再为每位参与者选择角色。');
+    if(roomSaving)return;
+    if(new Set(seats.map(s=>s.roleId)).size!==seats.length)throw Error('同一个角色只能安排一次，请移除重复的工位。');
+    if(state.editing && !(await confirmAction('保存会更新办公室分工，撤销受影响工作项的领取凭据，保留聊天绑定和知识。确认保存？')))return;
     const id = state.editing?.id ?? 'office-' + uuid();
-    await api('office', {
+    roomSaving=true;
+    roomForm.inert=true;
+    try{
+      await api('office', {
       id,
       ...(data.get('projectId') ? { projectId: data.get('projectId') } : {}),
       title: data.get('title'),
@@ -1975,16 +2390,18 @@
       expectedRevision: state.editing?.revision ?? 0,
       state: state.editing?.state ?? 'active',
       seats
-    });
-    state.editing = null;el('officeCreate').open=false;
-    el('officeCreate').querySelector('summary').textContent = '＋ 创建空办公室';
-    el('officeRoomForm').reset();
-    el('officeSeatRows').replaceChildren();
+      });
+    }finally{roomSaving=false;roomForm.inert=false;}
+    closeRoomEditor();
     await refresh();
     await openOffice(id);
     notice('办公室已保存。如何使用这个空间由你和参与者决定。');
   });
-  el('officeAddSeat').onclick = () => addSeat();
+  el('officeAddSeat').onclick = () => {
+    addSeat();
+    refreshSeatChoices();
+    el('officeSeatRows').lastElementChild.querySelector('select').focus();
+  };
   el('officeRoleRefresh').onclick = () => run(() => refresh(), el('officeRoleRefresh'));
   submit('officeRoleLink', async data => {
     await api('role/link', {sender:data.get('sender'),recipient:data.get('recipient'),enabled:data.get('enabled')==='true'});
@@ -2007,7 +2424,7 @@
       state.containerDirty = false;
       setExpanded(null);
       state.authEpoch++;el('officeRoleConnection').close();clearConnectionConfig();
-      await api('logout');stopObserver();
+      await api('logout');rememberRoom(null);clearRecording();stopObserver();
       replayController.close();state.replayIndexRoom=null;
       scenePlayer.reset();
       state.generation++;
@@ -2022,7 +2439,7 @@
       el('officeView').hidden = true;
       el('officeLoginStatus').textContent = '已退出管理';
       el('officeShellStatus').textContent='尚未登录管理';el('officeNavRoomCount').textContent='0';el('officeNavPending').hidden=true;el('officeWorkspaceEmpty').hidden=false;
-      el('officeCancelEdit').onclick();showAppView('officeSetup');
+      closeRoomEditor();showAppView('officeSetup');
       el('officeAgentList').replaceChildren();
       el('officeRoomList').replaceChildren();
       for(const id of ['officeApplications','officeCharacterList','officeRoleMessages','officeRoleLinks','officeRoleEvents'])el(id).replaceChildren();
@@ -2040,12 +2457,15 @@
   }}));
   if(window.MindPondOfficeResources?.mount)Object.assign(window.MindPondOfficeResources,window.MindPondOfficeResources.mount({getState:()=>state,api,run,setRoomTab,notice,confirmAction,download}));
   if(window.MindPondOfficeOperations?.mount)Object.assign(window.MindPondOfficeOperations,window.MindPondOfficeOperations.mount({getState:()=>state,api,run,showDetail,notice,confirmAction,download,openOffice,refreshOffice:()=>loadMail({refresh:true})}));
-  syncAppRoute();
-  api('state')
-    .then(async () => {
-      await refresh();
-      if(state.appView==='officeRooms'&&state.data.offices.length){const chosen=state.data.offices.find(o=>o.state==='active')??state.data.offices[0];await openOffice(chosen.id);}
-      schedule();
-    })
-    .catch(() => {el('officeShellStatus').textContent='请先登录管理';showAppView('officeSetup');});
+  refresh().then(()=>{
+    syncAppRoute();
+    schedule();
+  }).catch(error=>{
+    el('officeShellStatus').textContent='请先登录管理';
+    showAppView('officeSetup',false);
+    if(error.status!==401)notice('未能读取协作空间。'+(error.message||'请检查网络后重试。'),true);
+  }).finally(()=>{
+    el('officeApp').setAttribute('aria-busy','false');
+    el('officeLoading').hidden=true;
+  });
 })();

@@ -14,10 +14,16 @@ npm pack
 
 `npm pack` 会先构建，打包编译产物、工作台、使用文档和示例；不包含数据库、模型、日志、开发源码或 `.env`。`zod` 是直接依赖，不再借用 MCP SDK 的传递依赖。
 
-在另一个目录安装生成的实际 tgz 文件：
+推荐在生产使用[完整离线运行目录](history.md)，或在源码根目录运行 `npm ci`。这两种方式都已锁定 SQLite 构建依赖。
+
+**以 tgz 集成时**，npm 会忽略子包内的 overrides。请先在消费项目根目录锁定 MindPond 使用的 tar，否则 SQLite 依赖链仍可能装入有安全告警的 7.x。本例从空目录开始，已有 package.json 时跳过初始化。
 
 ```bash
-npm install /absolute/path/to/mindpond-0.1.0.tgz
+npm init -y
+npm pkg set overrides.mindpond.sqlite3.tar=8.1.9
+npm install /absolute/path/to/mindpond-0.2.0.tgz
+npm ls tar
+npm audit --omit=dev
 npx mindpond-server
 ```
 
@@ -169,4 +175,4 @@ Codex、Claude Code、OpenCode 的实际客户端版本、基础接入和增强 
 
 ## 可选模型与 GPU 依赖
 
-默认 CPU / 精确索引。作为 npm 包安装时，可用 `ONNXRUNTIME_NODE_INSTALL=skip npm install mindpond` 跳过 ONNX Runtime 额外 CUDA 二进制下载；仓库 `.npmrc` 已设置同样默认。需要 GPU 的管理员再显式选择后端与安装对应运行库，见 [模型、设备与索引](embedding-profiles.md)。若 npm 镜像尚未同步 shrinkwrap 中钉住的版本，可只为本次命令指定 `--registry=https://registry.npmjs.org`，不必修改全局 registry。
+基础包不含 ONNX。启用向量检索时按[可选推理运行库](../examples/local-inference/README.md)独立安装，默认使用 CPU 和精确索引。需要 GPU 的管理员再显式选择后端与安装对应运行库，见 [模型、设备与索引](embedding-profiles.md)。若 npm 镜像尚未同步 shrinkwrap 中钉住的版本，可只为本次命令指定 `--registry=https://registry.npmjs.org`，不必修改全局 registry。

@@ -20,7 +20,10 @@
     content.dataset.unread=outstanding(member.unreadPosts);content.dataset.unprocessed=outstanding(member.unprocessedPosts);
     for(const [field,label,icon] of [['unreadPosts','未读','✉'],['unprocessedPosts','未处理','▤']]){
       const metric=node('span','office-meeting-message-count '+field),symbol=node('span','office-meeting-message-icon',icon);symbol.setAttribute('aria-hidden','true');
-      metric.append(symbol,node('span','',label),node('b','',String(member[field]??'—')));counts.append(metric);
+      const amount=String(member[field]??'—');
+      metric.dataset.digits=String(amount.length);
+      metric.append(symbol,node('span','meeting-metric-name',label),node('b','',amount));
+      counts.append(metric);
     }
     content.append(name,counts);return content;
   }
@@ -44,7 +47,7 @@
     prepareRebuild(){this.capture();this.rebuilding=true;}
     reset(){
       this.capture();for(const home of this.homes.values())this.release(home);
-      this.rooms.clear();this.positions.clear();this.homes.clear();this.targets.clear();this.retries.clear();this.layer.replaceChildren();this.layer.style.height='0px';this.layer.hidden=true;this.navigation?.replaceChildren();if(this.navigation)this.navigation.hidden=true;this.desksButton=null;this.office=null;this.initialized=false;this.replay=false;this.rebuilding=false;this.suspended=false;this.relocated=false;
+      this.rooms.clear();this.positions.clear();this.homes.clear();this.targets.clear();this.retries.clear();this.layer.replaceChildren();this.layer.style.height='0px';this.layer.hidden=true;this.navigation?.replaceChildren();if(this.navigation)this.navigation.hidden=true;this.desksButton=null;this.summary=null;this.zone=null;this.office=null;this.initialized=false;this.replay=false;this.rebuilding=false;this.suspended=false;this.relocated=false;
     }
     release(home){
       const person=home.person;if(!person.dataset.meeting&&!home.node.classList.contains('is-meeting'))return;
@@ -78,6 +81,7 @@
         room.record=r;room.closed=false;
         for(const m of r.members??[])if(!room.slots.has(m.roleId)){const used=new Set(room.slots.values());room.slots.set(m.roleId,Array.from({length:8},(_,i)=>i).find(i=>!used.has(i)));}
         room.title.textContent=(r.locked?'🔒 ':'')+r.title;room.title.title=r.title+(r.locked?' · 已锁定，角色不能自行进出或结束会议':'');room.door.textContent=r.locked?'🔒 用户已锁定':'会议室入口';const joined=(r.members??[]).filter(m=>m.state==='joined'&&this.homes.has(m.roleId));
+        room.joined=joined;
         room.label.textContent=joined.length+' 人讨论中 · 未读 '+joined.reduce((n,m)=>n+(m.unreadPosts??0),0)+' · 未处理 '+joined.reduce((n,m)=>n+(m.unprocessedPosts??0),0)+'（含未读）· 普通消息留在工位';
         const progressKey=JSON.stringify(joined.map(m=>[m.roleId,m.name,m.unreadPosts,m.unprocessedPosts,room.slots.get(m.roleId)]));
         if(progressKey!==room.progressKey){
@@ -113,25 +117,100 @@
       room.chairs=Array.from({length:8},()=>{const chair=node('span','office-meeting-chair');chair.setAttribute('aria-hidden','true');room.element.append(chair);return chair;});
       for(const cls of ['north-left','north-right','west','east','south'])room.element.append(node('span','office-meeting-wall '+cls));
     }
+    // Camera targets are in world coordinates. Resolve them again after a resize or seat change.
+    bounds(zone){
+      if(this.replay||this.scene.list||!this.rooms.size)return null;
+      if(zone==='desks'){
+        const boxes=[...this.homes.values()].map(h=>this.box(h.node));
+        if(!boxes.length)return null;
+        return rect(Math.min(...boxes.map(r=>r.left))-20,Math.min(...boxes.map(r=>r.top))-50,
+            Math.max(...boxes.map(r=>r.right))+20,Math.max(...boxes.map(r=>r.bottom))+20);
+      }
+      const g=this.rooms.get(zone?.roomId)?.geometry;
+      if(g)return rect(g.x-16,g.y-12,g.x+g.width+16,g.y+g.height+12);
+      return null;
+    }
+    select(zone,automatic=true){
+      this.zone=zone;
+      this.automatic=automatic;
+      if(!this.navigation||!this.desksButton)return;
+      this.desksButton.setAttribute('aria-pressed',String(automatic&&zone==='desks'));
+      for(const room of this.rooms.values()){
+        room.navigationButton?.setAttribute('aria-pressed',String(automatic&&zone?.roomId===room.id));
+      }
+      const room=this.rooms.get(zone?.roomId);
+      this.summary.hidden=!room||room.closed;
+      if(this.summary.hidden){
+        if(this.summary.dataset.content){
+          this.summary.remove();
+          this.summary.replaceChildren();
+          this.summary.onclick=null;
+          delete this.summary.dataset.content;
+        }
+        return;
+      }
+      if(!this.summary.dataset.content)this.navigation.append(this.summary);
+      const key=JSON.stringify([room.id,room.progressKey]);
+      if(this.summary.dataset.content===key)return;
+      this.summary.dataset.content=key;
+      this.summary.onclick=()=>this.openDiscussion(room.id);
+      this.summary.replaceChildren(...room.joined.map(m=>{
+        const item=node('span','meeting-readout');
+        const name=node('strong','',m.name??m.roleId);
+        name.title=name.textContent;
+        item.append(name);
+        for(const [label,count] of [['未读',m.unreadPosts],['未处理',m.unprocessedPosts]]){
+          const stat=node('span','meeting-stat');
+          stat.append(node('span','meeting-metric-name',label+' '),node('span','',String(count??'—')));
+          item.append(stat);
+        }
+        return item;
+      }), node('span','meeting-open','查看讨论 ›'));
+    }
     renderNavigation(){
-      if(!this.navigation)return;this.navigation.hidden=!this.rooms.size||this.replay;
+      if(!this.navigation)return;
+      this.navigation.hidden=!this.rooms.size||this.replay;
       if(!this.desksButton){
-        const desks=node('button','','工位区');desks.type='button';desks.onclick=()=>{const boxes=[...this.homes.values()].map(h=>this.box(h.node));if(boxes.length)this.focusArea(rect(Math.min(...boxes.map(r=>r.left))-30,Math.min(...boxes.map(r=>r.top))-50,Math.max(...boxes.map(r=>r.right))+30,Math.max(...boxes.map(r=>r.bottom))+30));};this.desksButton=desks;this.navigation.append(desks);
+        const desks=node('button','','工位区');
+        desks.type='button';
+        desks.onclick=()=>this.focusArea('desks');
+        this.desksButton=desks;
+        this.summary=node('button','meeting-summary');
+        this.summary.type='button';
+        this.summary.title='未处理包含未读的消息。点击查看讨论。';
+        this.navigation.append(desks);
       }
       for(const room of this.rooms.values()){
-        if(!room.navigationButton){const button=node('button');button.type='button';button.onclick=()=>{const g=room.geometry;this.focusArea(rect(g.x-30,g.y-60,g.x+g.width+30,g.y+g.height+30));};room.navigationButton=button;this.navigation.append(button);}
-        room.navigationButton.textContent=(room.record.locked?'🔒 已锁定 · ':'会议室 · ')+room.record.title;room.navigationButton.title=room.record.title+'（'+room.label.textContent+'）';
+        if(!room.navigationButton){
+          const button=node('button');
+          button.type='button';
+          button.onclick=()=>this.focusArea({roomId:room.id});
+          room.navigationButton=button;
+          this.navigation.append(button);
+        }
+        const name=(room.record.locked?'已锁定 · ':'会议室 · ')+room.record.title;
+        const unread=room.joined.reduce((n,m)=>n+(m.unreadPosts??0),0);
+        const label=room.closed?'散会中 · '+room.record.title:name+(unread?' · '+unread+' 未读':'');
+        if(room.navigationButton.textContent!==label)room.navigationButton.textContent=label;
+        room.navigationButton.title=room.record.title+'（'+room.label.textContent+'）';
       }
+      this.select(this.zone,this.automatic);
     }
 
     layout(){
-      if(!this.rooms.size){this.layer.style.height='0px';this.layer.hidden=true;return;}
+      if(!this.rooms.size){
+        this.layer.style.height='0px';
+        this.layer.hidden=true;
+        // Reflow can move desks even with no meeting wing. Reanchor before pumping routes.
+        if(this.relocated){this.relocated=false;this.settle();}
+        return;
+      }
       this.layer.hidden=this.replay;
       const available=this.root.clientWidth-116,columns=available>=WIDTH*2+GAP?2:1;
       // Keep room positions stable until everyone has left; closing never removes a wall under a walker.
       for(const room of this.rooms.values()){
         const index=room.layoutIndex;
-        const x=58+(index%columns)*(WIDTH+GAP),y=this.root.querySelector('.office-desks').offsetTop+this.root.querySelector('.office-desks').offsetHeight+150+Math.floor(index/columns)*(HEIGHT+GAP);
+        const x=Math.round((this.root.clientWidth-columns*WIDTH-(columns-1)*GAP)/2)+(index%columns)*(WIDTH+GAP),y=this.root.querySelector('.office-desks').offsetTop+this.root.querySelector('.office-desks').offsetHeight+150+Math.floor(index/columns)*(HEIGHT+GAP);
         const previous=room.geometry;room.geometry=geometry(x+this.root.clientLeft,y+this.root.clientTop);room.element.style.left=x+'px';room.element.style.top=y+'px';
         room.element.classList.toggle('is-closing',room.closed);
         room.title.disabled=room.closed;

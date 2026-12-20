@@ -35,13 +35,18 @@ try {
   assert.ok(!names.some(name=>name.split('/').includes('node_modules')),'Packaged examples must exclude installed dependencies');
   assert.ok(names.includes('LICENSE')&&names.includes('THIRD_PARTY_NOTICES.md')&&names.includes('licenses/dependencies.txt'));
   assert.ok(names.every(n => !/^(data|logs|models|src|node_modules)\//.test(n) && !/\.db(?:\.|$)/.test(n) && n !== '.env'));
-  await fs.writeFile(path.join(temp, 'package.json'), '{"private":true,"type":"module"}\n');
+  // npm ignores dependency-authored overrides. Exercise the documented
+  // consumer-root pin, scoped to MindPond's SQLite install chain.
+  const {overrides:{tar}}=JSON.parse(await fs.readFile(path.join(root,'package.json'),'utf8'));
+  const pin='overrides.mindpond.sqlite3.tar='+tar;
+  const instructions=await fs.readFile(path.join(root,'docs/standalone-installation.md'),'utf8');
+  assert(instructions.includes('npm pkg set '+pin)&&instructions.includes(manifest.filename),'Update the consumer install guide');
+  await fs.writeFile(path.join(temp,'package.json'),JSON.stringify({private:true,type:'module'}));
+  await exec('npm',['pkg','set',pin],{cwd:temp,env});
   // Cached dependencies are an optimization only. This remains a real npm install.
   await exec('npm', ['install', path.join(temp, manifest.filename), '--omit=dev', '--no-audit', '--no-fund', '--prefer-offline'],
     { cwd: temp, env, timeout: 180000, maxBuffer: 4_000_000 });
   const installed = path.join(temp, 'node_modules', 'mindpond');
-  // npm ignores dependency-authored overrides. Prove the published shrinkwrap
-  // keeps patched versions in the installed consumer, not just in this repo.
   const installedTree=JSON.parse((await exec('npm',['ls','--all','--json'],{cwd:temp,env,maxBuffer:8_000_000})).stdout);
   const versions:Record<string,string[]>= {};
   const visit=(node:any)=>{for(const [name,child] of Object.entries(node.dependencies??{}) as Array<[string,any]>){if(child.version)(versions[name]??=[]).push(child.version);visit(child);}};
@@ -50,7 +55,7 @@ try {
   for(const name of Object.keys(versions))assert(!policy.baseForbiddenPackagePrefixes.some((prefix:string)=>name.startsWith(prefix)),'Default installation pulled heavyweight optional inference: '+name);
   assert(!versions.protobufjs?.some(v=>Number(v.split('.')[0])<7),'Consumer resolved vulnerable protobufjs v6');
   assert(!versions.sharp||versions.sharp.every(v=>Number(v.split('.')[1])>=35),'Consumer resolved legacy sharp');
-  assert(versions.tar?.every(v=>Number(v.split('.')[0])>=7),'Consumer resolved vulnerable tar v6');
+  assert(versions.tar?.length && versions.tar.every(v=>v===tar),'Consumer tar must match the audited installation');
   let consumerAudit:any;
   for(let attempt=0;attempt<3;attempt++){
     try{consumerAudit=JSON.parse((await exec('npm',['audit','--omit=dev','--json','--registry=https://registry.npmjs.org'],{cwd:temp,env,timeout:60000,maxBuffer:4_000_000})).stdout);break;}
@@ -116,7 +121,7 @@ try {
   assert.match(smoke.stdout, /"status":"completed"/);
   console.log('PASS clean npm tarball install: package-only save/preview/search/organize, missing-model text fallback');
 
-  // Bin launcher and hoisted vis-network assets are checked from the installed tree.
+  // Bin launcher and graph and Markdown assets are checked from the installed tree.
   const server = spawn(path.join(temp, 'node_modules/.bin/mindpond-server'), [], { cwd: temp, env, stdio: ['ignore', 'pipe', 'pipe'] });
   children.push(server);
   let output = '';
@@ -133,15 +138,15 @@ try {
   assert.equal(configuration.defaultDimension,'work');
   assert.deepEqual(configuration.definitions.slice(0,5).map((d:any)=>d.id),['profile','commitment','environment','work','practice']);
   assert(configuration.definitions.every((d:any)=>!d.label.includes('兼容')));
-  for (const route of ['/', '/health', '/vendor/vis-network.min.js', '/licenses/third-party.txt']) {
+  for (const route of ['/', '/health', '/assets/graph-renderer.js', '/assets/marked.js', '/licenses/third-party.txt']) {
     const response = await fetch(`http://127.0.0.1:${port}${route}`, { signal: AbortSignal.timeout(5000) });
     assert.equal(response.status, 200, route);
-    if (route.includes('vendor')) assert.match(response.headers.get('content-type')!, /javascript/);
+    if (route.endsWith('.js')) assert.match(response.headers.get('content-type')!, /javascript/);
     await response.arrayBuffer();
   }
   assert.ok((await fs.stat(path.join(temp, 'data', 'mindpond.db'))).isFile());
   await assert.rejects(fs.access(path.join(installed, 'data')));
-  console.log('PASS installed HTTP executable, user data directory and hoisted graph assets');
+  console.log('PASS installed HTTP executable, user data directory and graph and Markdown assets');
 
   // Use the real installed MCP SDK client, not a repository import.
   const mcpScript = `

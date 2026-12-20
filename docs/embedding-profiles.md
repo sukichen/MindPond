@@ -2,7 +2,7 @@
 
 本地推理运行库是明确选装项，基础安装不再拉取 Transformers/ONNX/Sharp。安装独立锁定目录并设置 `MINDPOND_LOCAL_INFERENCE_ROOT`，步骤见[本地运行库](../examples/local-inference/README.md)。`MINDPOND_EMBEDDING_MODE=text` 明确停用本地向量，数据保留但语义召回能力改变。
 
-MindPond 不拥有 LLM 凭据。本地 ONNX embedding / cross-encoder 只是检索组件；记忆判断、整理与关联仍由宿主执行。不设置新配置时继续使用现有 MiniLM 和可选中文通道，默认 CPU、精确余弦检索。
+本地向量检索不需要 LLM 凭据。整理默认交给宿主，也可由管理员单独配置[内置整理助手](memory-curation.md)。不设置新配置时继续使用现有 MiniLM 和可选中文通道，默认 CPU、精确余弦检索。
 
 配置把三个选择分开：
 
@@ -59,7 +59,7 @@ export EMBEDDING_MODEL_DIR=/path/to/models
 
 最多 8 个 embedding profiles、2 个可选 rerankers。配置不合法会明确拒绝启动。配置路径、模型安装与文件修改由管理员负责；HTTP 与 MCP 使用同一配置、模型目录和数据库才能共享新索引。配置变更后重启相关进程，现有 stdio MCP 需要宿主重新连接。
 
-模型目录结构是 `models/<组织>/<模型>/`，包含该模型的 tokenizer/config 文件和 ONNX 导出：q8 使用 `onnx/model_quantized.onnx`，fp32 使用 `onnx/model.onnx`，q4/fp16 分别使用对应后缀；有外部权重分片时也要完整安装。MindPond 不在启动、检索或构建时下载文件。仓库 `.npmrc` 默认跳过 ONNX Runtime 额外 CUDA 二进制下载，CPU / WebGPU 已捆绑；作为 npm 包安装时使用 `ONNXRUNTIME_NODE_INSTALL=skip npm install mindpond`。需要 CUDA 的管理员可显式设置 `ONNXRUNTIME_NODE_INSTALL=cuda12`，再按官方要求安装匹配的运行库。`revision` 是管理员版本标签，真正隔离依赖已安装 tokenizer / config / ONNX / 外部权重文件的 SHA-256。新 worker 加载前再次核对摘要，避免运行期间替换文件后仍写入旧空间。模型目录应只由管理员写入；版本变化应换目录/配置并重新启动，不要热覆盖正在使用的文件。
+模型目录结构是 `models/<组织>/<模型>/`，包含该模型的 tokenizer/config 文件和 ONNX 导出：q8 使用 `onnx/model_quantized.onnx`，fp32 使用 `onnx/model.onnx`，q4/fp16 分别使用对应后缀；有外部权重分片时也要完整安装。MindPond 不在启动、检索或构建时下载文件。基础包不含 ONNX Runtime。安装[可选推理运行库](../examples/local-inference/README.md)时可用 `ONNXRUNTIME_NODE_INSTALL=skip` 跳过额外 CUDA 二进制下载。需要 CUDA 的管理员可显式设置 `ONNXRUNTIME_NODE_INSTALL=cuda12`，再按官方要求安装匹配的运行库。`revision` 是管理员版本标签，真正隔离依赖已安装 tokenizer / config / ONNX / 外部权重文件的 SHA-256。新 worker 加载前再次核对摘要，避免运行期间替换文件后仍写入旧空间。模型目录应只由管理员写入；版本变化应换目录/配置并重新启动，不要热覆盖正在使用的文件。
 
 导出的预设是候选参数，不表示模型已安装或该硬件已支持它：
 

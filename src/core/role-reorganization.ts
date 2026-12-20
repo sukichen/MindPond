@@ -56,10 +56,13 @@ export class RoleReorganization{
   const sourceDomain=namespaces.find(n=>n.role_id===source.id)?.domain_id;
   const ownNodes=nodes.filter(n=>n.domain_id===sourceDomain);
   const scripts=await this.db.all<Row[]>(`SELECT id,role_id,revision FROM office_scripts WHERE role_id IN (${inList}) ORDER BY id`,[rs]);
-  const tasks=await this.db.all<Row[]>(`SELECT * FROM role_continuity_tasks WHERE role_id IN (${inList}) ORDER BY role_id,id`,[rs]);
+  const tasks=await this.db.all<Row[]>(`SELECT t.*,r.uid,r.revision definition_revision,d.parent_uid FROM role_continuity_tasks t
+    JOIN task_registry r ON r.role_id=t.role_id AND r.task_id=t.id
+    LEFT JOIN task_definitions d ON d.uid=r.uid AND d.revision=r.revision
+    WHERE t.role_id IN (${inList}) ORDER BY t.role_id,t.id`,[rs]);
   const checkpoints=await this.db.all<Row[]>(`SELECT * FROM role_continuity_checkpoints WHERE role_id IN (${inList}) ORDER BY role_id,scope`,[rs]);
   const artifacts=await this.db.all<Row[]>(`SELECT id,owner_role,scope,office_id,state,expires_at,upload_expires_at,lease_id,lease_until FROM office_artifacts WHERE owner_role IN (${inList}) ORDER BY id`,[rs]);
-  const seats=await this.db.all<Row[]>(`SELECT s.*,rs.role_id,o.revision office_revision FROM role_seats rs JOIN office_seats s ON s.id=rs.seat_id JOIN offices o ON o.id=s.office_id WHERE rs.role_id IN (${inList}) ORDER BY s.id`,[rs]);
+  const seats=await this.db.all<Row[]>(`SELECT s.*,rs.role_id,o.state office_state,o.revision office_revision FROM role_seats rs JOIN office_seats s ON s.id=rs.seat_id JOIN offices o ON o.id=s.office_id WHERE rs.role_id IN (${inList}) ORDER BY s.id`,[rs]);
   const chosen=(rows:Row[],keys:string[]|undefined,key='id')=>i.mode==='merge'?rows.filter(r=>(r.role_id??r.owner_role??source.id)===source.id):keys!.map(id=>{const r=rows.find(r=>r[key]===id&&(r.role_id??r.owner_role??source.id)===source.id);if(!r)fail('invalid_input','所选内容已删除或不属于来源角色，请刷新。');return r!;});
   const moved={nodes:chosen(ownNodes,i.mode==='split'?i.memoryIds:undefined),scripts:chosen(scripts,i.mode==='split'?i.scriptIds:undefined),tasks:chosen(tasks,i.mode==='split'?i.taskIds:undefined),artifacts:chosen(artifacts,i.mode==='split'?i.artifactIds:undefined),checkpoints:chosen(checkpoints,i.mode==='split'?i.checkpointScopes:undefined,'scope')};
   const movedIds=JSON.stringify(moved.nodes.map(n=>n.id)),allIds=JSON.stringify(nodes.map(n=>n.id));
@@ -85,6 +88,11 @@ export class RoleReorganization{
   if(mail.length)blockers.push(`相关角色还有 ${mail.length} 条未完成消息，请先处理归档，再预览。`);
   if(jobs.length||claimed.length)blockers.push('请先结束记忆整理，并完成或取消当前负责、审核的工作项，再预览。');
   if(guided.length)blockers.push(`来源角色还有 ${guided.length} 项未结束的办公室任务，请先完成或取消。`);
+  const currentSeats=seats.filter(s=>s.enabled&&!['completed','cancelled'].includes(s.office_state));
+  if(i.mode==='merge'&&new Set(currentSeats.map(s=>s.office_id)).size>1)
+    blockers.push('合并后不能同时加入多个办公室，请先交接岗位或保留独立分身。');
+  if(i.mode==='split'&&(i.officeIds.length>1||i.officeIds.some(id=>!currentSeats.some(s=>s.office_id===id))))
+    blockers.push('新角色只可加入一个开放或暂停中的办公室，也可以独立工作。');
   if(supervision.length)blockers.push('请先在控制台为来源角色担任主管的开放或暂停办公室调整主管。');
   if(artifacts.some(r=>r.state==='pending'&&r.expires_at>this.clock()&&r.upload_expires_at>this.clock()))blockers.push('请先完成或删除待上传附件。');
   const selected=new Set<string>(moved.nodes.map(n=>n.id)),cross=(a:string,b:string)=>selected.has(a)!==selected.has(b);
@@ -96,6 +104,9 @@ export class RoleReorganization{
    for(const office of i.officeIds)if(!seats.some(s=>s.role_id===source.id&&s.office_id===office&&s.enabled))fail('invalid_input','所选办公室不属于来源角色。');
    if(moved.artifacts.some(r=>r.scope==='office'||r.state!=='ready'||r.expires_at<=this.clock()))fail('invalid_input','拆分只迁移仍有效的角色私有或指定接收者附件。');
    if([...moved.tasks,...moved.checkpoints].some(r=>r.scope&&!i.officeIds.includes(r.scope)))blockers.push('办公室工作进度需要同时选择对应办公室。');
+   const movedTasks=new Set(moved.tasks.map(t=>t.uid));
+   if(tasks.some(t=>t.parent_uid&&movedTasks.has(t.uid)!==movedTasks.has(t.parent_uid)))
+     blockers.push('父子任务须一起迁移或一起保留，请先检查任务归属。');
    // Structured source references cannot silently become invisible after moving a task.
    for(const r of [...tasks.filter(t=>t.role_id===source.id),...checkpoints.filter(t=>t.role_id===source.id)]){
     const moving=(moved.tasks.includes(r)||moved.checkpoints.includes(r));

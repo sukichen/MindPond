@@ -1,3 +1,4 @@
+import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Cross-feature lifecycle regressions. Synthetic SQLite; no host/model automation. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -58,7 +59,7 @@ try{
  });
  await test('deleting a source office preserves role-owned unsent departure drafts',async()=>{
   const duty=roles.map((r,n)=>({id:'draft-seat-'+n,roleId:r.roleId,label:'Synthetic draft duty',role:'member'}));
-  await graph.roles.configureOffice({id:'draft-office',title:'Draft source',state:'active',expectedRevision:0,seats:duty},admin);
+  await seedHistoricalOffice(graph,{id:'draft-office',title:'Draft source',state:'active',expectedRevision:0,seats:duty},admin);
   const meeting=await graph.discussions.run({action:'create',officeId:'draft-office',title:'Draft check',question:'Synthetic draft question',doneWhen:'Preserve private draft',participants:[roles[1].roleId],key:'draft-room'},a);
   await graph.roles.configureOffice({id:'draft-office',title:'Draft source',state:'paused',expectedRevision:1,seats:duty},admin);
   const exit=await graph.discussions.run({action:'leave',id:meeting.room.id,summary:'Verified synthetic outcome',key:'exit',messages:[{recipient:roles[1].roleId,body:'Private role-owned unsent draft sentinel'}]},a);assert.equal(exit.notifications.pending,1);

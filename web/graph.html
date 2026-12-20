@@ -1,104 +1,214 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="color-scheme" content="dark">
-  <title>MindPond · 实时记忆图谱</title>
-  <link rel="stylesheet" href="./assets/graph.css?v=recall-1213">
-  <script defer src="./assets/marked.js"></script>
-  <script defer src="./assets/office-markdown.js"></script>
-  <script defer src="./assets/graph-renderer.js?v=recall-1213"></script>
-  <script defer src="./assets/graph-page.js?v=recall-1213"></script>
-</head>
-<body>
-  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
-    <defs>
-      <symbol id="searchIcon" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
-      <symbol id="fitIcon" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/><circle cx="12" cy="12" r="3"/></symbol>
-      <symbol id="pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-8 5 16 3-8h6"/></symbol>
-      <symbol id="filterIcon" viewBox="0 0 24 24"><path d="M3 7h5m4 0h9M3 17h10m4 0h4"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></symbol>
-    </defs>
-  </svg>
-  <div class="shell">
-    <header>
-      <a class="brand" href="./" aria-label="返回 MindPond 工作台">
-        <svg viewBox="0 0 36 36" class="mark" aria-hidden="true"><circle cx="18" cy="18" r="16"/><path d="M3 17q7-9 15-2t15-1M3 22q7-9 15-2t15-1M6 27q5-7 12-2t12-1"/><circle cx="19" cy="9" r="2" fill="currentColor"/></svg>MindPond
-      </a>
-      <h1>记忆图谱</h1>
-      <div class="status"><span id="signal"></span><span id="streamStatus">连接中</span></div>
-      <a class="back" href="./">工作台 ↗</a>
-    </header>
-    <main>
-      <section class="workspace" aria-label="实时记忆空间图谱">
-        <div class="toolbar">
-          <form id="searchForm" role="search">
-            <button aria-label="搜索记忆" title="搜索记忆"><svg><use href="#searchIcon"/></svg></button>
-            <input type="search" id="keyword" aria-label="按正文或标签搜索记忆" placeholder="搜索记忆正文、标签…" title="按回车搜索当前归属的全部历史，空格分隔多个关键词" maxlength="256" autocomplete="off">
-          </form>
-          <select id="owner" aria-label="记忆归属" title="按记忆归属筛选"><option value="">全部记忆（人类管理）</option></select>
-          <details id="settings">
-            <summary><svg><use href="#filterIcon"/></svg>筛选</summary>
-            <div class="panel">
-              <div class="controls">
-                <label>分类空间<select id="space"><option value="">全部空间</option></select></label>
-                <label>记忆类型<select id="type"><option value="">全部类型</option></select></label>
-                <label>显示上限<select id="limit"><option value="500">500 条</option><option value="1000" selected>1,000 条</option><option value="2000">2,000 条</option></select></label>
-                <label>渲染模式<select id="mode"><option value="auto">自动选择</option><option value="gpu">WebGL2</option><option value="canvas">Canvas 2D</option></select></label>
-              </div>
-              <label class="check"><input id="semantic" type="checkbox" checked>按向量相似度聚拢记忆</label>
-              <small id="layoutStatus" role="status"></small>
-              <label class="check"><input id="events" type="checkbox">显示原始事件记忆</label>
-              <details id="credentials"><summary>连接凭据</summary>
-                <label>服务密钥<input id="apiKey" type="password" autocomplete="off"></label>
-                <label>管理凭据<input id="operatorKey" type="password" autocomplete="off"></label>
-                <button id="connect">连接</button>
-              </details>
-              <small id="backend"></small>
-              <button id="reload">重新加载图谱</button>
-            </div>
-          </details>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <link rel="stylesheet" href="./assets/workspace.css?v=production-0.2.0-workspace-1" />
+    <script src="./assets/workspace.js?v=production-0.2.0-workspace-1" defer></script>
+    <script src="./assets/memory-activity.js?v=production-0.2.0-workspace-1" defer></script>
+    <title>MindPond · 实时记忆图谱</title>
+    <link rel="stylesheet" href="./assets/graph.css?v=production-0.2.0-workspace-1" />
+    <script defer src="./assets/marked.js"></script>
+    <script defer src="./assets/office-markdown.js"></script>
+    <script defer src="./assets/graph-renderer.js?v=production-0.2.0-workspace-1"></script>
+    <script defer src="./assets/graph-page.js?v=production-0.2.0-workspace-1"></script>
+  </head>
+  <body class="mp-app" data-surface="graph">
+    <aside class="mp-rail" id="workspaceNav" data-navigation></aside>
+    <header class="mp-bar">
+      <button
+        class="mp-icon-btn"
+        type="button"
+        id="navToggle"
+        aria-label="收起侧栏"
+        aria-controls="workspaceNav"
+      ></button>
+      <div class="mp-location">
+        <span id="navGroup"></span>
+        <span data-icon="next"></span>
+        <strong id="navTitle"></strong>
+      </div>
+
+      <div class="mp-actions">
+        <div class="stream">
+          <i id="signal"></i>
+          <span id="streamStatus" role="status">连接中</span>
         </div>
+        <button
+          type="button"
+          id="graphPanelToggle"
+          data-icon="collapse"
+          aria-expanded="true"
+          aria-controls="graphPanel"
+        >
+          收起面板
+        </button>
+      </div>
+    </header>
+    <main class="mp-main graph-studio" id="graphWorkspace">
+      <section class="graph-tools" aria-label="搜索与筛选">
+        <form id="searchForm" role="search">
+          <button aria-label="搜索记忆" title="在图谱中搜索" data-icon="search"></button>
+          <input
+            id="keyword"
+            type="search"
+            placeholder="搜索正文或标签…"
+            aria-label="按正文或标签搜索记忆"
+            title="输入关键词后回车搜索"
+            maxlength="256"
+            autocomplete="off"
+          />
+          <kbd>/</kbd>
+        </form>
+        <select id="owner" aria-label="记忆归属" title="按记忆归属筛选">
+          <option value="">全部记忆（人类管理）</option>
+        </select>
+        <details id="settings">
+          <summary class="mp-button" data-icon="officeSetup">筛选</summary>
+          <div class="graph-settings">
+            <div class="heading">
+              <h2>图谱设置</h2>
+              <button id="clearScope" type="button">重置筛选</button>
+            </div>
+            <details id="credentials">
+              <summary>连接凭据</summary>
+              <label>
+                服务密钥
+                <input id="apiKey" type="password" autocomplete="off" />
+              </label>
+              <label>
+                管理密钥
+                <input id="operatorKey" type="password" autocomplete="off" />
+              </label>
+              <p class="mp-auth-issue" role="alert" id="graphAuthIssue" hidden></p>
+              <button id="connect" type="button">连接图谱</button>
+            </details>
+            <div class="controls">
+              <label>
+                分类空间
+                <select id="space">
+                  <option value="">全部空间</option>
+                </select>
+              </label>
+              <label>
+                记忆类型
+                <select id="type">
+                  <option value="">全部类型</option>
+                </select>
+              </label>
+              <label>
+                显示上限
+                <select id="limit">
+                  <option value="500">500 条</option>
+                  <option value="1000" selected>1,000 条</option>
+                  <option value="2000">2,000 条</option>
+                </select>
+              </label>
+              <label>
+                渲染模式
+                <select id="mode">
+                  <option value="auto">自动选择</option>
+                  <option value="gpu">WebGL2</option>
+                  <option value="canvas">Canvas 2D</option>
+                </select>
+              </label>
+            </div>
+            <label class="check">
+              <input id="semantic" type="checkbox" checked />
+              按向量相似度聚拢记忆
+            </label>
+            <small id="layoutStatus" role="status"></small>
+            <label class="check">
+              <input id="events" type="checkbox" />
+              显示原始事件记忆
+            </label>
+            <small id="backend"></small>
+            <button id="reload" type="button" data-icon="refresh">重新加载图谱</button>
+          </div>
+        </details>
+        <button type="button" id="openActivity" data-icon="officeOperations" aria-controls="activity">记忆活动</button>
+      </section>
+      <section class="graph-map" aria-label="实时记忆图谱">
         <div class="stage-wrap">
-          <div id="graphStage"></div>
+          <div
+            id="graphStage"
+            tabindex="0"
+            aria-label="记忆图谱。用方向键平移，加减键缩放，0 键显示全部节点。也可以输入关键词查找记忆。"
+          ></div>
           <div id="empty" hidden>当前范围没有记忆</div>
           <div id="tooltip" hidden></div>
           <div id="bubbles" aria-live="polite"></div>
         </div>
-        <div class="footer">
-          <div id="activityToast"><svg><use href="#pulse"/></svg><span>等待记忆活动</span></div>
-          <div class="zoom">
-            <button id="zoomOut" aria-label="缩小图谱">−</button>
-            <button id="fit" title="全景" aria-label="显示全部节点"><svg><use href="#fitIcon"/></svg></button>
-            <button id="zoomIn" aria-label="放大图谱">+</button>
+        <div class="graph-footer">
+          <button id="activityToast" type="button" data-icon="officeOperations"><span>等待记忆活动</span></button>
+          <div class="graph-zoom" role="group" aria-label="调节图谱">
+            <button id="zoomOut" type="button" aria-label="缩小图谱">−</button>
+            <button id="fit" type="button" data-icon="fit" title="显示全部节点" aria-label="显示全部节点"></button>
+            <button id="zoomIn" type="button" aria-label="放大图谱">+</button>
           </div>
         </div>
       </section>
-      <aside>
-        <div id="results" hidden></div>
-        <div id="overview">
-          <div class="heading"><h2>图谱概览</h2><span id="graphCount" role="status">正在加载图谱</span></div>
-          <div class="metrics">
-            <button id="allNodes" aria-pressed="true"><strong id="total">—</strong>记忆</button>
-            <button id="linked" title="突出有关联的记忆" aria-pressed="false"><strong id="edgeCount">—</strong>关联</button>
-            <button id="bridges" title="突出属于多个维度的记忆" aria-pressed="false"><strong id="bridgeCount">—</strong>多维记忆</button>
-            <button id="isolated" title="当前画布内没有显式关联的记忆。切换范围或加载更多可能改变结果。" aria-pressed="false"><strong id="isolatedCount">—</strong>图内孤立</button>
+      <aside id="graphPanel" aria-label="图谱信息">
+        <button
+          id="panelSize"
+          type="button"
+          aria-label="展开信息"
+          aria-expanded="false"
+          aria-controls="graphInfo"
+        ></button>
+        <div id="graphInfo">
+          <div id="results" hidden></div>
+          <div id="overview">
+            <div class="heading">
+              <h2>图谱概览</h2>
+              <span id="graphCount" role="status">正在加载图谱</span>
+            </div>
+            <div class="metrics">
+              <button id="allNodes" aria-pressed="true">
+                <strong id="total">—</strong>
+                记忆
+              </button>
+              <button id="linked" title="突出有关联的记忆" aria-pressed="false">
+                <strong id="edgeCount">—</strong>
+                关联
+              </button>
+              <button id="bridges" title="突出属于多个维度的记忆" aria-pressed="false">
+                <strong id="bridgeCount">—</strong>
+                多维记忆
+              </button>
+              <button
+                id="isolated"
+                title="当前画布内没有显式关联的记忆。切换范围或加载更多可能改变结果。"
+                aria-pressed="false"
+              >
+                <strong id="isolatedCount">—</strong>
+                图内孤立
+              </button>
+            </div>
+            <div class="heading">
+              <h2>记忆维度</h2>
+              <small>点击高亮</small>
+            </div>
+            <div class="legend"></div>
+            <div class="hint" id="layoutNote" hidden></div>
+            <div class="hint">
+              <i></i>
+              多色环表示一条记忆属于多个维度
+            </div>
           </div>
-          <div class="heading"><h2>记忆维度</h2><small>点击高亮</small></div>
-          <div class="legend"></div>
-          <div class="hint" id="layoutNote" hidden></div>
-          <div class="hint"><i></i>多色环表示一条记忆属于多个维度</div>
-        </div>
 
-        <div id="inspector" hidden></div>
-        <section id="activity">
-          <div class="heading"><h2><svg><use href="#pulse"/></svg>记忆活动</h2><small>最近记录</small></div>
-          <div id="activityFeed"><div class="feed-empty">等待记忆操作…</div></div>
-        </section>
-        <a class="license" href="./licenses/third-party.txt" target="_blank" rel="noopener">第三方许可</a>
+          <div id="inspector" hidden></div>
+          <section id="activity">
+            <div class="heading">
+              <h2 data-icon="officeOperations">记忆活动</h2>
+              <button id="graphTop" type="button">回到顶部</button>
+            </div>
+            <div id="activityFeed"><p class="feed-empty">有记忆操作时会显示在这里。</p></div>
+          </section>
+          <a class="license" href="./licenses/third-party.txt" target="_blank" rel="noopener">第三方许可</a>
+        </div>
       </aside>
+      <div id="error" role="alert" hidden></div>
     </main>
-    <div id="error" role="alert" hidden></div>
-  </div>
-</body>
+  </body>
 </html>

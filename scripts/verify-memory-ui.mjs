@@ -6,7 +6,7 @@ const source=await fs.readFile(new URL('../web/app.js',import.meta.url),'utf8');
 const html=await fs.readFile(new URL('../web/index.html',import.meta.url),'utf8');
 const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);assert.equal(ids.length,new Set(ids).size,'page IDs must be unique');
 for(const [,id] of source.matchAll(/\$\('([^']+)'\)/g))assert(ids.includes(id),'missing page control: '+id);
-const nodes=new Map();const element=id=>{if(!nodes.has(id))nodes.set(id,{value:'',textContent:'',hidden:false,checked:false,disabled:false,children:[],classList:{add(){}},replaceChildren(...c){this.children=c;},append(...c){this.children.push(...c);},onchange(){}});return nodes.get(id);};
+const nodes=new Map();const element=id=>{if(!nodes.has(id))nodes.set(id,{value:'',textContent:'',hidden:false,checked:false,disabled:false,children:[],classList:{add(){},contains(){return false}},replaceChildren(...c){this.children=c;},append(...c){this.children.push(...c);},onchange(){}});return nodes.get(id);};
 for(const [id,value] of Object.entries({query:'first query',searchLimit:'10',searchDepth:'2',searchScore:'.3',searchOwner:'role-a'}))element(id).value=value;
 const requests=[],state={selected:new Map()};let exported,apiCalls=0;
 const context=vm.createContext({$:element,state,assignmentSelection:new Map(),memoryOffices:[{id:"room",title:"Room"}],memoryRoles:[{id:'role-a',name:'Role A',state:'active'},{id:'role-b',name:'Role B',state:'active'}],performance:{now:()=>1},api:()=>new Promise((resolve,reject)=>requests.push({resolve,reject})),empty:(title,note)=>({title,note}),text:()=>({append(){}}),button:()=>({}),document:{querySelectorAll:()=>[]},console});
@@ -23,19 +23,24 @@ assert.notEqual(duplicateLabels[0],duplicateLabels[1]);assert.match(duplicateLab
 assert.equal(context.memoryRoleName(context.memoryRoles[2]),'李四');
 assert(context.ownerLabel({kind:'agent',id:'12345678-b'}).includes(duplicateLabels[1]));
 context.memoryRoles=originalRoles;
+context.memoryUI={setSearching(){},recent(){}};
 const search=source.slice(source.indexOf('async function search()'),source.indexOf('\nfunction selectionChanged()'));
 vm.runInContext('let searchRevision=0;'+search+'\nglobalThis.invoke=search;',context);
 const first=context.invoke();element('query').value='second query';element('searchOwner').value='role-b';const second=context.invoke();
 const response={results:[],recallId:'fixture'};requests[1].resolve(response);await second;const applied=element('searchSummary').textContent;assert(applied.includes('second query')&&applied.includes('Role B'));
 requests[0].resolve(response);await first;assert.equal(element('searchSummary').textContent,applied,'late first result must not overwrite current scope');assert.equal(state.search.request.ownerRoleId,'role-b');
 const clear=source.slice(source.indexOf('function clearAssignmentSelection()'),source.indexOf("on('assignSelected'"));vm.runInContext(clear,context);
-element('query').value='obsolete';const pending=context.invoke();element('searchOwner').value='role-a';element('searchOwner').onchange();requests[2].reject(Error('old request failed'));await pending;assert.equal(state.search,null);assert.match(element('searchSummary').textContent,/尚未搜索/);
+element('query').value='obsolete';const pending=context.invoke();context.assignmentSelection.set('before','old');element('searchOwner').value='role-a';element('searchOwner').onchange();
+assert.equal(context.assignmentSelection.size,0);
+assert.equal(element('searchResults').children.length,0);
+assert.equal(element('copySearch').disabled,true);
+requests[2].reject(Error('old request failed'));await pending;assert.equal(state.search,null);assert.match(element('searchSummary').textContent,/尚未搜索/);
 {
   const originalApi=context.api;
   const calls=[];
   context.button=(label,action)=>({label,action});
   context.document.createElement=()=>({append(){}});
-  context.card=()=>({append(){}});
+  context.card=()=>({append(){},querySelector:()=>({append(){}})});
   context.api=async(url,body)=>{
     calls.push(body);
     return {results:[{id:String(calls.length),depth:0,content:'full '+calls.length,score:1}],nextCursor:body.cursor?null:'opaque',remaining:body.cursor?0:1};
@@ -72,22 +77,41 @@ console.log('PASS real memory page handlers: controls present, stale searches su
 context.updateRoleConnection=()=>{};context.selectionChanged=()=>{};
 vm.runInContext(source.slice(source.indexOf('let memoryOwnersRevision='),source.indexOf('async function refreshMeta()')),context);
 for(const id of ['libraryOwner','searchOwner','assignmentRole','roleConnectionRole'])element(id).replaceChildren=function(...children){this.children=children;this.value=children[0]?.value??'';};
+for(const id of ['libraryOwner','searchOwner']){
+  const select=element(id);
+  let selected='';
+  Object.defineProperties(select,{
+    value:{get:()=>selected,set:v=>{selected=select.children.some(o=>o.value===v)?v:'';}},
+    selectedOptions:{get:()=>select.children.filter(o=>o.value===selected)}
+  });
+  select.add=option=>select.children.push(option);
+}
 const duplicateCatalog={roles:[{id:'same-id',name:'张三',state:'active',memoryCount:1},{id:'same-id',name:'张三',state:'active',memoryCount:1},{id:'different-id',name:'张三',state:'active',memoryCount:0}],offices:[]};
 context.applyMemoryOwners(duplicateCatalog);
-assert.equal(element('libraryOwner').children.length,3,'one all option and two distinct IDs, never three repeated names');
-assert.notEqual(element('libraryOwner').children[1].label,element('libraryOwner').children[2].label);
+assert.equal(element('libraryOwner').children.length,4,'all, human-only, two distinct IDs, never three repeated names');
+assert.equal(element('libraryOwner').children[1].value,'user');
+assert.notEqual(element('libraryOwner').children[2].label,element('libraryOwner').children[3].label);
 for(let i=0;i<3;i++)context.applyMemoryOwners(duplicateCatalog);
 assert.equal(element('searchOwner').children.length,3,'repeated refreshes replace choices');
 element('libraryOwner').value='same-id';element('searchOwner').value='same-id';element('assignmentRole').value='same-id';
 context.applyMemoryOwners({roles:[duplicateCatalog.roles[2]],offices:[]});
-assert.equal(element('libraryOwner').value,'');assert.equal(element('searchOwner').value,'');assert.equal(element('assignmentRole').value,'');assert(element('confirmAssignment').disabled);assert.equal(state.search,null);
+for(const id of ['libraryOwner','searchOwner']){
+  assert.equal(element(id).value,'same-id');
+  assert(element(id).selectedOptions[0].disabled,'missing owner is explicit, not all');
+}
+context.api=()=>{throw Error('unavailable scope must not reach the API');};
+await context.library();
+await assert.rejects(context.invoke(),/归属/);
+assert.equal(element('nextPage').disabled,true);
+assert.equal(element('prevPage').disabled,true);
+assert.equal(element('assignmentRole').value,'');assert(element('confirmAssignment').disabled);assert.equal(state.search,null);
 assert.match(element('librarySummary').textContent,/筛选已失效/);
 const ownerRequests=[];context.api=()=>new Promise(resolve=>ownerRequests.push(resolve));
 const stale=context.refreshMemoryOwners(),fresh=context.refreshMemoryOwners();
 ownerRequests[1]({roles:[duplicateCatalog.roles[0]],offices:[]});await fresh;
 ownerRequests[0](duplicateCatalog);await stale;
 assert.equal(context.memoryRoles.length,1,'a late owner response must not restore removed roles');
-assert.equal(element('libraryOwner').children.length,2);
+assert.equal(element('libraryOwner').children.length,3);
 context.document.querySelector=()=>null;
 const lateBackground=context.refreshMemoryOwners(true);
 context.document.querySelector=()=>({open:true});ownerRequests[2](duplicateCatalog);await lateBackground;
@@ -104,7 +128,14 @@ context.document.querySelector=()=>null;context.document.hidden=true;await conte
 console.log('PASS owner catalog: same-ID duplicates removed, same-name identities distinct, refreshed lists replace stale selections, delayed responses fenced, forms/hidden tabs preserved');
 
 // Organization lists and detail reads must not paint a previous owner's page.
-context.document.hidden=false;context.sessionStorage={getItem(){return null;},setItem(){},removeItem(){}};
+context.document.hidden=false;
+vm.runInContext(source.slice(source.indexOf('const tabState ='),source.indexOf('async function api(url'))+'globalThis.tab=tabState;',context);
+assert.equal(context.tab.read('draft'),null);
+context.tab.write('draft','retry');
+assert.equal(context.tab.read('draft'),'retry','retry keys also survive when browser storage is disabled');
+context.tab.write('draft',null);
+assert.equal(context.tab.read('draft'),null);
+context.sessionStorage={getItem(){return null;},setItem(){},removeItem(){}};
 context.ownerSelection=value=>value==='user'?{kind:'user',id:'default'}:{kind:value.split(':')[0],id:value.split(':').slice(1).join(':')};
 context.types=()=>{};context.options=()=>{};
 vm.runInContext(source.slice(source.indexOf('const requestEventPages='),source.indexOf('async function nextOrganizationBatch()')),context);
@@ -120,9 +151,10 @@ organizationRequests[2].resolve({requestId:'obsolete'});await detail;assert.equa
 assert.equal(organizationRequests.length,3,'an invalidated detail must not fetch or paint its events');
 state.request={requestId:'removed-owner'};element('orgOwner').value='agent:same-id';
 context.applyMemoryOwners({roles:[],offices:[]});assert.equal(state.request,null,'owner deletion in a different tab clears organization detail');assert.equal(element('orgOwner').value,'user');
+vm.runInContext(source.slice(source.indexOf('function lockOrganizationScope('),source.indexOf("on('seeAssist'")),context);
 vm.runInContext(source.slice(source.indexOf('async function claim(ids)'),source.indexOf('function displayOrganizationTask(')),context);
 context.scope=()=>({spaceId:'fixture',memoryType:'fact'});context.notice=()=>{};let completeClaim;
-context.api=()=>new Promise(resolve=>completeClaim=resolve);const claiming=context.claim();assert(state.claiming);assert(element('orgOwner').disabled);
+context.api=()=>new Promise(resolve=>completeClaim=resolve);const claiming=context.claim();assert(state.claiming);for(const id of ['orgOwner','orgSpace','orgType','reviewMode','claim','startRequest'])assert(element(id).disabled);
 await assert.rejects(context.claim(),/当前领取/);completeClaim({job:null});await claiming;assert(!state.claiming);assert(!element('orgOwner').disabled);
 console.log('PASS organization owner changes/deletion fence delayed lists and details; pending claims cannot overlap or change owner');
 

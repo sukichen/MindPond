@@ -50,7 +50,7 @@ export class OfficeBuilding {
                 await this.db.run('INSERT INTO role_message_waits(id,role_id,binding_id,state,started_at,expires_at,conditions) VALUES(?,?,?,?,?,?,?)', [id, b!.role_id, b!.id, 'waiting', this.clock(), this.clock() + ms,JSON.stringify({afterSeq:i.afterSeq??0,replyTo:(i as Row).replyTo??null,waitMs:ms,...((i as Row).afterTaskChange===undefined?{}:{afterTaskChange:(i as Row).afterTaskChange}),...((i as Row).replyWaitRevision!==undefined?{purpose:'sent_message_reply',sendKey:(i as Row).sendKey,policyRevision:(i as Row).replyWaitRevision}:{})})]);
                 await this.log(b!.role_id, 'wait_started', { waitId: id, replyTo: (i as Row).replyTo ?? null });
             }),
-            finish: (id, a, result, state) => this.write(async () => {
+            finish: (id, _actor, _result, state) => this.write(async () => {
                 const row = await this.db.get<Row>('SELECT role_id FROM role_message_waits WHERE id=?', [id]);
                 await this.db.run('UPDATE role_message_waits SET state=? WHERE id=?', [state, id]);
                 if (row)

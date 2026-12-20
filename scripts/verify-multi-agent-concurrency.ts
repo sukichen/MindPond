@@ -34,6 +34,7 @@ try {
     'memory_organization_commit','work_task_claim','work_task_transition'])assert(names.includes(name),name);
   for(const name of ['memory_l3_commit','memory_dedupe_resolve','memory_organization_request_start'])
     assert(!names.includes(name),'work catalog must omit '+name);
+  assert(!names.some(name=>/^(office_|role_)/.test(name)), 'Library work clients lack a registered Office identity');
   const cap=await call(a,'memory_capabilities');
   assert.equal(cap.mcpConnection.toolProfile,'work');
   assert.deepEqual(cap.mcpConnection.availableTools,names);

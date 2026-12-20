@@ -1,3 +1,4 @@
+import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Transport, identity, task state, and the temporary-to-durable discussion boundary. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -60,7 +61,7 @@ try{
     const approved=await graph.roles.review({applicationId:application.applicationId,expectedRevision:application.revision,action:'approve'},human);
     role[chat]=approved.roleId;
   }
-  for(const officeId of ['studio','other'])await graph.roles.configureOffice({
+  for(const officeId of ['studio','other'])await seedHistoricalOffice(graph,{
     id:officeId,title:officeId,state:'active',expectedRevision:0,
     seats:Object.entries(role).map(([name,roleId])=>({id:officeId+'-'+name,roleId,label:name,role:'member'}))
   },human);
@@ -84,6 +85,8 @@ try{
   await new Promise(resolve=>setTimeout(resolve,100));
   assert(!waitingFinished,'an idle role should still be waiting before assignment');
   const created=(await task('lead',assignment)).task;
+  assert.equal(created.origin,'supervisor');assert.match(created.uid,/^task_[a-f0-9]{32}$/);
+  assert.equal((await task('lead',assignment)).task.uid,created.uid);
   const wake=await waiting;
   assert.equal(wake.status,'task_update');
   assert.equal(wake.wakeReason,'task_update');
@@ -316,7 +319,7 @@ try{
   await task('lead',{action:'dispatch',batch:{...batch,briefMaterialId:otherMaterial.materialId}},'not_found');
   await task('lead',{action:'dispatch',batch:{...batch,assignments:[batch.assignments[0],{...batch.assignments[1],ownerId:'not-a-member'}]}},'invalid_input');
   const dispatched=await task('lead',{action:'dispatch',batch});
-  assert(dispatched.tasks.every((t:any)=>!t.replayed),'the failed batch must roll back all writes');
+  assert(dispatched.tasks.every((t:any)=>t.uid&&t.origin==='supervisor'&&!t.replayed),'the failed batch must roll back all writes');
   assert.deepEqual((await task('lead',{action:'dispatch',batch})).tasks.map((t:any)=>t.replayed),[true,true]);
   const mixedDispatch=await task('lead',{action:'dispatch',batch:{...batch,assignments:[
     batch.assignments[0],{...batch.assignments[1],key:'different-batch-same-brief'}
@@ -719,6 +722,16 @@ try{
   assert.equal(recorded.assessment.taskAcceptance.accepted,1);
   assert.equal(recorded.assessment.recordCall,undefined);
   const currentFailure=(await inOther('lead',{action:'get',taskId:two.id})).task;
+  const originalSource={kind:'guided',officeId:observedOffice,taskId:two.id};
+  const original=await graph.taskRegistry.assess({source:originalSource},human);
+  const correction=await graph.taskRegistry.assess({source:originalSource,decision:{uid:original.uid,version:original.current!.version,
+    expectedSourceRevision:original.sourceRevision,expectedReviewRevision:1,key:'late',verdict:'reject',note:'Missing step'}},human);
+  assert.equal(correction.firstPassed,true);
+  assert.equal(correction.finalPassed,false);
+  const changed=await release(observedOffice);
+  assert.equal(changed.taskAcceptance.accepted,0);
+  assert.equal(changed.reasons[0].code,'acceptance_corrected');
+  assert.notEqual(changed.snapshotId,hold.snapshotId);
   await graph.guidedTasks.run(configureRule(observedOffice,currentFailure,null,'clear-failure'),human);
   assert.equal((await inOther('lead',holdCall)).id,receipts[0].id,'retry after newer facts must recover the committed record');
   await assert.rejects(graph.guidedTasks.run(holdCall,human),/stale_version/,
@@ -802,7 +815,7 @@ try{
   console.log('PASS task console: role/status filtering, office scope, independent task paging and live read-only message states');
   {
     const transferOffice='task-transfer';
-    await graph.roles.configureOffice({id:transferOffice,title:'Task transfer',state:'active',expectedRevision:0,
+    await seedHistoricalOffice(graph,{id:transferOffice,title:'Task transfer',state:'active',expectedRevision:0,
       seats:Object.entries(role).map(([name,roleId])=>({id:'transfer-'+name,roleId,label:name,role:'member'}))},human);
     const runTransfer=(chat:string,args:Record<string,unknown>,code?:string)=>
       call(chat,'office_guided_task',{officeId:transferOffice,...args},code);

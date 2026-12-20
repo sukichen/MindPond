@@ -17,7 +17,7 @@ try {
   const different=await g.createNode({dimension:'fact',layer:'L1',content:'Production requires separate validation; this is an independent constraint.',embedding:vector});
   const raw=await g.search({query:'proxy',embedding:vector,limit:20,minScore:0});
   const ids=[big.id,small.id,different.id,small.id,'nonexistent'];
-  const grouped=await (g as any).activePlacements(ids);
+  const grouped=await (g as any).retrieval.activePlacements(ids);
   for(const id of new Set(ids))assert.deepEqual(grouped.get(id),await g.getMemberships(id,{activeOnly:true}));
   assert.equal(grouped.size,new Set(ids).size);
   const pack=assembleRecall([...raw,...raw,...raw],2500);

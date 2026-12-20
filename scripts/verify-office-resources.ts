@@ -1,3 +1,4 @@
+import {seedHistoricalOffice} from './seed-historical-office.js';
 import express from 'express';
 /** Real HTTP MCP, human control plane and isolated SQLite; no external dependencies. */
 import assert from 'node:assert/strict';
@@ -48,7 +49,7 @@ try{
  await deny('office_script',{action:'get',id:saved.id,offset:20,expectedRevision:1},'stale_version');
  console.log('PASS role-private scripts need no office: save/list/get/edit/delete, peer isolation, versioned downloads and retries all work before office creation');
  await graph.roles.configureOffice({id:'room',title:'Fixture office',state:'active',expectedRevision:0,seats},admin);
- await graph.roles.configureOffice({id:'outside-room',title:'Another office',state:'active',expectedRevision:0,seats:[{id:'outside-seat',roleId:roles[3].roleId,label:'Outside',role:'member'}]},admin);
+ await seedHistoricalOffice(graph,{id:'outside-room',title:'Another office',state:'active',expectedRevision:0,seats:[{id:'outside-seat',roleId:roles[3].roleId,label:'Outside',role:'member'}]},admin);
  const shared=await call('office_script',{...script,officeId:'room',key:'shared',content:'echo fixture-only\n',filename:'verify.sh',language:'POSIX sh'});
  assert.equal((await call('office_script',{action:'get',officeId:'room',id:shared.id},'b')).content,'echo fixture-only\n');await deny('office_script',{action:'get',officeId:'room',id:shared.id},'scope_denied','outside');
  await deny('office_script',{...script,id:saved.id,key:'collision',expectedRevision:0},'not_found','b');
@@ -138,7 +139,7 @@ try{
  await call('office_discussion',{action:'leave',summary:'Regression summary: checked the current state; no additional notification.',key:randomUUID(),id:parallel.room.id},'c');
  for(let n=0;n<5;n++){
   const officeId='busy-office-'+n;
-  await graph.roles.configureOffice({id:officeId,title:'Invitation load fixture '+n,state:'active',expectedRevision:0,seats:[{id:'busy-a-'+n,roleId:roles[0].roleId,label:'A',role:'member'},{id:'busy-c-'+n,roleId:roles[2].roleId,label:'C',role:'member'}]},admin);
+  await seedHistoricalOffice(graph,{id:officeId,title:'Invitation load fixture '+n,state:'active',expectedRevision:0,seats:[{id:'busy-a-'+n,roleId:roles[0].roleId,label:'A',role:'member'},{id:'busy-c-'+n,roleId:roles[2].roleId,label:'C',role:'member'}]},admin);
   for(let k=0;k<14;k++){const r=await call('office_discussion',{...create,officeId,participants:[roles[0].roleId],key:'invite-'+n+'-'+k},'c');await call('office_discussion',{action:'leave',summary:'Regression summary: checked the current state; no additional notification.',key:randomUUID(),id:r.room.id},'c');}
  }
  const focused=await call('office_discussion',{...create,key:'focus-after-invitations'});

@@ -1,0 +1,295 @@
+/**
+ * Optional development check. Run after npm run build. Playwright may be
+ * installed outside this project (MINDPOND_PLAYWRIGHT_PATH). No browser or
+ * test dependency is required by the service or included in offline releases.
+ * This test never connects to an existing instance.
+ */
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {once} from 'node:events';
+import {mkdtemp, rm} from 'node:fs/promises';
+import http from 'node:http';
+import {createRequire} from 'node:module';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+const {chromium}=createRequire(import.meta.url)(process.env.MINDPOND_PLAYWRIGHT_PATH || 'playwright');
+const root=process.env.MINDPOND_VERIFY_DIR || fileURLToPath(new URL('../',import.meta.url));
+const dir=await mkdtemp(path.join(tmpdir(),'mindpond-views-'));
+const host='127.0.0.1',mount='/mindpond/',apiKey=randomUUID(),operatorKey=randomUUID();
+const child=spawn(process.execPath,['dist/server.js'],{
+  cwd:root,stdio:['ignore','pipe','pipe'],
+  env:{PATH:process.env.PATH,HOME:dir,MEMORY_HOST:host,MEMORY_PORT:'0',
+    MEMORY_DB_PATH:path.join(dir,'empty.db'),MINDPOND_LOG_DIR:path.join(dir,'logs'),
+    MINDPOND_EMBEDDING_MODE:'text',EMBEDDING_ZH_ENABLED:'false',
+    MEMORY_API_KEY:apiKey,MEMORY_OPERATOR_KEY:operatorKey}
+});
+let browser,proxy,base,roomUrl,roomId;
+const issues=[];
+const officeTitle='检索与知识维护 · 移动端协作工作组';
+const note='## 交接检查\n\n**蓝莓计划** 在不同屏幕验证。'+'长记忆内容。'.repeat(190)+'\n\n正文末尾验收标记';
+const title='更新后的蓝莓计划';
+const waitForServer=()=>new Promise((resolve,reject)=>{
+  const timer=setTimeout(()=>reject(Error('Test server did not start')),25000);
+  let stdout='';
+  child.stdout.on('data',chunk=>{
+    stdout+=chunk;
+    const found=stdout.match(/listening on 127\.0\.0\.1:(\d+)/);
+    if(found){clearTimeout(timer);resolve(Number(found[1]));}
+  });
+  child.stderr.pipe(process.stderr);
+  child.on('error',err=>{clearTimeout(timer);reject(err);});
+  child.once('exit',code=>{clearTimeout(timer);reject(Error('Test server exited '+code));});
+});
+function prefixedService(port){
+  return http.createServer((req,res)=>{
+    if(!req.url.startsWith(mount)){res.writeHead(404);res.end();return;}
+    const upstream=http.request({host,port,method:req.method,headers:req.headers,path:req.url.slice(mount.length-1)},reply=>{
+      res.writeHead(reply.statusCode,reply.headers);reply.pipe(res);
+    });
+    res.on('close',()=>upstream.destroy());
+    upstream.on('error',()=>{if(!res.headersSent)res.writeHead(502);res.end();});
+    req.pipe(upstream);
+  });
+}
+async function makeClient(width,height,touch){
+  const context=await browser.newContext({viewport:{width,height},locale:'zh-CN',isMobile:touch,hasTouch:touch,reducedMotion:'reduce'});
+  const page=await context.newPage();
+  page.setDefaultTimeout(9000);
+  page.on('pageerror',error=>issues.push(String(error)));
+  page.on('response',r=>{
+    if(r.status()>=400&&(!r.url().includes('/api/')||![401,403,409].includes(r.status())))issues.push([r.status(),new URL(r.url()).pathname]);
+  });
+  page.on('request',r=>{
+    if(r.url().includes(apiKey)||r.url().includes(operatorKey))issues.push('login material exposed in URL');
+  });
+  const el=s=>page.locator(s).first();
+  const click=s=>touch?el(s).tap():el(s).click();
+  const visible=s=>el(s).waitFor({state:'visible'});
+  const hidden=s=>el(s).waitFor({state:'hidden'});
+  const jump=async id=>{
+    const dest='[data-page-id="'+id+'"]';
+    if(!await el('.mp-rail '+dest).isVisible())await click('.mp-dock button');
+    await click('.mp-rail '+dest);
+    await visible('body[data-page="'+id+'"]');
+  };
+  async function fit(label){
+    const problems=await page.evaluate(()=>{
+      const result=[];
+      for(const n of document.querySelectorAll('html,.mp-rail,.mp-bar,.mp-dock,main,dialog[open],dialog[open] .modalbody')){
+        const b=n.getBoundingClientRect();
+        if(!b.width||!b.height)continue;
+        if(n.scrollWidth>n.clientWidth+2||b.left< -1||b.right>innerWidth+1||b.top< -1||b.bottom>innerHeight+1)
+          result.push([n.id||n.className||n.tagName,n.scrollWidth,n.clientWidth,Math.round(b.right),Math.round(b.bottom)]);
+      }
+      return result;
+    });
+    assert.deepEqual(problems,[],label+' at '+page.viewportSize().width+'px');
+  }
+  async function connect(url=roomUrl){
+    await page.goto(url);
+    await visible('#memoryAccess #memoryAuthIssue');
+    await el('#apiKey').fill(apiKey);
+    await el('#operatorKey').fill('invalid');
+    await el('#operatorKey').press('Enter');
+    await visible('#memoryAuthIssue:not(.prompt)');
+    assert.match(await el('#memoryAuthIssue').textContent(),/管理密钥/);
+    await el('#operatorKey').fill(operatorKey);
+    await el('#operatorKey').press('Enter');
+    await visible('#memoryConnectionSettings[data-connected=true]');
+  }
+  async function office(create){
+    await page.goto(base+'collaboration#officeRooms');
+    await visible('#officeLogin');
+    await click('#officeLogin button[type=submit]');
+    await visible('#officeAuthIssue');
+    await el('#officeLogin [name=operatorKey]').fill(operatorKey);
+    await click('#officeLogin summary');
+    await el('#officeLogin [name=apiKey]').fill(apiKey);
+    await click('#officeLogin button[type=submit]');
+    await hidden('#officeLogin');
+    if(create){
+      await click('#officeEmptyCreate');
+      await el('#officeRoomForm [name=title]').fill(officeTitle);
+      await click('#officeRoomForm button[type=submit]');
+    }
+    await visible('#officeTitle');
+    assert.equal(await el('#officeTitle').innerText(),officeTitle);
+    assert((await context.cookies(base+'api/office-admin')).some(c=>c.httpOnly&&c.path===mount+'api/office-admin'));
+    const next=new URL(await el('#officeMemoryLink').getAttribute('href'),page.url());
+    assert.equal(next.pathname,mount);
+    roomUrl=next.href;roomId=next.searchParams.get('office');
+    assert(roomId);
+    await fit('room');
+    await click('#officeToggleRoomList');await visible('#officeRoomPicker');
+    await click('#officePickerClose');await hidden('#officeRoomPicker');
+    await click('#officeSceneList');
+    await visible('#officeSceneList[aria-pressed=true]');
+    await click('#officeSceneList');
+    await click('#officeTaskDashboardTab');await visible('#officeTaskDashboard');
+    await click('#officeGuidedTaskTab');await visible('#officeGuidedTasks');
+    if(touch){
+      await click('#officeToggleRoomList');await click('#officeCreateButton');
+      await el('#officeRoomForm [name=title]').fill('另一个办公室');
+      await click('#officeRoomForm button[type=submit]');
+      await visible('#officeTitle:text-is("另一个办公室")');
+      await click('#officeToggleRoomList');
+      await click('.office-room-choice[aria-pressed=false]');
+      await visible('#officeTitle:text-is("'+officeTitle+'")');
+    }
+    await click('#officeTabMessages');await visible('#officeMessagePanel');
+    await jump('guide');await jump('officeRooms');await visible('#officeTitle');
+    assert.equal(await el('#officeTitle').innerText(),officeTitle,'return to the same office');
+    assert(await el('#officeMessagePanel').isVisible(),'return to the same room panel');
+    await page.reload();await visible('#officeMessagePanel');
+    assert.equal(await el('#officeTitle').innerText(),officeTitle);
+    for(const id of ['officeCharacters','officeProjects','officeAgents','officeOperations','officeInsights','officeSetup']){
+      await jump(id);await visible('#'+id);await fit(id);
+    }
+    await click('#officeLogout');await visible('#officeLogin');
+    assert(!await page.evaluate(()=>Object.keys(sessionStorage).some(k=>k.startsWith('mindpond:room:'))));
+    await page.reload();await visible('#officeLogin');
+  }
+  async function openEdit(){
+    await click('.library-entry');
+    await visible('#readingPane');
+    await click('[data-editor-tab=edit]');
+    await visible('#memoryContent');
+  }
+  return {page,el,click,visible,hidden,jump,fit,connect,office,openEdit};
+}
+try{
+  const port=await waitForServer();
+  proxy=prefixedService(port);
+  proxy.listen(0,host);
+  await once(proxy,'listening');
+  base='http://'+host+':'+proxy.address().port+mount;
+  browser=await chromium.launch({headless:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH});
+  const desktop=await makeClient(1440,900,false),phone=await makeClient(390,844,true);
+  await desktop.office(true);await phone.office(false);
+  console.log('PASS prefixed login, dual credentials, room creation, room and panel restoration, logout');
+  const {page,el,click,visible,hidden,connect}=desktop;
+  await connect(base+'?office=no-longer-exists');
+  await visible('#libraryResults .empty');
+  assert.match(await el('#librarySummary').textContent(),/失效/);
+  await el('#libraryOwner').selectOption('');
+  await visible('#libraryResults .empty');
+  assert.equal(new URL(page.url()).hash,'#library');
+  const submit='#memoryForm [type=submit]';
+  await click('#newMemory');await visible('#memoryContent');
+  assert.equal(await el('#memoryNewOwner').inputValue(),'user');
+  await el('#memoryContent').fill('独立的个人日记，周五记得浇花。');
+  await click(submit);await hidden('#memoryDialog');await visible('.library-entry');
+  await connect();await visible('#libraryResults .empty');
+  assert.equal(await el('#libraryOwner').inputValue(),'office:'+roomId);
+  await click('#newMemory');await visible('#memoryContent');
+  assert.equal(await el('#memoryNewOwner').inputValue(),'office:'+roomId);
+  await el('#memoryContent').fill(note);
+  await page.keyboard.press('Escape');
+  await click('#memoryConfirm [value=cancel]');
+  assert.equal(await el('#memoryContent').inputValue(),note);
+  await click(submit);await hidden('#memoryDialog');await visible('.library-entry');
+  await phone.connect();await phone.visible('.library-entry');
+  await desktop.openEdit();await phone.openEdit();
+  assert.equal(await el('#memoryContent').inputValue(),note);
+  const draft='尚未同步的手机内容';
+  await phone.el('#memoryContent').fill(draft);
+  await click('#toggleOfficeMemoryPolicy');await visible('#notice:not(.error)');
+  await phone.click('#toggleOfficeMemoryPolicy');await phone.visible('#notice.error');
+  assert.match(await phone.el('#officeMemoryPolicyStatus').textContent(),/只读/);
+  assert.equal(await phone.el('#memoryContent').inputValue(),draft);
+  await el('#memoryContent').fill(title+'\n'+note);
+  await el('#memoryEditReason').fill('复核多个页面同时编辑');
+  await click(submit);await hidden('#memoryDialog');
+  await phone.el('#memoryEditReason').fill('发现并发变更');
+  await phone.click(submit);
+  await phone.visible('#memoryConflict');
+  assert.equal(await phone.el('#memoryContent').inputValue(),draft);
+  await phone.click('#refreshMemoryEditor');await phone.click('#memoryConfirm [value=confirm]');
+  await phone.hidden('#memoryConflict');
+  assert.equal(await phone.el('#memoryContent').inputValue(),title+'\n'+note);
+  await phone.click('[data-close=memoryDialog]');await phone.hidden('#memoryDialog');
+  console.log('PASS owner selection, long text, draft cancellation, permission and content conflicts');
+  for(const client of [desktop,phone]){
+    const {page,el,visible,click,hidden,fit,jump}=client;
+    await jump('search');await visible('.recent-entry');
+    await visible('#stats:text-is("共 2 条记忆")');
+    // An out-of-order chart response must not replace the newly selected scope.
+    let release;
+    const gate=new Promise(resolve=>{release=resolve;});
+    const scopedStats='**/api/memory/stats?*ownerOfficeId=*';
+    const intercepted=page.waitForRequest(scopedStats);
+    await page.route(scopedStats,async route=>{await gate;await route.continue();},{times:1});
+    await el('#searchOwner').selectOption('office:'+roomId);
+    await intercepted;
+    await el('#searchOwner').selectOption('');
+    const response=page.waitForResponse(scopedStats);
+    release();await (await response).finished();
+    await visible('#recentMemories .recent-entry:nth-child(2)');
+    assert.equal(await el('#stats').textContent(),'共 2 条记忆');
+    await el('#searchOwner').selectOption('office:'+roomId);
+    await visible('#stats:text-is("共 1 条记忆")');
+    await visible('.dimension-row');
+    assert.equal(await el('.dimension-row b').textContent(),'1');
+    await el('#query').fill('蓝莓计划');await el('#query').press('Enter');
+    await visible('#searchResults .card');await click('#resetSearch');
+    await visible('.recent-entry');await click('.dimension-row');
+    await visible('.library-entry');
+    assert.equal(await el('#libraryOwner').inputValue(),'office:'+roomId);
+    await click('#libraryFull');await visible('#libraryResults .card');await click('#libraryCompact');
+    for(const id of ['organize','auto','dimensions','work','log','search']){
+      await jump(id);await fit(id);
+    }
+    await page.keyboard.press('Control+k');await visible('.mp-palette');
+    await el('.mp-palette input').fill('记忆库');await page.keyboard.press('Enter');
+    await visible('.library-entry');await click('#openLibraryGraph');
+    await el('#signal.live').waitFor({state:'attached'});
+    assert.equal(await el('#owner').inputValue(),'office:'+roomId);
+    assert.equal(await el('#total').textContent(),'1');
+    await click('#graphPanelToggle');await hidden('#graphPanel');await click('#graphPanelToggle');
+    await visible('#graphPanel');await fit('graph');
+    const separate=await page.context().newPage();
+    try{
+      await separate.goto(roomUrl);
+      await separate.locator('#memoryAccess #memoryAuthIssue').waitFor({timeout:9000});
+    }finally{await separate.close();}
+    await jump('library');await visible('.library-entry');
+    assert.equal(await el('#libraryOwner').inputValue(),'office:'+roomId);
+    if(!await el('#memoryAccess').isHidden())throw Error('graph return prompted for a second login');
+    await el('#libraryOwner').selectOption('user');
+    await visible('#librarySummary:text-is("人类记忆 · 1 条")');
+    assert.equal(new URL(page.url()).searchParams.get('owner'),'user');
+    assert(!new URL(page.url()).searchParams.has('office'));
+    assert.match(await el('.library-entry').innerText(),/浇花/);
+    await click('#openLibraryGraph');
+    await el('#signal.live').waitFor({state:'attached'});
+    assert.equal(await el('#owner').inputValue(),'user');
+    assert.equal(await el('#total').textContent(),'1');
+    await jump('library');await visible('.library-entry');
+    assert.equal(await el('#libraryOwner').inputValue(),'user');
+    assert.match(await el('.library-entry').innerText(),/浇花/);
+    await page.reload();
+    await visible('#memoryAccess #memoryAuthIssue');
+    await jump('guide');await click('[data-zoom]:visible');
+    await visible('#shotFull');await click('#shotSize');await visible('#shotSize[aria-pressed=true]');
+    await click('#shotClose');await hidden('#shotDialog');
+    await fit('guide');
+    if(client===phone)for(const [width,height] of [[320,640],[667,375],[768,1024],[390,844]]){
+      await page.setViewportSize({width,height});await fit('resized guide');
+    }
+  }
+  assert.deepEqual(issues,[]);
+  console.log('PASS desktop and touch search, scoped graph round trips, one-use login, shortcut, guide, viewport bounds and browser errors');
+}finally{
+  await browser?.close();
+  proxy?.close();proxy?.closeAllConnections();
+  if(child.exitCode===null && child.signalCode===null){
+    const done=once(child,'exit');child.kill();
+    const timeout=setTimeout(()=>child.kill('SIGKILL'),5000);
+    await done.finally(()=>clearTimeout(timeout));
+  }
+  await rm(dir,{recursive:true,force:true});
+}
+

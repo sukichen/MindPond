@@ -12,6 +12,7 @@
     "declaration": true,
     "sourceMap": false,
     "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "noEmitOnError": true
   },
   "include": ["src/**/*.ts"],

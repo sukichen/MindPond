@@ -17,7 +17,7 @@ const context = vm.createContext({
   replayController:{active:false,close(){}},
   scenePlayer: {reset() {},present() {}},
   api: (...args) => fetcher(...args),
-  el: () => ({ scrollIntoView() {} }),
+  el: () => ({ close() {}, reset() {}, scrollIntoView() {} }),
   renderOffice() {},
   renderFacilities() {},
   renderRoomChoices() {},
@@ -47,6 +47,7 @@ vm.runInContext(
     handler('updateOffice', 'function schedule'),
     handler('moreContainers', 'function renderFacilities'),
     source.slice(source.indexOf('  function schedule('),source.indexOf('  function submit(')),
+    source.slice(source.indexOf('  let detailRevision='),source.indexOf('  function openOfficeDetail(')),
     handler('showRecord', 'async function more'),
     handler('more', 'function showDetail'),
     source.slice(
@@ -150,6 +151,13 @@ fetcher = async (_, body) => ({
 });
 await context.showRecord({ roundId: 'round' }, 'Evidence');
 assert.equal(detail.value.result, 'evidence'.repeat(1600));
+const lateRecord=deferred();
+fetcher=()=>lateRecord.promise;
+const staleRead=context.showRecord({roundId:'old'}, 'Stale');
+context.beginDetailRead();
+lateRecord.resolve({offset:0,content:'{}',nextOffset:null,sha256:'late'});
+await staleRead;
+assert.equal(detail.title,'Evidence','an older read must not cover the current detail');
 // Logout invalidates requests already in flight.
 const late = deferred();
 fetcher = () => late.promise;
@@ -199,17 +207,31 @@ state.office={office:{id:'off-page'},items:[],materials:[]};fetcher=async(route)
 const sceneState = {scene: {scale: 1, x: 0, y: 0, autoFit: true}};
 const elements = {
   officeStage: {clientWidth: 264, clientHeight: 370},
-  officeScene: {offsetWidth: 1872, offsetHeight: 1200, style: {}},
+  officeScene: {classList:{toggle(k,v){this[k]=v;}},offsetWidth: 1872, offsetHeight: 1200, style: {setProperty(k,v){this[k]=v;}}},
   officeSceneZoomValue: {}, officeSceneZoomOut: {}, officeSceneZoomIn: {}
 };
-const sceneContext = vm.createContext({state: sceneState, el: id => elements[id], Math});
-vm.runInContext(source.slice(source.indexOf('  function applyScene('), source.indexOf('  // Application navigation')), sceneContext);
+elements.officeSceneFit={setAttribute(){}};
+const sceneContext = vm.createContext({state: sceneState, el: id => elements[id], Math,
+  scenePlayer:{list:false},meetingScene:{select(zone){this.selected=zone;},bounds(){return null;}}});
+vm.runInContext(source.slice(source.indexOf('  function applyScene('), source.indexOf('  function showAppView(')), sceneContext);
 sceneContext.fitScene();
 const fitted = sceneState.scene;
 assert(fitted.scale < .2, 'mobile fit permits smaller than 20%');
+assert.equal(elements.officeScene.style['--seat-label-size'],'46px');
 assert(fitted.x >= 0 && fitted.y >= 0);
 assert(fitted.x + 1872 * fitted.scale <= 264);
 assert(fitted.y + 1200 * fitted.scale <= 370);
+sceneState.office={facilities:{meetings:[{id:'meeting'}]}};
+sceneState.scene.zone=null;
+sceneContext.fitScene();
+assert.equal(sceneState.scene.zone,null,'a hidden first render cannot force fit-all before the room exists');
+sceneContext.meetingScene.bounds=zone=>zone?.roomId==='meeting'?{left:80,top:800,right:840,bottom:1520}:null;
+sceneContext.fitScene();
+assert.equal(sceneContext.meetingScene.selected.roomId,'meeting');
+assert(Math.abs((460*fitted.scale+fitted.x)-132)<.01);
+sceneContext.fitAll();
+sceneContext.fitScene();
+assert.equal(sceneContext.meetingScene.selected,'all','polling preserves explicit fit even with a single meeting');
 // Zoom about the pointer must keep its world coordinate stationary.
 const point = {x: 100, y: 150};
 const worldX = (point.x - fitted.x) / fitted.scale;
@@ -219,7 +241,9 @@ assert(Math.abs((point.x - fitted.x) / fitted.scale - worldX) < 1e-8);
 assert(Math.abs((point.y - fitted.y) / fitted.scale - worldY) < 1e-8);
 assert.equal(fitted.autoFit, false, 'user navigation must survive subsequent polls');
 sceneContext.zoomScene(99);assert.equal(fitted.scale, 2);
+assert(!elements.officeScene.classList['compact-mail']);
 sceneContext.zoomScene(.001);assert.equal(fitted.scale, .1);
+assert(elements.officeScene.classList['compact-mail']);
 const previous = {...fitted};elements.officeStage.clientWidth = 0;
 sceneContext.fitScene();assert.deepEqual(fitted, previous, 'hidden scenes must not reset the viewport');
 console.log(
@@ -230,7 +254,8 @@ console.log(
 // room opened while the delete request was in flight.
 const deletionState={logged:true,authEpoch:0,generation:1,roleDraft:{id:'role',dirty:true},office:{office:{id:'a'}},events:[1],cursor:9};
 const view={hidden:false};let confirmed=false,deletionCalls=[],refreshes=0,closed=false;
-const deletionContext=vm.createContext({state:deletionState,replayController:{close(){}},scenePlayer:{reset(){}},
+const positionChanges=[];
+const deletionContext=vm.createContext({state:deletionState,rememberRoom:entry=>positionChanges.push(entry),replayController:{close(){}},scenePlayer:{reset(){}},
   confirmAction:async()=>confirmed,
   api:async(route,body)=>{deletionCalls.push({route,body});},
   el:id=>id==='officeView'?view:id==='officeRoleInspectorBody'?{querySelectorAll:()=>[]}: {disabled:false},
@@ -258,6 +283,7 @@ const pendingDelete=deletionContext.deleteRoom({id:'a',title:'A',revision:3});
 await Promise.resolve();deletionState.office={office:{id:'b'}};const roomGeneration=deletionState.generation;
 deleting.resolve({deleted:true});await pendingDelete;
 assert.equal(deletionState.office.office.id,'b');assert.equal(deletionState.generation,roomGeneration);
+assert.deepEqual(positionChanges,[null],'only deleting the open room clears the last location');
 console.log('PASS deletion UI: cancellation, stale version retains draft, confirmed deletion clears only its own room and fences old polls');
 
 // Archived rooms can be deleted straight from the directory, without loading their historical view.
@@ -273,54 +299,72 @@ assert.equal(roomList.children[2].children.length,1,'active rooms retain their m
 console.log('PASS archived directory: direct deletion for cancelled/completed rooms without opening the historical view');
 // App routes retain the existing DOM drafts and pause playback when its view is hidden.
 const routePanels=['officeRooms','officeCharacters','officeProjects','officeAgents','officeSetup'].map(id=>({dataset:{appView:id},hidden:false}));
-const routeLinks=routePanels.map(p=>({dataset:{appRoute:p.dataset.appView},attrs:{},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];}}));
 const roomPanels=['officeCanvas','officeMaterialPanel','officeTaskPanel','officeMessagePanel','officeTimelinePanel'].map(id=>({id,hidden:false}));
 const roomTabs=roomPanels.map(p=>({dataset:{roomTab:p.id},attrs:{},setAttribute(k,v){this.attrs[k]=v;},focus(){this.focused=true;}}));
-const panelToggle=(withLabel=false)=>{
-  const label=withLabel?{}:null;
-  return {label,attrs:{},querySelector:()=>label,setAttribute(k,v){this.attrs[k]=v;},focus(){this.focused=true;},
-    addEventListener(_event,fn){this.click=fn;}};
-};
-const layout=()=>({classList:{toggle(_name,value){this.collapsed=value;}}});
-const routeElements={officePageTitle:{},officeWorkspaceEmpty:{},officeToggleSidebar:panelToggle(true),
-  officeToggleRoomList:panelToggle(),officeSidebar:{contains:()=>false},officeRooms:{contains:()=>false},officeWorkspace:layout()};
-const appLayout=layout();
-const panelPreferences=new Map();
-let pauseCount=0,stopCount=0;const historyEntries=[];
-const routeState={appView:'officeRooms',roomTab:'officeCanvas',office:{},scene:{autoFit:true}};
+const routeElements={officeApp:{scrollTop:510},officeWorkspaceEmpty:{},officeToggleRoomList:{},
+  officeRoomPicker:{showModal(){this.open=true;}},officeRoomSearch:{select(){this.selected=true;}}};
+let pauseCount=0,stopCount=0,selectedPage;const historyEntries=[];
+const routeState={logged:true,appView:'officeRooms',roomTab:'officeCanvas',office:{},scene:{autoFit:true}};
 const routeContext=vm.createContext({state:routeState,el:id=>routeElements[id],
- localStorage:{getItem:key=>panelPreferences.get(key),setItem:(key,value)=>panelPreferences.set(key,value)},
- document:{querySelector:()=>appLayout,querySelectorAll:s=>s==='[data-app-view]'?routePanels:s==='[data-app-route]'?routeLinks:s==='[data-room-tab]'?roomTabs:roomPanels},
+ window:{MindPondWorkspace:{routes:new Map(routePanels.map(p=>[p.dataset.appView,{surface:'office'}])),activate:id=>{selectedPage=id;}}},
+ document:{querySelectorAll:s=>s==='[data-app-view]'?routePanels:s==='[data-room-tab]'?roomTabs:roomPanels},
  replayController:{pause(){pauseCount++;}},scenePlayer:{stop(){stopCount++;},setActive(on){assert.equal(on,false);stopCount++;}},requestAnimationFrame(){},location:{hash:'#officeRooms'},history:{pushState(_a,_b,hash){historyEntries.push(hash);}},Object});
-vm.runInContext(source.slice(source.indexOf('  const appViews ='),source.indexOf("  document.querySelector('.office-sidebar nav')")),routeContext);
-const sidebarToggle=routeElements.officeToggleSidebar,roomsToggle=routeElements.officeToggleRoomList;
-assert.equal(sidebarToggle.label.textContent,'收起侧栏');
-sidebarToggle.click();
-assert.equal(routeElements.officeSidebar.hidden,true);
-assert.equal(routeElements.officeRooms.hidden,false);
-assert.equal(sidebarToggle.label.textContent,'展开侧栏');
-assert.equal(sidebarToggle.attrs['aria-expanded'],'false');
-assert.equal(panelPreferences.get('mindpond-office:officeSidebar:collapsed'),'1');
-assert.equal(appLayout.classList.collapsed,true);
-roomsToggle.click();
-sidebarToggle.click();
-assert.equal(routeElements.officeSidebar.hidden,false);
-assert.equal(routeElements.officeRooms.hidden,true);
-assert.equal(sidebarToggle.label.textContent,'收起侧栏');
-roomsToggle.click();
-routeContext.showAppView('officeCharacters');assert.equal(routePanels.filter(p=>!p.hidden)[0].dataset.appView,'officeCharacters');assert.equal(routeLinks[1].attrs['aria-current'],'page');assert.equal(pauseCount,1);assert.equal(stopCount,1);
-assert.equal(roomsToggle.hidden,true);
+vm.runInContext(source.slice(source.indexOf('  function showAppView('),source.indexOf("  window.addEventListener('mindpond:navigate'")),routeContext);
+routeContext.showRoomPicker();
+assert(routeElements.officeRoomPicker.open && routeElements.officeRoomSearch.selected);
+routeContext.showAppView('officeCharacters');
+assert.equal(routePanels.filter(p=>!p.hidden)[0].dataset.appView,'officeCharacters');
+assert.equal(selectedPage,'officeCharacters');
+assert.equal(pauseCount,1);assert.equal(stopCount,1);
+assert.equal(routeElements.officeToggleRoomList.hidden,true);
 routeContext.setRoomTab('officeMaterialPanel',true);assert.deepEqual(roomPanels.filter(p=>!p.hidden).map(p=>p.id),['officeMaterialPanel']);assert.equal(roomTabs[1].tabIndex,0);assert(roomTabs[1].focused);
+assert.equal(routeElements.officeApp.scrollTop,0,'switching from a scrolled room panel must reveal the new panel heading');
+routeElements.officeApp.scrollTop=100;
+routeContext.setRoomTab('officeMaterialPanel');
+assert.equal(routeElements.officeApp.scrollTop,100,'showing the active panel keeps the reading position');
 routeContext.setRoomTab('missing');assert.equal(routeState.roomTab,'officeMaterialPanel');
 routeContext.syncAppRoute();assert.equal(routeState.appView,'officeRooms');assert.equal(historyEntries.length,1,'history restore cannot push another entry');
 routeContext.showAppView('__proto__');assert.equal(routeState.appView,'officeRooms');assert.equal(routeElements.officeWorkspaceEmpty.hidden,true);
+routeState.logged=false;routeContext.location.hash='#officeProjects';routeContext.syncAppRoute();
+assert.equal(selectedPage,'officeSetup','an unverified browser cannot reach a previous session');
+routeState.logged=true;routeContext.syncAppRoute();
+assert.equal(selectedPage,'officeProjects','sign-in restores the exact requested destination');
 console.log('PASS application shell: isolated destinations, selected navigation, keyboard-ready room tabs, hidden-view playback pause and browser history restoration');
 
 routeState.opening=true;routeState.generation=5;routeContext.showAppView('officeCharacters');assert.equal(routeState.generation,6);assert.equal(routeState.opening,false,'leaving the workspace fences an unfinished open request');
+// A saved position is a hint, never a substitute for the freshly authorized directory.
+const positions=new Map(),opened=[];
+Object.assign(routeContext,{
+  sessionStorage:{getItem:k=>positions.get(k)??null,setItem:(k,v)=>positions.set(k,v),removeItem:k=>positions.delete(k)},
+  openOffice:(...args)=>opened.push(args),loadMail(){},run:fn=>fn()
+});
+routeContext.location.pathname='/team/collaboration';
+routeState.data={settings:{instanceId:'studio'},offices:[{id:'first',state:'active'}],choices:{offices:[{id:'off-page'}]}};
+routeState.office={office:{id:'off-page',title:'Never cache this'}};
+routeContext.setRoomTab('officeMessagePanel');
+assert.deepEqual(JSON.parse([...positions.values()][0]),{room:'off-page',tab:'officeMessagePanel'});
+routeState.office=null;
+routeContext.showAppView('officeRooms',false);
+assert.deepEqual(opened.pop(),['off-page','officeMessagePanel']);
+routeState.data.settings.instanceId='other';
+routeContext.showAppView('officeRooms',false);
+assert.deepEqual(opened.pop(),['first',undefined]);
+routeState.data.settings.instanceId='studio';
+routeState.data.choices.offices=[];
+routeContext.showAppView('officeRooms',false);
+assert.deepEqual(opened.pop(),['first',undefined]);
+routeContext.rememberRoom(null);assert.equal(positions.size,0);
+routeContext.sessionStorage={getItem(){throw Error('disabled')},setItem(){throw Error('disabled')}};
+routeContext.showAppView('officeRooms',false);
+assert.deepEqual(opened.pop(),['first',undefined]);
+routeState.office={office:{id:'first'}};
+routeContext.setRoomTab('officeMaterialPanel');
+console.log('PASS tab-local room and panel, complete directory, scope recheck, deleted room and blocked storage');
+
 // Login derives cookie scope from the actual browser mount, rather than assuming /.
 let loginHandler,loginBody;
 const loginLocation={href:'http://localhost:3000/mindpond/collaboration#officeSetup'};
-const loginContext=vm.createContext({URL,location:loginLocation,submit(_id,fn){loginHandler=fn;},api:async(_route,body)=>{loginBody=body;},el:()=>({reset(){}}),refresh:async()=>{},notice(){},schedule(){}});
+const loginContext=vm.createContext({syncAppRoute(){},URL,location:loginLocation,submit(_id,fn){loginHandler=fn;},api:async(_route,body)=>{loginBody=body;},el:()=>({reset(){}}),refresh:async()=>{},notice(){},schedule(){}});
 vm.runInContext(source.slice(source.indexOf("  submit('officeLogin'"),source.indexOf("  submit('officeEndpoint'")),loginContext);
 await loginHandler(new Map([['operatorKey','']]));assert.equal(loginBody.cookiePath,'/mindpond/api/office-admin');
 loginLocation.href='http://127.0.0.1:7903/collaboration';await loginHandler(new Map());assert.equal(loginBody.cookiePath,'/api/office-admin');
@@ -363,7 +407,7 @@ assert.match(mailElements.officeMessageCounts.textContent,/共 42 条.*待处理
 const refreshState={logged:true,generation:1,mailGeneration:0,office:{office:{id:'room'}},mail:{room:'room',query:'evidence',status:'pending',correspondent:'role',threadId:null,messages:[{id:'old',seq:1,state:'pending'},{id:'finished',seq:2,state:'pending'}],hasMore:true,nextBeforeSeq:1}};
 let refreshRequest,refreshRender=0;
 const refreshContext=vm.createContext({state:refreshState,Date,Map,el:()=>{throw Error('Background refresh must use applied filters, not unsaved form inputs');},renderMail(){refreshRender++;},api:async(route,body)=>{refreshRequest={route,body};return {messages:[{id:'new',seq:4,state:'pending'}],knownMessages:[{id:'old',state:'pending',matches:1},{id:'finished',state:'archived',matches:0}],hasMore:false,nextBeforeSeq:4};}});
-vm.runInContext(source.slice(source.indexOf('  async function loadMail('),source.indexOf("  el('officeMessageSearch')")),refreshContext);
+vm.runInContext(source.slice(source.indexOf('  async function loadMail('),source.indexOf("  el('officeMessageSearch').addEventListener")),refreshContext);
 await refreshContext.loadMail({refresh:true});
 assert.equal(refreshRequest.body.query,'evidence');assert.equal(refreshRequest.body.correspondent,'role');assert.equal(refreshRequest.body.state,'pending');
 assert.deepEqual([...refreshRequest.body.knownIds],['old','finished']);

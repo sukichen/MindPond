@@ -74,7 +74,22 @@ try{
  const app=await ok(office,'role_application',{action:'submit',name:'Delete this application',introduction:'Remove this private draft',reason:'Fixture',key:'delete-app'},'delete-app');await graph.roles.deleteApplication({applicationId:app.applicationId,expectedRevision:1},admin);assert(!await db.get('SELECT 1 FROM role_applications WHERE id=?',[app.applicationId]));assert.equal((await ok(office,'role_sync',{},'delete-app')).activation.state,'deleted');
  // Human -> role approval during expensive save cannot misattribute a write.
  const waitApp=await ok(office,'role_application',{action:'submit',name:'Race role',introduction:'Fictional',reason:'Fixture',key:'apply'},'approval-race');
- let enter!:()=>void,resume!:()=>void;const entered=new Promise<void>(r=>enter=r),gate=new Promise<void>(r=>resume=r);embedding.generateEmbedding=async()=>{enter();await gate;return [1,...Array(383).fill(0)];};
- const late=call(memory,'memory_save',{content:'Must not commit across human role transition',idempotencyKey:'approval-race'},'approval-race');await entered;await graph.roles.review({applicationId:waitApp.applicationId,expectedRevision:1,action:'approve'},admin);resume();assert((await late).r.isError);embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];assert(!(await graph.listNodes({operatorAll:true,limit:100})).nodes.some(n=>n.content==='Must not commit across human role transition'));
+ const body='Must not commit across human role transition';
+ let enter!:()=>void,resume!:()=>void;
+ const entered=new Promise<void>(r=>enter=r),gate=new Promise<void>(r=>resume=r);
+ // Index maintenance can embed other records while the HTTP request is in flight.
+ embedding.generateEmbedding=async text=>{
+   if(text===body){enter();await gate;}
+   return [1,...Array(383).fill(0)];
+ };
+ const late=call(memory,'memory_save',{content:body,idempotencyKey:'approval-race'},'approval-race');
+ try {
+   await Promise.race([entered,late.then(()=>assert.fail('Save bypassed the embedding barrier'))]);
+   await graph.roles.review({applicationId:waitApp.applicationId,expectedRevision:1,action:'approve'},admin);
+ } finally {resume();}
+ const denied=await late;
+ assert(denied.r.isError);
+ assert.equal(denied.data.error.code,'scope_denied');
+ assert(!(await graph.listNodes({operatorAll:true,limit:100})).nodes.some(n=>n.content===body));
  console.log('PASS identified unbound human all-owner read/search/write, in-place approval to role, private fencing, current-office move, human locked-memory edits, native chat locators, rejected/deleted request suppression without slots, real application deletion and human-to-role save fence');
 }finally{embedding.generateEmbedding=original;for(const c of clients)await c.close().catch(()=>{});await local.close();await network?.close();if(server)await new Promise<void>(r=>server.close(()=>r()));await graph.close();await fs.rm(dir,{recursive:true,force:true});}

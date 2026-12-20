@@ -200,13 +200,14 @@ try {
   const degraded = await graphAt('degraded.db');
   try {
     await degraded.saveMemory('textchannel unique fixture marker');
-    (degraded as any).annSearch = async () => [];
+    (degraded as any).retrieval.annSearch = async () => [];
     const query = { query: 'textchannel unique fixture marker', useAnchors: false, maxDepth: 0 };
     assert((await degraded.search(query)).length > 0);
-    (degraded as any).ngramSearch = async () => { throw new Error('review-only injected text-index query failure'); };
+    (degraded as any).retrieval.ngramSearch = async () => { throw new Error('review-only injected text-index query failure'); };
     await assert.rejects(degraded.search(query),(e:any)=>e.code==='temporarily_unavailable');
-    (degraded as any).annSearch=async()=>{throw new Error('fixture vector channel failure');};
-    (degraded as any).ngramSearch=async()=>[];
+    await assert.rejects(degraded.search({...query,query:'MISSING_ERR_786 yesterday'}),(e:any)=>e.code==='temporarily_unavailable');
+    (degraded as any).retrieval.annSearch=async()=>{throw new Error('fixture vector channel failure');};
+    (degraded as any).retrieval.ngramSearch=async()=>[];
     const partial=await degraded.recall(query);
     assert.equal(partial.retrieval?.degraded,true);
     assert(partial.retrieval?.channels.some(c=>c.channel==='body-vector'&&c.status==='failed'));

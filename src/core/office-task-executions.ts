@@ -34,7 +34,13 @@ export class OfficeTaskExecutions {
       owner_id TEXT NOT NULL REFERENCES character_roles(id) ON DELETE CASCADE,binding_id TEXT NOT NULL,binding_epoch INTEGER NOT NULL,
       revision INTEGER NOT NULL,material_id TEXT NOT NULL,material_sha256 TEXT NOT NULL,state TEXT NOT NULL,
       created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,deadline INTEGER,run_key TEXT,failure TEXT,result_material_id TEXT,report_digest TEXT
-    ); CREATE INDEX IF NOT EXISTS office_execution_owner ON office_task_executions(owner_id,binding_id,state,created_at);`);
+    ); CREATE INDEX IF NOT EXISTS office_execution_owner ON office_task_executions(owner_id,binding_id,state,created_at);
+      CREATE TRIGGER IF NOT EXISTS task_host_exit AFTER UPDATE OF state ON office_task_executions
+      WHEN NEW.state IN ('failed','stopped') AND OLD.state IN ('claimed','started','stop_requested') BEGIN
+        UPDATE task_runs SET state='closed',event=NEW.state,at=NEW.updated_at,revision=revision+1
+          WHERE uid=(SELECT uid FROM task_registry WHERE guided_id=NEW.task_id)
+            AND binding_id=NEW.binding_id AND binding_epoch=NEW.binding_epoch AND state<>'closed';
+      END;`);
   }
   private async find(officeId:string,query:string,values:unknown[]){
     return this.db.get<Row>(`SELECT e.*,t.office_id,t.revision current_revision,t.owner_id current_owner,t.title task_title,t.status task_status,

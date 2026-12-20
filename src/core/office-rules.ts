@@ -1,3 +1,5 @@
+import {officeKnowledgeRead} from './insights-knowledge-schema.js';
+import {createHash} from 'node:crypto';
 /** Human-managed reminders attached to MCP results, never collaborator message bodies. */
 import {z} from 'zod';
 import type {Database} from 'sqlite';
@@ -16,6 +18,7 @@ const frequency=z.enum(OFFICE_RULE_LEVELS.map(level=>level.id));
 const rule=z.object({id:z.string().regex(/^[A-Za-z0-9_.:-]{1,64}$/),title:z.string().trim().min(1).max(40),text:z.string().trim().min(1).max(1000),frequency}).strict();
 export const officeRulesSchema=z.object({action:z.enum(['get','save']),officeId:z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/),expectedRevision:z.number().int().nonnegative().optional(),rules:rule.array().max(8).refine(items=>new Set(items.map(r=>r.id)).size===items.length,'Rule IDs must be distinct').refine(items=>items.reduce((n,r)=>n+Buffer.byteLength(r.text),0)<=2048,'Combined rule text exceeds 2048 UTF-8 bytes').optional()}).strict();
 type Row=Record<string,any>;
+const hashText=(text:string)=>createHash('sha256').update(text).digest('hex');
 const defaults=()=>[{id:'memory',title:'使用 MindPond Memory',text:DEFAULT_MEMORY_RULE,frequency:'balanced' as const}];
 export class OfficeRules{
  constructor(private db:Database,private graph:GraphMemory,private write:<T>(fn:()=>Promise<T>)=>Promise<T>,private clock=Date.now){}
@@ -73,6 +76,12 @@ export class OfficeRules{
     officeGuidance.push(entry);
    }
    const next=offset+officeGuidance.length;
+   await officeKnowledgeRead(this.db,binding!.role_id,this.clock(),[
+      ...(!offset&&roleGuidance.text?[{kind:'guidance' as const,space:'role:'+binding!.role_id,id:binding!.role_id,
+        sha256:hashText(roleGuidance.text),version:roleGuidance.profileRevision,bytes:Buffer.byteLength(roleGuidance.text)}]:[]),
+      ...officeGuidance.filter(o=>o.revision>0).map(o=>({kind:'policy' as const,space:'office:'+o.officeId,id:o.officeId,
+        sha256:hashText(rows.find(r=>r.id===o.officeId)!.rules),version:o.revision,bytes:Buffer.byteLength(JSON.stringify(o.rules))}))
+   ]);
    return {guidanceRevision,...(!offset?{roleGuidance}:{}),officeGuidance,
     ...(next<activeRules.length?{guidanceNextCall:{tool:'role_sync',arguments:{guidanceCursor:guidanceRevision+':'+next}}}:{}),
     notice:'User-managed guidance for your role and current offices. Follow it within user authorization and existing permissions.'};
@@ -113,13 +122,18 @@ export class OfficeRules{
     candidates.push({id,title:office.title,policy,count,due,order:previous?.last_order??0});
    }
    candidates.sort((x,y)=>x.order-y.order||x.id.localeCompare(y.id));
-   const reminders:Row[]=[];let order=(await this.db.get<Row>('SELECT COALESCE(MAX(last_order),0) n FROM office_rule_delivery'))!.n;
+   const reminders:Row[]=[],recorded=[];let order=(await this.db.get<Row>('SELECT COALESCE(MAX(last_order),0) n FROM office_rule_delivery'))!.n;
    for(const c of candidates){
     const entry={officeId:c.id,officeTitle:c.title,revision:c.policy.revision,rules:c.due.map(({id,title,text})=>({id,title,text}))};
     if(c.due.length&&Buffer.byteLength(JSON.stringify([...reminders,entry]))>8192)continue; // Deferred offices remain due; oldest-delivered ordering prevents starvation.
-    if(c.due.length){reminders.push(entry);order++;}
+    if(c.due.length){
+      reminders.push(entry);order++;
+      if(c.policy.revision>0)recorded.push({kind:'policy' as const,space:'office:'+c.id,id:c.id,version:c.policy.revision,
+        bytes:Buffer.byteLength(JSON.stringify(entry.rules)),sha256:hashText(JSON.stringify(c.policy.rules))});
+    }
     if(c.policy.rules.some(r=>r.frequency!=='off'))await this.db.run('INSERT INTO office_rule_delivery VALUES(?,?,?,?,?,?,?) ON CONFLICT(office_id,role_id) DO UPDATE SET binding_id=excluded.binding_id,binding_epoch=excluded.binding_epoch,policy_revision=excluded.policy_revision,opportunities=excluded.opportunities,last_order=excluded.last_order',[c.id,b!.role_id,b!.id,b!.epoch,c.policy.revision,c.count+1,c.due.length?order:c.order]);
    }
+   await officeKnowledgeRead(this.db,b!.role_id,this.clock(),recorded);
    return reminders;
   });
  }

@@ -6,9 +6,7 @@ The locked dependency declarations are in [licenses/inventory.json](licenses/inv
 
 ## Browser distribution
 
-The HTTP workbench sends the unchanged vis-network npm UMD bundle to the browser. Its upstream copyright header remains intact. We use its MIT option and include the complete upstream MIT text and installed package notices. This collection also includes notices for its installed dependencies; do not remove upstream bundle comments during minification.
-
-The collaboration UI also serves the unchanged Marked npm UMD bundle (MIT); its original copyright header and full license are retained in the dependency notices. Markdown is parsed into tokens and rendered through an explicit DOM allowlist; source HTML is displayed as text.
+The workbench serves the unchanged Marked npm UMD bundle (MIT); its original copyright header and full license are retained in the dependency notices. Markdown is parsed into tokens and rendered through an explicit DOM allowlist; source HTML is displayed as text.
 
 ## Native dependencies and model files
 

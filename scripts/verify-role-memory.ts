@@ -10,7 +10,7 @@ import { GraphMemory } from '../src/core/graph-memory.js';
 import { createNetworkMcpApp } from '../src/integrations/network-server.js';
 import { tokenDigest } from '../src/integrations/network-config.js';
 import { createOwnerMemoryServer } from '../src/role-memory-service.js';
-import { renderReminderPlugin,renderOpenCodeSessionPlugin } from '../src/integrations/host-correlation.js';
+import { verifiedHostCall,renderReminderPlugin,renderOpenCodeSessionPlugin } from '../src/integrations/host-correlation.js';
 import { pathToFileURL } from 'node:url';
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-role-memory-'));
 let offset=0;
@@ -318,6 +318,19 @@ try {
     process.env.MINDPOND_FIXTURE_SESSION_TOKEN = hostToken;
     const hooks = await (await import(pathToFileURL(pluginFile).href)).default();
     async function signed(name: string, args: any, session: string) { const output = { args: { ...args } }; await hooks['tool.execute.before']({ tool: 'mindpond_' + (name.startsWith('memory_') ? 'memory' : 'office') + '_' + name, sessionID: session }, output); return output.args; }
+    const selected=async(session:string)=>{
+        const args=await signed('memory_identity',{},session);
+        return verifiedHostCall(args.hostContext,'memory_identity',args,hostToken).model;
+    };
+    await hooks['chat.params']({sessionID:'s',model:{id:'m1',providerID:'fixture',version:'v2',settings:'private'}});
+    assert.deepEqual(await selected('s'),{id:'m1',provider:'fixture',version:'v2'});
+    assert.equal(await selected('other'),undefined);
+    await hooks['event']({event:{type:'session.idle',properties:{sessionID:'s'}}});
+    assert.equal(await selected('s'),undefined);
+    for(const id of ['x'.repeat(5000),'https://example.invalid','sk-test']){
+        await hooks['chat.params']({sessionID:'s',model:{id,providerID:'fixture'}});
+        assert.equal(await selected('s'),undefined);
+    }
     const signedApply = await signed('role_application', { action: 'submit', name: 'plugin-chat', introduction: 'Signed host proof', reason: 'Older OpenCode session isolation', key: 'plugin' }, 'plugin-chat');
     const signedResult = await call(office, 'role_application', signedApply);
     assert(!signedResult.r.isError, JSON.stringify(signedResult.data));

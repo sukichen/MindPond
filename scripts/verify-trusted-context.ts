@@ -125,6 +125,21 @@ try {
   }, OP);
   assert.equal(foreignEdgeResponse.status, 200);
   const foreignEdge = (await foreignEdgeResponse.json() as any).association;
+  for(const query of ['', '?activeOnly=true']){
+    const scopedStats = (await (await get('/api/memory/stats'+query, ALPHA)).json() as any).stats;
+    const scopedList = await (await get('/api/memory/list'+query, ALPHA)).json() as any;
+    const operatorStats = (await (await get('/api/memory/stats'+query, OP)).json() as any).stats;
+    assert.equal(scopedStats.total, scopedList.total);
+    assert(scopedStats.total > 0 && scopedStats.total < operatorStats.total);
+    assert.equal(Object.values<number>(scopedStats.byLayer).reduce((n, c)=>n+c,0),scopedStats.total);
+  }
+  await deny('agent cannot select an office for statistics', await get('/api/memory/stats?ownerOfficeId=other',ALPHA));
+  for (const view of ['list','stats']) {
+    await deny('human-only '+view+' belongs to the manager', await get('/api/memory/'+view+'?ownerUser=true',ALPHA));
+    const bothOwners=await get('/api/memory/'+view+'?ownerUser=true&ownerOfficeId=other',OP);
+    assert.equal(bothOwners.status,400,'ambiguous ownership must fail closed');
+  }
+  ok('memory statistics follow the list scope, including signed sessions');
   const scopedSpaces = await (await get('/api/memory/spaces', ALPHA)).json() as any;
   assert(!JSON.stringify(scopedSpaces).includes(foreignScope.spaceId), 'foreign-only space must stay hidden');
   const scopedAssociations = await (await get('/api/memory/associations', ALPHA)).json() as any;

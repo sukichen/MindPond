@@ -185,9 +185,9 @@ try {
     const changes = await Promise.all([a, b].map((client, n) => raw(client, 'office_container', { ...save, content: { changedBy: n }, expectedRevision: 1, key: 'edit-' + n })));
     assert.equal(changes.filter(r => !r.isError).length, 1, 'concurrent edits cannot silently overwrite');
     assert((await raw(c, 'office_container', { action: 'get', officeId: 'empty', id: 'custom-board' })).isError);
-    const other = await post('office', { id: 'another', title: 'Another room', expectedRevision: 0, state: 'active', seats: [{ id: 'another-a', agentId: 'cli', roleId: ra.roleId, label: 'A' }] });
+    const other = await post('office', { id: 'another', title: 'Another room', expectedRevision: 0, state: 'active', seats: [{ id: 'another-a', roleId: rc.roleId, label: 'A' }] });
     assert.equal(other.status, 200);
-    assert((await raw(a, 'office_container', { ...save, officeId: 'another', key: 'collision' })).isError, 'global ID collision cannot mutate another room');
+    assert((await raw(c, 'office_container', { ...save, officeId: 'another', key: 'collision' })).isError, 'global ID collision cannot mutate another room');
     const userView = await (await post('view', { officeId: 'empty' })).json();
     assert.equal(userView.facilities.containers.length, 1);
     assert.equal(userView.facilities.messages.length, 3);

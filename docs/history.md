@@ -1,5 +1,19 @@
 # 升级历史与离线迁移手册
 
+## 2026-12-18 记忆模块与宿主分离
+
+- 记忆数据库初始化、记录转换、检索、召回反馈和图谱展示拆分为独立模块，保留原有 GraphMemory 入口和数据格式。升级无需重建索引或迁移数据库。
+- PondBridge 使用独立的源码目录、配置和测试。已有服务若从 MindPond 内的 companions/pondbridge 启动，请先准备独立目录，保留原来的私有配置和数据位置，验证后再切换。避免两个宿主同时连接同一机器人。只使用 MindPond 无需安装 PondBridge。
+
+## 2026-12-17 运行版本核对与清理
+
+- Web 和 MCP 使用同一份构建目录。访问 Web 的 `/health` 可查看 `buildId`，它由运行代码和前端文件生成。办公室「运行状态」同时比较构建编号、包版本和锁文件。没有进程报告时无法判定一致性。
+- 图谱使用自带渲染器。基础依赖移除了 vis-network 和相关包，离线发布请同步更新锁文件、依赖目录和许可证清单。本轮清理没有数据库结构变更。
+- 本次同步更新 cross-spawn、semver 和 tar。使用源码或完整离线包时按新锁文件部署。将 tgz 安装到其他项目时，请先按[独立安装说明](standalone-installation.md)在消费项目中指定 tar 版本，避免 npm 重新解析为 7.x。
+- 通过库接口使用 `work` 的客户端只列出记忆和工作工具。Office 操作使用已登记的宿主连接。原有独立 Office 和 Memory MCP 地址不变。
+- 记忆检索通道出错且没有有效结果时可能返回 `temporarily_unavailable`。稍后重试并检查检索状态，避免据此重复创建记忆。
+- PondBridge 使用专属主人连接或已配置的本地 stdio。未设置时个人记忆保持关闭。发信后选择等待回复时，HTTP 调用期限支持 31 分钟，宿主主动取消仍然有效。
+
 ## 2026-11-24：同事逐聊天身份与分身记忆
 
 - 统一更新 Web、Office MCP 和 Memory MCP。同事账户须使用逐聊天配置。旧共享配置会提示重新绑定。更新客户端配置，在目标聊天调用 `role_sync`，在角色目录连接原有角色。已有逐聊天绑定可继续使用。
@@ -319,8 +333,8 @@ npm run check
 npm run verify:standalone-package
 npm pack --pack-destination "$mp_output"
 
-# 当前版本的包名；版本变动后以 npm pack 实际输出为准。
-mp_package="$mp_output/mindpond-0.1.0.tgz"
+mp_package="$mp_output/mindpond-$(node -p "require('./package.json').version").tgz"
+mp_tar=$(node -p "require('./package.json').overrides.tar")
 sha256sum npm-shrinkwrap.json > "$mp_stage/SOURCE-LOCK.sha256"
 printf '%s\n' "$mp_sha" > "$mp_stage/SOURCE-COMMIT.txt"
 
@@ -328,7 +342,9 @@ printf '%s\n' "$mp_sha" > "$mp_stage/SOURCE-COMMIT.txt"
 (
   cd "$mp_stage"
   node --input-type=module -e 'import fs from "node:fs"; fs.writeFileSync("package.json", JSON.stringify({name:"mindpond-offline-runtime",version:"1.0.0",private:true}));'
+  npm pkg set "overrides.mindpond.sqlite3.tar=$mp_tar"
   npm install --omit=dev --no-audit --no-fund "$mp_package"
+  npm audit --omit=dev
   npm ls --omit=dev --all --json > DEPENDENCIES.json
   node -e 'console.log(JSON.stringify({node:process.version,platform:process.platform,arch:process.arch,modules:process.versions.modules,napi:process.versions.napi},null,2))' > RUNTIME.json
   node --version > NODE-VERSION.txt

@@ -51,7 +51,7 @@ export function registerOwnerMemoryActions(api:Options){
     removedIdentitySelectors:['workspace','domain','personalId','roleId','sessionId'],
     note:'Advanced actions use the same current chat permissions. No host hooks, model calls, raw capture or background organization are installed automatically.'
   }));
-  tool('memory_action','Use an advanced Memory action discovered with memory_capabilities. describe:true returns its exact schema. Execution uses this chat’s current identity.',{
+  tool('memory_action','Use an advanced Memory action discovered with memory_capabilities. describe:true returns its exact schema. Use memory_task_create(goal,key) for explicit new role work only.',{
     tool:z.string().min(1).max(100),describe:z.boolean().optional(),arguments:z.record(z.string(),z.unknown()).optional()
   },async(a,o,g)=>{
     const entry=operations.get(a.tool);

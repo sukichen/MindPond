@@ -1,5 +1,9 @@
+import {managerUsage,usageFields} from './task-usage.js';
+import {advanceRun,observeExecutor,runChange,runSnapshot,runTimeline} from './task-runs.js';
+import {observeTask,observedSummary,recordingPolicy} from './task-recording.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Database } from 'sqlite';
+import {captureDelivery,currentDelivery,recordVerdict,reviewDetails} from './task-acceptance.js';
 import { z } from 'zod';
 import { MindPondError } from './errors.js';
 import type { GraphMemory } from './graph-memory.js';
@@ -69,28 +73,13 @@ const batchSchema = z.object({
   goal: text(1600), briefMaterialId: id.optional(),toolchain:toolchainSchema.optional(),input:assignmentFields.input,
   assignments: z.array(assignmentSchema.omit({goal:true}).strict()).min(1).max(8)
 }).strict();
-const usageNumber = z.number().int().nonnegative().max(1_000_000_000);
-const usageEntry = z.object({
-  key: text(160), phase: z.enum(['assignment','work','review']), model: text(100),
-  meter: z.enum(['billable','local']),
-  responses: usageNumber.optional(), mcpCalls: usageNumber.optional(), inputTokens: usageNumber.optional(), cachedInputTokens: usageNumber.optional(),
-  outputTokens: usageNumber.optional(), elapsedMs: usageNumber.optional(), failures: usageNumber.optional(),
-  costMicrousd: usageNumber.optional(), costKind: z.enum(['reported','estimate']).optional()
-}).strict().superRefine((i,ctx)=>{
-  const issue=(field:string,message:string)=>ctx.addIssue({code:'custom',path:[field],message});
-  if (i.cachedInputTokens!==undefined && (i.inputTokens===undefined || i.cachedInputTokens>i.inputTokens))
-    issue('cachedInputTokens','Cached tokens must be a subset of inputTokens.');
-  if ((i.costMicrousd!==undefined)!==(i.costKind!==undefined) || (i.meter==='local' && i.costMicrousd!==undefined))
-    issue('costMicrousd','Enter a cost and its kind together for a billable model. Local models use tokens and time.');
-  if ([i.responses,i.mcpCalls,i.inputTokens,i.outputTokens,i.elapsedMs,i.failures,i.costMicrousd].every(v=>v===undefined))
-    issue('inputTokens','Supply at least one observed metric.');
-});
-const usageSchema = z.object({officeId:id,taskId:id,entry:usageEntry.optional()}).strict();
+const usageSchema = z.object({before:z.number().int().positive().optional(),officeId:id,taskId:id,...usageFields}).strict();
 
 export const guidedTaskSchema = z.object({
-  action: z.enum(['list','dashboard','release_status','record_assessment','set_release_rule','review_queue','review_packet','audit','get','create','dispatch','guide','claim','progress','evidence_index','block','submit','review','reassign','cancel']),
+  action: z.enum(['list','dashboard','release_status','record_assessment','set_release_rule','review_queue','review_packet','audit','get','create','dispatch','guide','claim','execution','progress','evidence_index','block','submit','review','reassign','cancel']),
   officeId: id,
   taskId: id.optional(),
+  change:runChange.optional(),
   ...assignmentSchema.partial().shape,
   toolchain:toolchainSchema.nullable().optional(),
   briefMaterialId: id.optional(),
@@ -103,6 +92,7 @@ export const guidedTaskSchema = z.object({
   blockReport: blockReportSchema.optional(),
   blocker: z.enum(['dependency','decision']).optional(),
   audit:auditSchema.optional(),
+  assessment:reviewDetails.optional(),
   auditOverride:z.literal(true).optional(),
   includeRoutine:z.boolean().optional(),
   checkOffset:z.number().int().nonnegative().max(MAX_REVIEW_CHECKS).optional(),
@@ -517,6 +507,11 @@ export class OfficeGuidanceTasks {
       ...(row.progress_note&&['working','blocked'].includes(row.status)?{progressPreview:row.progress_note.slice(0,160)}:{})};
   }
 
+  private async identity(row:Row) {
+    const {uid}=await this.db.get('SELECT uid FROM task_registry WHERE guided_id=?',[row.id]);
+    return {uid,origin:row.author==='human'?'manager':'supervisor'};
+  }
+
   private async detail(row: Row, scope: Scope) {
     const owner=scope.roleId===row.owner_id;
     const open=scope.office.state==='active'&&(!scope.office.deadline||scope.office.deadline>this.clock());
@@ -543,7 +538,12 @@ export class OfficeGuidanceTasks {
     const hostHandoff=row.status==='queued'?this.handoffReport(row,bound):null;
     const {hostInput,...storedDelivery}=row.delivery?JSON.parse(row.delivery) as StoredDelivery:{};
     const delivery=row.delivery?storedDelivery as Delivery:null;
-    return {...this.project(row),goal:row.goal,acceptance:row.acceptance,note:row.note,result:row.result,
+    const identity=await this.identity(row);
+    const submitted=scope.supervisor&&['review','done'].includes(row.status)?await currentDelivery(this.db,identity.uid):null;
+    const run=owner?await runSnapshot(this.db,identity.uid,row.owner_id):undefined;
+    return {...this.project(row),...identity,...(run&&!(row.status==='working'&&run.state==='closed')?{run}:{}),goal:row.goal,acceptance:row.acceptance,note:row.note,result:row.result,
+      ...(submitted?{submission:{version:submitted.version,verdict:submitted.verdict,reviewRevision:submitted.reviewRevision},
+        ...(row.status==='review'&&submitted.plan?{reviewPlan:submitted.plan}:{})}:{}),
       ...(execution?{execution}:{}),
       ...(input?{input}:{}),
       ...(row.status==='queued'?{hostStatus:{lastContactAt:bound?.lastContactAt??null,connected:Boolean(bound),handoff:hostHandoff,
@@ -647,6 +647,8 @@ export class OfficeGuidanceTasks {
   }
 
   private async taskEvent(row:Row,roleId:string|null,action:string,extra:Row={}) {
+    const evidence=action==='submit'?row.delivery:action==='created'?row.pinned_input:action==='reassign'?null:undefined;
+    await observeTask(this.db,{guidedId:row.id},row.status,row.revision,this.clock(),evidence);
     const owner=await this.db.get<Row>('SELECT name FROM character_roles WHERE id=?',[row.owner_id]);
     const actor=roleId===row.owner_id?owner:roleId?
       await this.db.get<Row>('SELECT name FROM character_roles WHERE id=?',[roleId]):null;
@@ -681,7 +683,11 @@ export class OfficeGuidanceTasks {
 
   private async releaseAssessment(scope:Scope) {
     const officeId=scope.office.id;
-    const rows=await this.db.all<TaskRow[]>(`SELECT id,office_id,owner_id,title,status,revision,release_rule,delivery,risk_spec,block_report,note
+    const rows=await this.db.all<TaskRow[]>(`SELECT id,office_id,owner_id,title,status,revision,release_rule,delivery,risk_spec,block_report,note,
+        (SELECT json_array(a.revision,a.verdict,t.acceptance) FROM task_registry r
+          JOIN task_deliveries d ON d.uid=r.uid LEFT JOIN task_assessments a ON a.uid=d.uid AND a.version=d.version
+          LEFT JOIN task_definitions t ON t.uid=d.uid AND t.revision=d.definition_revision
+          WHERE r.guided_id=office_guided_tasks.id ORDER BY d.version DESC,a.revision DESC LIMIT 1) assessment
       FROM office_guided_tasks WHERE office_id=? AND release_rule IS NOT NULL ORDER BY id`,[officeId]);
     if(!rows.length)return {status:'not_configured' as const};
     const policy=this.riskPolicy(scope);
@@ -696,7 +702,7 @@ export class OfficeGuidanceTasks {
     const findings=await Promise.all(tasks.map(async ({row,delivery})=>{
       const reason=(state:'hold'|'pending',code:string,check?:Delivery['checks'][number],detail?:string)=>({
         state,code,taskId:row.id,title:row.title,revision:row.revision,taskStatus:row.status,nextCall:this.getCall(row),
-        basis:code==='independent_review_pending'?'independent_review':code==='evidence_unavailable'?'evidence_availability':
+        basis:code.startsWith('acceptance_')?'acceptance':code==='independent_review_pending'?'independent_review':code==='evidence_unavailable'?'evidence_availability':
           check||delivery?'owner_report':'task_state',
         ...(check?{criterion:check.criterion.slice(0,100),...(check.evidenceVersion?{evidenceVersion:check.evidenceVersion}:{})}:{}),
         ...(check?.materialId?{materialId:check.materialId}:{}),
@@ -707,6 +713,13 @@ export class OfficeGuidanceTasks {
         row.block_report?JSON.parse(row.block_report).obstacle:row.note);
       if(row.status==='cancelled')return reason('pending','task_cancelled');
       if(!['review','done'].includes(row.status))return reason('pending','delivery_pending');
+      if(row.assessment){
+        const [,verdict,template]=JSON.parse(row.assessment);
+        if(row.status==='done'&&verdict&&verdict!=='accept')
+          return reason(verdict==='reject'?'hold':'pending','acceptance_corrected');
+        if(row.status==='review'&&template&&(JSON.parse(template).mode!=='self'||JSON.parse(template).gates?.length))
+          return reason('pending','acceptance_pending');
+      }
       if(!delivery)return reason('pending','structured_delivery_missing');
       const risk=JSON.parse(row.risk_spec??'{"level":"normal"}') as z.infer<typeof taskRiskSchema>;
       const target=risk.targetVersion;
@@ -745,11 +758,11 @@ export class OfficeGuidanceTasks {
     const recordable=scope.office.state==='active'&&(!scope.office.deadline||scope.office.deadline>this.clock());
     const status:'hold'|'pending'|'ready'=holds.length?'hold':pending.length?'pending':'ready';
     const snapshotId=digest({version:1,officeId,policyRevision:scope.office.revision??0,recordable,
-      tasks:rows.map(row=>[row.id,row.revision,row.release_rule,row.status,runs.get(row.id)?.id,runs.get(row.id)?.audits]),
+      tasks:rows.map(row=>[row.id,row.revision,row.release_rule,row.status,row.assessment,runs.get(row.id)?.id,runs.get(row.id)?.audits]),
       materials:[...refs.materials].sort(),artifacts:[...refs.artifacts].sort(),findings});
     return {status,snapshotId,scope:'marked_tasks',
       counts:{total:rows.length,hold:holds.length,pending:pending.length,ready:rows.length-holds.length-pending.length},
-      taskAcceptance:{accepted:rows.filter(row=>row.status==='done').length,awaitingReview:rows.filter(row=>row.status==='review').length},
+      taskAcceptance:{accepted:rows.filter(row=>row.status==='done'&&(!row.assessment||JSON.parse(row.assessment)[1]==='accept')).length,awaitingReview:rows.filter(row=>row.status==='review').length},
       reasons:[...holds,...pending].slice(0,5),
       ...(recordable?{recordCall:{tool:'office_guided_task',arguments:{action:'record_assessment',officeId,snapshotId}}}:{}),
       notice:'Covers only tasks explicitly marked by the human manager, across all pages. This is an advisory check; task acceptance and release remain explicit.'};
@@ -1044,27 +1057,16 @@ export class OfficeGuidanceTasks {
       const scope=await this.scope(i.officeId,context);
       if(!scope.human) return denied('Only the human manager can import or read model usage.');
       const row=await this.task(i.officeId,i.taskId,scope);
-      if(i.entry){
-        const entry=JSON.stringify(i.entry);
-        const previous=await this.db.get<Row>('SELECT entry FROM office_guided_usage WHERE task_id=? AND key=?',[row.id,i.entry.key]);
-        if(previous && previous.entry!==entry)throw new MindPondError('idempotency_conflict','This usage key already records a different measurement.');
-        if(!previous){
-          const count=await this.db.get<Row>('SELECT COUNT(*) n FROM office_guided_usage WHERE task_id=?',[row.id]);
-          if(count!.n>=100)return bad('A task can store 100 usage entries. Import an aggregate per model and phase.');
-          await this.db.run('INSERT INTO office_guided_usage VALUES(?,?,?)',[row.id,i.entry.key,entry]);
-        }
-      }
-      const entries=(await this.db.all<Row[]>('SELECT entry FROM office_guided_usage WHERE task_id=? ORDER BY rowid',[row.id]))
-        .map(r=>JSON.parse(r.entry) as z.infer<typeof usageEntry>);
-      const sum=(kind:'reported'|'estimate')=>{
-        const known=entries.filter(e=>e.meter==='billable'&&e.costKind===kind);
-        return known.length?known.reduce((n,e)=>n+e.costMicrousd!,0):null;
-      };
-      const changes=await this.db.get<Row>('SELECT COUNT(*) n FROM office_guided_receipts WHERE task_id=?',[row.id]);
-      const elapsed=(from:number|null,to:number|null)=>from!=null&&to!=null?Math.max(0,to-from):null;
-      return {entries,billable:{reportedMicrousd:sum('reported'),estimatedMicrousd:sum('estimate'),
-        missingCostEntries:entries.filter(e=>e.meter==='billable'&&e.costMicrousd===undefined).length},
-        task:{recordedChanges:1+changes!.n,assignmentToClaimMs:elapsed(row.created_at,row.first_claimed_at),
+      const policy=await recordingPolicy(this.db);
+      const summary=await observedSummary(this.db,{guidedId:row.id},policy);
+      const uid=(await this.identity(row)).uid;
+      const usage=await managerUsage(this.db,uid,policy,!!summary,i);
+      // No reconstruction from operational timestamps if any lifecycle step may be missing.
+      const complete=summary?.updates===row.revision;
+      const elapsed=(from:number|null,to:number|null)=>complete&&from!=null&&to!=null?Math.max(0,to-from):null;
+      const timeline=policy.mode==='off'?undefined:await runTimeline(this.db,uid,i.before);
+      return {policy,summary,timeline,...usage,
+        task:{recordedChanges:summary?.updates??null,assignmentToClaimMs:elapsed(row.created_at,row.first_claimed_at),
           claimToSubmissionMs:elapsed(row.first_claimed_at,row.submitted_at),submissionToReviewMs:elapsed(row.submitted_at,row.reviewed_at)}};
     });
   }
@@ -1103,6 +1105,7 @@ export class OfficeGuidanceTasks {
   async run(value: unknown, context?: TrustedCallContext, hostInput?:PublishedInput): Promise<Row> {
     const i = guidedTaskSchema.parse(value);
     return this.write(async()=>{
+      if((i.action==='execution')!==Boolean(i.change))return bad('Supply change only for execution.');
       if ((i.action==='dispatch')!==Boolean(i.batch)) bad('Supply batch only for dispatch.');
       if (i.briefMaterialId && i.action!=='create') bad('Use briefMaterialId with create or inside batch.');
       if(i.toolchain!==undefined&&!['create','guide'].includes(i.action))
@@ -1110,6 +1113,7 @@ export class OfficeGuidanceTasks {
       if(i.input&&i.action!=='create')return bad('Set the pinned input when creating a task or inside batch on dispatch.');
       if(i.risk&&i.action!=='create')return bad('Task risk is assigned when creating a task.');
       if(i.audit&&i.action!=='audit')return bad('Use audit receipts with action=audit.');
+      if(i.assessment&&i.action!=='review')return bad('Supply assessment only when reviewing a delivery.');
       if(i.auditOverride&&(i.action!=='review'||i.verdict!=='accept'))return bad('Audit override requires an explicit acceptance.');
       if (i.blockReport && i.action!=='block') bad('blockReport is only for block.');
       if (i.delivery && i.action!=='submit') bad('delivery is only for submit.');
@@ -1145,7 +1149,7 @@ export class OfficeGuidanceTasks {
             throw new MindPondError('idempotency_conflict','These assignment keys do not belong to a single dispatch.',{
               field:'batch.assignments',nextAction:'Retry the original dispatch, or use new keys for a separate batch. No changes were made.'
             });
-          tasks.push({...this.project(created.row),replayed:created.replayed});
+          tasks.push({...this.project(created.row),...await this.identity(created.row),replayed:created.replayed});
         }
         return {tasks};
       }
@@ -1191,6 +1195,17 @@ export class OfficeGuidanceTasks {
       if (terminal(row.status)&&i.action!=='set_release_rule') return bad('This task is already closed.');
       if (!scope.human) await this.graph.discussions.assertMailbox(context);
 
+      if(owner&&row.status==='working'&&['progress','block','submit'].includes(i.action))
+        await observeExecutor(this.db,{guidedId:row.id},row.owner_id,this.clock());
+      if(i.action==='execution'){
+        if(row.status!=='working')return bad('Execution changes require a working task.');
+        const host=await this.graph.officeExecutions.receipt(row.office_id,row.id);
+        if(['claimed','started','stop_requested'].includes(host?.state??''))
+          return bad('A host owns this execution. Check its receipt before changing focus.');
+        await advanceRun(this.db,(await this.identity(row)).uid,row.owner_id,this.clock(),i.change);
+        await this.db.run('INSERT INTO office_guided_receipts VALUES(?,?,?,?)',[row.id,author,i.key,hash]);
+        return {task:await this.detail(row,scope)};
+      }
       let eventDetails:Row={};
       if(i.action==='reassign'){
         eventDetails=await this.reassign(row,i);
@@ -1232,6 +1247,7 @@ export class OfficeGuidanceTasks {
             const execution=await this.graph.officeExecutions.receipt(row.office_id,row.id);
             if(['claimed','started','stop_requested'].includes(execution?.state??''))
               return bad('An authorized host already claimed this task. Read its receipt; ask the manager to stop the execution before taking over.');
+            await advanceRun(this.db,(await this.identity(row)).uid,row.owner_id,this.clock());
             await this.db.run('INSERT INTO office_guided_receipts VALUES(?,?,?,?)',[row.id,author,i.key,hash]);
             return {task:await this.detail(row,scope)};
           }
@@ -1272,7 +1288,11 @@ export class OfficeGuidanceTasks {
         } else if (i.action==='review' && row.status==='review' && i.verdict && i.note) {
           if (i.verdict==='revise' && revisions>=1) return bad('One revision was already requested. Accept, cancel, or assign a separate follow-up.');
           const policy=this.riskPolicy(scope);
-          if(i.verdict==='accept'&&policy?.requireAudit&&!i.auditOverride){
+          const uid=(await this.identity(row)).uid;
+          const submitted=await currentDelivery(this.db,uid);
+          const independent=['independent','combined'].includes(submitted?.plan?.mode??'');
+          let packetId:string|undefined;
+          if(i.verdict==='accept'&&(policy?.requireAudit||independent&&row.review_submission_id)&&!i.auditOverride){
             const run=await this.riskReview.read(row);
             if(!run)
               throw new MindPondError('invalid_input','This report has no independent review packet.',{
@@ -1280,12 +1300,17 @@ export class OfficeGuidanceTasks {
                 details:{auditSubmissionMissing:true}
               });
             const packet=await this.riskReview.packet(row,run);
+            if(packet.requiredCount>0)packetId=row.review_submission_id??undefined;
             if(packet.missingDelivery||packet.missingCheckIds.length||packet.pendingCount)
               throw new MindPondError('invalid_input','Required checks are missing or still need review.',{
                 field:'verdict',nextAction:'Open review_packet. Record actual independent checks or request corrected evidence. A human can explicitly override with a reason.',
                 details:{pendingCount:packet.pendingCount,missingCheckIds:packet.missingCheckIds,missingDelivery:packet.missingDelivery}
               });
           }
+          // Reports predating delivery snapshots can still close, without invented metrics.
+          if(submitted)await recordVerdict(this.db,{uid,version:submitted.version,expectedSourceRevision:row.revision,
+            expectedReviewRevision:0,key:'guided:'+i.key,verdict:i.verdict,note:i.note,details:i.assessment},
+            author,this.clock(),{auditOverride:i.auditOverride,packetId});
           if(i.auditOverride)note='Audit override by human: '+note;
           status = i.verdict==='accept'?'done':'working';
           if (i.verdict==='revise') {
@@ -1312,6 +1337,9 @@ export class OfficeGuidanceTasks {
       const updated=await this.task(i.officeId,row.id,scope);
       const action=i.action==='review'?(i.verdict==='accept'?'accepted':'revision_requested'):
         i.action==='guide'&&i.resolveDecision?'decision_answered':i.action;
+      if(i.action==='claim')await advanceRun(this.db,(await this.identity(updated)).uid,updated.owner_id,this.clock());
+      if(i.action==='submit')await captureDelivery(this.db,(await this.identity(updated)).uid,updated.revision,
+        updated.owner_id,{result:updated.result,delivery:updated.delivery},this.clock());
       await this.taskEvent(updated,scope.roleId,action,eventDetails);
       return {task:await this.detail(updated,scope)};
     });

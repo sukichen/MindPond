@@ -28,11 +28,13 @@ try{
  const edge=await graph.createEdge(n1.id,n2.id,'related',0.7);
  const script=await graph.scripts.run({action:'save',roleId:a.roleId,filename:'check.sh',description:'Synthetic check',usage:'Review before run',language:'sh',content:'echo fixture',key:'script',expectedRevision:0},admin);
  await graph.roles.configureOffice({id:'one',title:'Synthetic one',state:'active',expectedRevision:0,seats:[{id:'seat-a',roleId:a.roleId,label:'Source',role:'source duty'},{id:'seat-b',roleId:b.roleId,label:'Target',role:'target duty'}]},admin);
- await graph.roles.configureOffice({id:'two',title:'Synthetic two',state:'active',expectedRevision:0,seats:[{id:'seat-a2',roleId:a.roleId,label:'Source',role:'second duty'}]},admin);
+ await graph.roles.configureOffice({id:'two',title:'Synthetic two',state:'active',expectedRevision:0,seats:[]},admin);
  await db.run('UPDATE office_seats SET enabled=0 WHERE id=?',['seat-b']);
  const officeDomain=await graph.memoryOwners.domain({kind:'office',id:'two'}),shared=await node('Office shared evidence',officeDomain);
  const summary={goal:'Synthetic goal',progress:'Verified synthetic stage',nextSteps:['Check fixture'],sources:[]};
  for(const role of [a,b]){await graph.roleContinuity.checkpoint({roleId:role.roleId,human:true},{summary:{...summary,goal:'Goal '+role.roleId},expectedRevision:0,key:'checkpoint',reason:'Fixture'});await graph.roleContinuity.updateTask({roleId:role.roleId,human:true},{task:{id:'same-task',expectedRevision:0,title:'Same identifier',status:'todo',progress:'Independent commitment'},key:'task',reason:'Fixture'});}
+ const taskUids=async()=>db.all('SELECT uid,role_id,task_id FROM task_registry WHERE role_id IS NOT NULL ORDER BY uid');
+ const originalIds=await taskUids();
  const credential=await graph.memoryOwners.issue(a.roleId),bound=await graph.roles.binding(actor('a'));
  const pinned={...actor('a'),roleId:a.roleId,roleBindingId:bound!.id,roleBindingEpoch:bound!.epoch};
  const merge={mode:'merge',sourceId:a.roleId,targetId:b.roleId,name:'Unified specialist',introduction:'Reviewed combined duties',checkpointChoice:'target'};
@@ -74,9 +76,12 @@ try{
  assert.equal((await peer.getNodeById(n1.id,{trackAccess:false}))!.domain!.id,domainB.id,'another connection invalidates the cached owner');
  assert.equal((await db.get('SELECT weight FROM memory_associations WHERE id=?',[relation.id])).weight,0.75);assert.equal((await db.get('SELECT weight FROM edges WHERE id=?',[edge.id])).weight,0.7);
  assert.equal((await db.get('SELECT role_id FROM office_scripts WHERE id=?',[script.id])).role_id,b.roleId);
- assert.equal((await db.get('SELECT count(*) n FROM role_seats rs JOIN office_seats s ON s.id=rs.seat_id WHERE rs.role_id=? AND s.enabled=1',[b.roleId])).n,2);
+ assert.equal((await db.get('SELECT count(*) n FROM role_seats rs JOIN office_seats s ON s.id=rs.seat_id WHERE rs.role_id=? AND s.enabled=1',[b.roleId])).n,1);
  assert.equal((await graph.getNodeById(shared.id,{trackAccess:false}))!.domain!.id,officeDomain.id);
  const archived=await db.get('SELECT * FROM role_messages WHERE id=?',[mail.messageId]);assert.equal(archived.recipient,b.roleId);assert.equal(archived.recipient_name,'Fixture a');assert.equal((await db.get('SELECT recipient FROM role_message_origins WHERE message_id=?',[mail.messageId])).recipient,a.roleId);
+ const afterMerge=await taskUids();
+ assert.deepEqual(afterMerge.map((r:any)=>r.uid),originalIds.map((r:any)=>r.uid));
+ assert(afterMerge.every((r:any)=>r.role_id===b.roleId));
  const recovered=await graph.roleContinuity.resume({roleId:b.roleId,human:true},{contextBudgetBytes:65536});assert.equal(recovered.activeTasks,2);assert.equal(new Set(recovered.tasks.map((t:any)=>t.id)).size,2);assert.equal(recovered.checkpoints[0].goal,'Goal '+b.roleId);assert((await graph.roleContinuity.history({roleId:b.roleId,human:true},{limit:20})).records.some((h:any)=>h.payload.goal==='Goal '+a.roleId));
  await assert.rejects(graph.building.message({action:'send',recipient:a.roleId,body:'Redirect',key:'retired'},actor('c')),(e:any)=>e.code==='invalid_input'&&e.message.includes(b.roleId));
  console.log('PASS human auth/CSRF, pending-mail closure, stale two-connection preview, atomic rollback, idempotent merge, connection fencing, owner caches, graph preservation, seats, attribution and continuity collisions');
@@ -86,7 +91,13 @@ try{
  await db.run('INSERT INTO memory_use_reports VALUES(?,?,?,?,?,?)',['reorg-report','reorg-recall','fixture','{}','{}',Date.now()]);
  await db.run("INSERT INTO memory_improvement_signals(id,report_id,kind,domain_kind,domain_id,memory_a_id,memory_b_id,reason,context,created_at,updated_at) VALUES(?,?,'review_association','personal',?,?,?,?,?,?,?)",['reorg-signal','reorg-report',domainB.id,n1.id,n2.id,'Synthetic private suggestion','Synthetic private evidence',Date.now(),Date.now()]);
  // Split selected resources; internal graph stays, cross-owner edges cannot survive.
- const split={mode:'split',sourceId:b.roleId,name:'New specialist',introduction:'Own the selected specialty',memoryIds:[n1.id],scriptIds:[script.id],officeIds:['two'],taskIds:[],artifactIds:[],checkpointScopes:[]};
+ const split={mode:'split',sourceId:b.roleId,name:'New specialist',introduction:'Own the selected specialty',memoryIds:[n1.id],scriptIds:[script.id],officeIds:['one'],taskIds:[],artifactIds:[],checkpointScopes:[]};
+ const reference={kind:'role',roleId:b.roleId,taskId:'same-task',officeId:null};
+ const child=await graph.taskRegistry.get({source:reference},admin);
+ await graph.taskRegistry.configure({source:reference,uid:child.uid,expectedRevision:0,expectedSourceRevision:child.current.sourceRevision,
+   parentUid:afterMerge.find((r:any)=>r.uid!==child.uid).uid,classification:{},acceptance:null},admin);
+ const partialTree=await graph.roleReorganization.preview({...split,taskIds:['same-task']},admin);
+ assert(partialTree.blockers.some((msg:string)=>msg.includes('父子任务')));
  plan=await graph.roleReorganization.preview(split,admin);assert.equal(plan.blockers.length,0,JSON.stringify(plan));assert.equal(plan.counts.cutAssociations,1);assert.equal(plan.counts.cutEdges,1);
  const fork=await graph.roleReorganization.apply(plan.previewId,admin);assert.equal((await db.get('SELECT domain_id FROM memory_improvement_signals WHERE id=?',['reorg-signal'])).domain_id,'default');
  const forkDomain=await graph.memoryOwners.domain({kind:'agent',id:fork.targetId});
@@ -97,8 +108,8 @@ try{
  assert.equal(await db.get('SELECT 1 FROM memory_associations WHERE id=?',[relation.id]),undefined);assert.equal(await db.get('SELECT 1 FROM edges WHERE id=?',[edge.id]),undefined);
  const connectRole=async(roleId:string,chat:string)=>{const request=await graph.roles.connectionRequest(actor(chat)),role=await db.get('SELECT revision FROM character_roles WHERE id=?',[roleId]);await graph.roles.activate({requestId:request!.id,roleId,expectedRevision:role.revision},admin);};
  await connectRole(fork.targetId,'fork');await connectRole(b.roleId,'keeper');
- assert((await graph.memoryOwners.offices(fork.targetId)).some((o:any)=>o.id==='two'));assert(!(await graph.memoryOwners.offices(fork.targetId)).some((o:any)=>o.id==='one'));
- assert((await graph.memoryOwners.offices(b.roleId)).some((o:any)=>o.id==='two'));
+ assert((await graph.memoryOwners.offices(fork.targetId)).some((o:any)=>o.id==='one'));assert(!(await graph.memoryOwners.offices(fork.targetId)).some((o:any)=>o.id==='two'));
+ assert((await graph.memoryOwners.offices(b.roleId)).some((o:any)=>o.id==='one'));
  // A moved human allocation cannot be returned to the source role by a stale allocation receipt.
  const human=await graph.saveMemory('Synthetic human allocation source'),copy=(await graph.memoryOwners.allocate([human.id],b.roleId)).copies[0];
  const allocPlan=await graph.roleReorganization.preview({...split,name:'Allocation specialist',memoryIds:[copy.copyId],scriptIds:[],officeIds:[]},admin);const allocationFork=await graph.roleReorganization.apply(allocPlan.previewId,admin);

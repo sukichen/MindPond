@@ -1,6 +1,7 @@
 /** Authenticated per-call correlation for hosts that multiplex MCP across chats.
  * No secret enters prompts. Bind the proof to the exact tool and arguments. */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import {modelLabel} from '../core/run-environment.js';
 import {reminderHooks} from './opencode-reminders.js';
 import { MindPondError } from '../core/errors.js';
 /** Host-supplied per-call metadata. Codex emits threadId (not sessionId):
@@ -24,13 +25,13 @@ export function hostChatIdentity(meta?: Record<string, unknown>) {
     return identity;
 }
 export function canonical(value: any): string { return JSON.stringify(value === null || typeof value !== 'object' ? value : Array.isArray(value) ? value.map(v => JSON.parse(canonical(v))) : Object.fromEntries(Object.keys(value).sort().filter(k => value[k] !== undefined).map(k => [k, JSON.parse(canonical(value[k]))]))); }
-export function signHostSession(sessionId: string, tool: string, args: any, token: string, now = Date.now()) {
+export function signHostSession(sessionId: string, tool: string, args: any, token: string, now = Date.now(), model?:unknown) {
     const copy = { ...args };
     delete copy.hostContext;
-    const payload = Buffer.from(JSON.stringify({ v: 1, sessionId, tool, digest: createHash('sha256').update(canonical(copy)).digest('hex'), at: now })).toString('base64url');
+    const payload = Buffer.from(JSON.stringify({ v: 1, sessionId, tool, model, digest: createHash('sha256').update(canonical(copy)).digest('hex'), at: now })).toString('base64url');
     return payload + '.' + createHmac('sha256', token).update(payload).digest('base64url');
 }
-export function verifyHostSession(proof: unknown, tool: string, args: any, token: string, now = Date.now()) {
+export function verifiedHostCall(proof: unknown, tool: string, args: any, token: string, now = Date.now()) {
     const bad = () => new MindPondError('scope_denied', 'Invalid or expired host session proof; reconnect using the host session plugin');
     if (typeof proof !== 'string' || proof.length > 4096)
         throw bad();
@@ -51,7 +52,73 @@ export function verifyHostSession(proof: unknown, tool: string, args: any, token
     delete copy.hostContext;
     if (p.v !== 1 || typeof p.sessionId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(p.sessionId) || p.tool !== tool || !Number.isFinite(p.at) || p.at > now + 60000 || p.at < now - 300000 || p.digest !== createHash('sha256').update(canonical(copy)).digest('hex'))
         throw bad();
-    return p.sessionId as string;
+    return {sessionId:p.sessionId as string,model:p.model as unknown};
+}
+export function verifyHostSession(proof:unknown,tool:string,args:any,token:string,now=Date.now()){
+    return verifiedHostCall(proof,tool,args,token,now).sessionId;
+}
+
+// This function is also embedded in the standalone plugin. The selected model
+// comes from the host request hook. No transcript or provider options are read.
+export function openCodeModels(){
+    const sessions=new Map<string,{id:string;provider:string;version?:string}>();
+    function clear(id:string){sessions.delete(id);}
+    function select(input:any){
+        const id=input.sessionID,m=input.model;
+        clear(id);
+        if(!id||!modelLabel(m?.id)||!modelLabel(m.providerID))return;
+        if(sessions.size>=128)sessions.delete(sessions.keys().next().value!);
+        sessions.set(id,{id:m.id,provider:m.providerID,...(modelLabel(m.version)?{version:m.version}:{})});
+    }
+    return {select,clear,get:(id:string)=>sessions.get(id)};
+}
+
+// Standalone hook. Explicitly select the configured Office MCP by name.
+// Only a completed assistant response with a matching start may be reported.
+function usageHook(config:()=>Promise<any>){
+    const name=process.env.MINDPOND_USAGE_SERVER;
+    const pending=new Map<string,Promise<any>>();
+    async function focus(session:string){
+        const c=await config(),server=(c.mcp?.servers||c.mcp)?.[name!];
+        if(!server||server.type!=='remote'||Object.keys(server.headers??{}).some(k=>k.toLowerCase()==='x-mindpond-identity'))return;
+        const url=new URL(server.url);
+        if(!['https:','http:'].includes(url.protocol)||!url.pathname.endsWith('/mcp')||url.pathname.endsWith('/memory/mcp')||url.search||url.hash)return;
+        url.pathname=url.pathname.slice(0,-3)+'task-usage';
+        const auth=server.headers?.Authorization??server.headers?.authorization;
+        if(typeof auth!=='string'||!auth.startsWith('Bearer '))return;
+        const token=auth.slice(7).replace(/\{env:([^}]+)\}/g,(_m:string,key:string)=>process.env[key]||'');
+        if(!token)return;
+        async function send(body:object){
+            const response=await fetch(url,{method:'POST',redirect:'error',signal:AbortSignal.timeout(2000),
+                headers:{Authorization:'Bearer '+token,'Content-Type':'application/json',
+                  'X-MindPond-Host-Context':signHostSession(session,'task_usage',body,token)},body:JSON.stringify(body)});
+            if(!response.ok){await response.body?.cancel();return;}
+            return response.json();
+        }
+        const result:any=await send({action:'focus'});
+        if(result?.run)return {run:result.run,revision:result.revision,send};
+    }
+    return async(event:any)=>{
+        if(!name||event.type!=='message.updated')return;
+        const m=event.properties?.info;
+        if(m?.role!=='assistant'||!modelLabel(m.id)||!modelLabel(m.sessionID))return;
+        const key=JSON.stringify([m.sessionID,m.id]);
+        if(!m.time?.completed){
+            if(!pending.has(key)){
+                if(pending.size>=128)pending.delete(pending.keys().next().value!);
+                pending.set(key,focus(m.sessionID).catch(()=>undefined));
+            }
+            return;
+        }
+        const start=pending.get(key);
+        pending.delete(key);
+        if(!start||!modelLabel(m.modelID))return;
+        const ctx=await start;
+        if(!ctx)return;
+        const n=m.tokens?.total;
+        await ctx.send({action:'report',run:ctx.run,revision:ctx.revision,model:m.modelID,callId:m.id,
+          ...(Number.isSafeInteger(n)&&n>0?{totalTokens:n}:{})}).catch(()=>undefined);
+    };
 }
 export function renderOpenCodeSessionPlugin(options: {
     tokenEnv?: string;
@@ -62,10 +129,19 @@ export function renderOpenCodeSessionPlugin(options: {
     return `import {createHash,createHmac} from 'node:crypto';
 ${canonical.toString()}
 ${signHostSession.toString()}
+${openCodeModels.toString().includes('__name(')?'const __name=fn=>fn;':''}
+${modelLabel.toString()}
+${openCodeModels.toString()}
+${usageHook.toString()}
 export default async function(host){
+ const models=openCodeModels(),usage=usageHook(config);
  const configured=${JSON.stringify(options)};let cached,last=0;
  async function config(){if(!cached||Date.now()-last>2000){const response=await host.client.config.get();if(response.error)throw Error('Cannot read host MCP configuration');cached=response.data;last=Date.now();}return cached;}
- return {"tool.execute.before":async(input,output)=>{
+ return {
+ "chat.message":async input=>models.clear(input.sessionID),
+ "chat.params":async input=>models.select(input),
+ "event":async({event})=>{if(event.type==='session.idle')models.clear(event.properties.sessionID);await usage(event);},
+ "tool.execute.before":async(input,output)=>{
   let prefix=(configured.prefixes||[]).find(p=>input.tool.startsWith(p));
   let token=configured.tokenEnv&&process.env[configured.tokenEnv];
   if(host?.client?.config){prefix=undefined;token=undefined;}
@@ -78,7 +154,7 @@ export default async function(host){
    token=authorization.slice(7).replace(/\{env:([^}]+)\}/g,(_m,name)=>process.env[name]||'');
   }
   if(!token)throw Error('MindPond host credential is missing; configure it outside chat');
-  output.args.hostContext=signHostSession(input.sessionID,input.tool.slice(prefix.length),output.args,token);
+  output.args.hostContext=signHostSession(input.sessionID,input.tool.slice(prefix.length),output.args,token,Date.now(),models.get(input.sessionID));
  }};
 }
 `;
@@ -93,7 +169,7 @@ ${signHostSession.toString()}
 ${reminderHooks.toString().includes('__name(')?'const __name=fn=>fn;':''}
 ${reminderHooks.toString()}
 export default async function(host){
- return reminderHooks(async(session,query,signal,refresh)=>{
+ async function request(session,query,signal,refresh,assignment){
   const {data}=await host.client.config.get();
   const matches=Object.entries(data?.mcp?.servers||data?.mcp||{}).filter(([name,c])=>
     /^mindpond_memory(?:_|$)/.test(name)&&c.enabled!==false&&c.type==='remote'&&c.url&&
@@ -115,9 +191,10 @@ export default async function(host){
    return data.result;
   }
   async function select(input){
-   const args={tool:'memory_prompt_hints',arguments:input};
+   const args={tool:assignment?'memory_task_create':'memory_prompt_hints',arguments:input};
    args.hostContext=signHostSession(session,'memory_action',args,authorization.slice(7));
    const result=await send('tools/call',{name:'memory_action',arguments:args});
+   if(result.isError&&assignment)throw Error(result.content[0].text);
    return result.isError?null:JSON.parse(result.content[0].text);
   }
   try{
@@ -125,13 +202,15 @@ export default async function(host){
     if(!headers['Mcp-Session-Id'])return;
     headers['MCP-Protocol-Version']=hello.protocolVersion;
     await send('notifications/initialized',{});
+    if(assignment)return await select(assignment);
     if(refresh)return await select(refresh);
     const probe=await select({});
     if(probe?.enabled)return await select({query,stamp:probe.stamp});
   }finally{
     if(headers['Mcp-Session-Id'])await fetch(url,{method:'DELETE',headers,redirect:'error',signal:AbortSignal.timeout(2000)}).catch(()=>{});
   }
- });
+ }
+ return reminderHooks(request,(session,input)=>request(session,null,AbortSignal.timeout(10000),null,input));
 }
 `;
 }

@@ -1,3 +1,4 @@
+import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Real SQLite lifecycle, cross-connection claiming, recovery, feedback and budgets. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -52,7 +53,7 @@ try{
   assert.equal(receipt.feedbackMessageId,null,'handling a completion receipt cannot create a feedback loop');assert.equal(receipt.feedbackDelivery,'not_required');
   await graph.building.message({action:'finish',messageId:two.messageId,result:'Second task done',key:'finish-two'},b);
   assert.equal((await graph.building.snapshot('room',admin)).activity.find((x:any)=>x.roleId===b.roleId).processing,0,'last completion releases working state');
-  await graph.roles.configureOffice({id:'room-other',title:'Other office',state:'active',expectedRevision:0,
+  await seedHistoricalOffice(graph,{id:'room-other',title:'Other office',state:'active',expectedRevision:0,
     seats:people.map((p,n)=>({id:'other-seat-'+n,roleId:p.roleId,label:String(n),role:'member'}))},admin);
   const foreign=await graph.building.message({action:'send',key:'room-other',recipient:b.roleId,officeId:'room-other',body:'Other office'},a);
   const privateMail=await graph.building.message({action:'send',key:'private',recipient:b.roleId,body:'Private message'},a);

@@ -1,3 +1,4 @@
+import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Real browser admin HTTP routes and FK-enforced temporary SQLite database. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -29,7 +30,7 @@ try {
     return {...actor,roleId:approved.roleId,roleBindingId:approved.bindingId,roleBindingEpoch:1};
   };
   const a=await makeRole('小栗'),b=await makeRole('小麦'),c=await makeRole('小桃');
-  const createOffice=(id:string)=>graph.roles.configureOffice({id,title:id==='delete-room'?'临时讨论室':'周末出游',goal:'共同整理两天一夜的出游计划，日期和价格待确认。',state:'active',expectedRevision:0,seats:[
+  const createOffice=(id:string)=>seedHistoricalOffice(graph,{id,title:id==='delete-room'?'临时讨论室':'周末出游',goal:'共同整理两天一夜的出游计划，日期和价格待确认。',state:'active',expectedRevision:0,seats:[
     {id:id+'-a',agentId:'connector',roleId:a.roleId,label:'小栗',role:'worker'},
     {id:id+'-b',agentId:'connector',roleId:b.roleId,label:'小麦',role:'reviewer'},
     {id:id+'-c',agentId:'connector',roleId:c.roleId,label:'小桃',role:'observer'},
@@ -160,7 +161,7 @@ try {
     assert.equal((await request('office/delete',roomRequest)).status,200);
     console.log('PASS office hard deletion purges all office content and replay receipts, preserving roles and other offices');
 
-    await graph.roles.configureOffice({id:'transfer-room',title:'Transfer fixture',state:'active',expectedRevision:0,seats:[
+    await seedHistoricalOffice(graph,{id:'transfer-room',title:'Transfer fixture',state:'active',expectedRevision:0,seats:[
       {id:'transfer-a',agentId:'connector',roleId:a.roleId,label:'A',role:'worker'},
       {id:'transfer-b',agentId:'connector',roleId:b.roleId,label:'B',role:'worker'},
       {id:'transfer-c',agentId:'connector',roleId:c.roleId,label:'C',role:'reviewer'},
@@ -207,11 +208,24 @@ try {
     assert.equal((await db.all('PRAGMA foreign_key_check')).length,0);
     const guide=await fetch(url+'/collaboration/guide');assert.equal(guide.status,200);
     const text=await guide.text();for(const marker of ['五步','复制给小栗','复制给小麦','永久删除角色','永久删除办公室','常见问题'])assert(text.includes(marker));
-    assert.equal((text.match(/data-zoom /g)??[]).length,27,'screenshot walkthrough includes role switching, layered memory and working continuity');
+    const screenshots=[...text.matchAll(/src="\.\.\/assets\/guide\/([a-z0-9-]+\.jpg)\?/g)].map(match=>match[1]);
+    assert.equal(screenshots.length,45,'guide covers approved synthetic screenshots for the memory and office workspace');
+    assert.equal(new Set(screenshots).size,screenshots.length);
+    assert.equal((text.match(/data-zoom\b/g)??[]).length,screenshots.length,'every guide screenshot can be enlarged');
+    const packaged=JSON.parse(await fs.readFile('package.json','utf8')).files as string[];
+    const reviewed=JSON.parse(await fs.readFile('scripts/release-policy.json','utf8')).reviewedScreenshotAssets as string[];
+    assert.deepEqual(new Set(reviewed),new Set(screenshots.map(name=>'web/guide/'+name)));
+    for(const name of screenshots){
+      assert(packaged.includes('web/guide/'+name),name+' must be included in offline releases');
+      const image=await fetch(url+'/assets/guide/'+name);
+      assert.equal(image.status,200);
+      assert.match(image.headers.get('content-type')??'',/image\/jpeg/);
+      assert.equal(new DataView(await image.arrayBuffer()).getUint16(0),0xffd8,'actual JPEG required');
+    }
     assert(text.includes('26-role-continuity.jpg')&&text.includes('memory_resume'),'continuity instructions must include the actual page screenshot and resume entry');
     assert(text.includes('shotDialog'));
-    for(const asset of ['office-guide.css','office-guide.js','guide/01-login.jpg','guide/09-office-delete.jpg','guide/11-replay.jpg','guide/12-message-cycle.jpg','guide/13-connection-delete.jpg','guide/14-experience.jpg','guide/15-controls.jpg','guide/16-replay-filters.jpg','guide/17-live-counts.jpg','guide/18-memory-search.jpg','guide/19-memory-assign.jpg','guide/20-role-activation.jpg','guide/21-role-connection.jpg'])assert.equal((await fetch(url+'/assets/'+asset)).status,200);
-    for(const asset of ['22-role-switch','23-office-memory','24-office-memory-policy','25-role-memory-copy'])assert.equal((await fetch(url+'/assets/guide/'+asset+'.jpg')).status,200);
+    for(const name of ['workspace.css','workspace.js','office-guide.css','office-guide.js'])
+      assert.equal((await fetch(url+'/assets/'+name)).status,200);
     console.log('PASS archived offices can be deleted; independent beginner guide and assets are publicly readable');
   }
 } finally {

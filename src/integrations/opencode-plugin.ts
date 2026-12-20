@@ -7,6 +7,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import {openCodeModels} from './host-correlation.js';
 import {reminderHooks} from './opencode-reminders.js';
 import {layeredRecallShape} from '../core/memory-recall-schema.js';
 
@@ -31,10 +32,10 @@ class WorkerTransport {
     const lines=readline.createInterface({input:child.stdout});
     lines.on('line',line=>{try{const response=JSON.parse(line),p=this.pending.get(response.id);if(!p)return;clearTimeout(p.timer);this.pending.delete(response.id);if(response.error)p.reject(new Error(JSON.stringify(response.error)));else p.resolve(response.result);}catch{ /* stdout reserves complete RPC frames */ }});
   }
-  call(sessionId:string,tool:string,args:unknown={}) {
+  call(sessionId:string,tool:string,args:unknown={},model?:unknown) {
     if(this.pending.size>=64)return Promise.reject(new Error('MindPond queue busy; retry at next milestone'));
     if(!this.child)this.start();
-    const id=randomUUID(),frame=JSON.stringify({id,sessionId,tool,args})+'\n';
+    const id=randomUUID(),frame=JSON.stringify({id,sessionId,tool,args,model})+'\n';
     if(Buffer.byteLength(frame)>2000000)return Promise.reject(new Error(JSON.stringify({code:'material_over_budget',message:'Native call exceeds 2 MB; split complete operations into smaller stages before submitting',retryable:false})));
     return new Promise<any>((resolve,reject)=>{
       const timeout=this.options.timeoutMs??15000;
@@ -51,9 +52,10 @@ export async function createOpenCodeMemoryPlugin(host:OpenCodeHost,options:OpenC
   if('personalId' in options)throw new Error('Personal identity selectors are no longer supported. Bind this chat to an Office role.');
   for(const key of ['embeddingConfigPath','modelDirectory'] as const)if(options[key]&&!path.isAbsolute(options[key]!))throw new Error('MindPond '+key+' must be absolute');
   const transport=new WorkerTransport(options);
+  const models=openCodeModels();
   const call=(id:string,name:string,args:unknown={})=>{
     if(!/^[A-Za-z0-9_.:-]{1,128}$/.test(id))throw new Error('A native OpenCode sessionID is required');
-    return transport.call(id,name,args);
+    return transport.call(id,name,args,models.get(id));
   };
   const tool=(name:string,description:string,args:Record<string,z.ZodType>)=>({description,args,execute:async(a:Record<string,unknown>,context:{sessionID:string})=>JSON.stringify(await call(context.sessionID,name,a))});
   const scope={officeId:z.string().min(1).max(160).optional()};
@@ -62,7 +64,7 @@ export async function createOpenCodeMemoryPlugin(host:OpenCodeHost,options:OpenC
     if(refresh)return select(refresh);
     const probe=await select({});
     if(probe.enabled&&!signal.aborted)return select({query,stamp:probe.stamp});
-  });
+  },(session,input)=>call(session,'memory_action',{tool:'memory_task_create',arguments:input}));
   return {
     ...reminders,
     tool:{
@@ -79,8 +81,10 @@ export async function createOpenCodeMemoryPlugin(host:OpenCodeHost,options:OpenC
         return JSON.stringify(await call(c.sessionID,'memory_action',a));
       }}
     },
+    'chat.params':async(input:unknown)=>models.select(input),
     'chat.message':async(input:{sessionID:string},_output:unknown)=>{
-      try{await call(input.sessionID,'memory_identity');await reminders['chat.message'](input,_output);}
+      models.clear(input.sessionID);
+      try{await reminders['chat.message'](input,_output);await call(input.sessionID,'memory_identity');}
       catch{await host.client.app?.log({body:{service:'mindpond',level:'warn',message:'MindPond chat identity unavailable. Reconnect the native session integration and verify memory_identity.'}});}
     },
     'experimental.chat.system.transform':async(_input:unknown,output:{system:string[]})=>{output.system.push('MindPond Memory follows this chat: an unbound chat is human and can access all knowledge; a bound chat accesses only its role and current offices. Verify memory_identity after role_sync or reconnect. When bound, call memory_resume after activation/reconnect/context loss; check controls and new mail. At milestones and before handoff update memory_continuity_checkpoint/task through memory_action; archive only explicitly ended tasks. Missing chat metadata is an error. Save verified reusable lessons through memory_action(memory_save); never select an identity in arguments.');},

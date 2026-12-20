@@ -24,7 +24,7 @@ const payload=JSON.stringify({schema:'mindpond.third-party.v1',packages:inventor
 if (process.argv.includes('--check')) {
   if (fs.readFileSync(inventoryPath, 'utf8') !== payload) throw new Error('License inventory is stale');
   const text = fs.readFileSync(textPath, 'utf8');
-  if (!text.includes('vis-network@') || !text.includes('Permission is hereby granted, free of charge'))
+  if (!text.includes(`marked@${lock.packages['node_modules/marked'].version} /`) || !text.includes('Permission is hereby granted, free of charge'))
     throw new Error('Browser-distributed dependency license is missing');
   console.log(`PASS declared licenses for ${inventory.length} dependency records, base runtime license policy and browser notices`);
 } else {

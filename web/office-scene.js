@@ -118,8 +118,8 @@
   const idleClips=['sip','stretch','headphones','watch','relax','doze'];
   const seatSeed=node=>{let seed=0;for(const c of node.dataset.replayKey||node.dataset.role||node.dataset.seat||'')seed=(Math.imul(seed,31)+c.charCodeAt(0))>>>0;return seed;};
   class Scene {
-    constructor(root,wires,status,scale){
-      Object.assign(this,{root,wires,status,scale,epoch:0,queue:[],running:false,animations:new Set(),motion:true,list:false,seen:new Set(),replaying:false,variants:new Map(),active:false,idleTimer:null,idleSeats:new Map()});
+    constructor(root,wires,status,scale,labelForEvent){
+      Object.assign(this,{root,wires,status,scale,labelForEvent,epoch:0,queue:[],running:false,animations:new Set(),motion:true,list:false,seen:new Set(),replaying:false,variants:new Map(),active:false,idleTimer:null,idleSeats:new Map()});
       document.body.classList.toggle('office-hidden',document.hidden);this.media=window.matchMedia('(prefers-reduced-motion: reduce)');this.media.addEventListener('change',()=>{this.stop();this.startIdle();});
       document.addEventListener('visibilitychange',()=>{document.body.classList.toggle('office-hidden',document.hidden);if(document.hidden){if(this.replaying){this.pauseReplay();this.onReplayVisibility?.();}else this.stop();}else this.startIdle();});
     }
@@ -175,7 +175,7 @@
       const to=nodes.find(n=>n.dataset.seat===body.recipient||n.dataset.role===body.recipient||(e.recipientKey&&n.dataset.replayKey===e.recipientKey)),person=from.querySelector('.office-person');
       if(!person)return e.replay?this.clock(e):'completed';if(!e.replay&&person.dataset.meeting)return 'completed';
       if(person.dataset.idle)clearAction(person);this.idleSeats.delete(from);
-      const name=from.querySelector('strong')?.textContent??'角色',label=labels[e.kind]??e.kind;
+      const name=from.querySelector('strong')?.textContent??'角色',label=labels[e.kind]??this.labelForEvent?.(e)??e.kind;
       this.status.textContent=(e.replay?'历史回放：':e.demo?'动画演示（不发送消息、不启动 agent）：':'刚刚：')+name+' · '+label;
       const bubble=document.createElement('span');bubble.className='office-action-bubble';bubble.textContent=(e.demo?'演示 · ':'')+label;from.append(bubble);from.classList.add('has-motion','is-live');
       const s=this.scale();
@@ -234,7 +234,7 @@
       let result='completed';try{await animation.finished;}catch{result='cancelled';}finally{clearInterval(timer);this.animations.delete(animation);animation.cancel();bubble.remove();if(epoch===this.epoch){clearAction(person);from.classList.remove('has-motion','is-live','is-walking','is-standing');this.wires.replaceChildren();if(from.dataset.busy==='true')person.dataset.facing='desk';this.startIdle();}}
       return result;
     }
-    async clock(e){this.status.textContent='历史回放 · '+(labels[e.kind]??e.kind);const animation=this.root.animate([{},{}],{duration:e.durationMs??2000});animation.updatePlaybackRate(e.rate??1);this.animations.add(animation);const timer=setInterval(()=>e.onProgress?.(Math.min(1,Number(animation.currentTime??0)/(e.durationMs??2000))),120);let result='completed';try{await animation.finished;}catch{result='cancelled';}finally{clearInterval(timer);this.animations.delete(animation);animation.cancel();}return result;}
+    async clock(e){this.status.textContent='历史回放 · '+(labels[e.kind]??this.labelForEvent?.(e)??e.kind);const animation=this.root.animate([{},{}],{duration:e.durationMs??2000});animation.updatePlaybackRate(e.rate??1);this.animations.add(animation);const timer=setInterval(()=>e.onProgress?.(Math.min(1,Number(animation.currentTime??0)/(e.durationMs??2000))),120);let result='completed';try{await animation.finished;}catch{result='cancelled';}finally{clearInterval(timer);this.animations.delete(animation);animation.cancel();}return result;}
     demo(selection='working'){
       this.stop();if(this.replaying)return;
       if(!this.enabled()){this.status.textContent='动态效果已关闭；可使用列表查看全部信息。';return;}

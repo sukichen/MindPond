@@ -1,36 +1,75 @@
-import {reviewSchema,invalidateSupportedReviews,reviewSeed,reviewDependencies,markReviewed,type ReviewMode,type ReviewFocus} from './incremental-review.js';
-import {asOfSchema,sourceWindows,relationSchema,type Relation,linkNotes,type LinkNote} from './evidence-context.js';
-import {SemanticIndex} from './semantic-index.js';
-import { linkCandidates, reviewBatch, reviewQuery, type LinkCandidate, type LinkCheck } from './link-review.js';
-import { SparseRecall } from './sparse-recall.js';
-import {literalTerms,literalMatches,recallWindow,spreadEvidence,evidenceNotes,type TimeWindow} from './recall-strategy.js';
-import {RoleClones} from './role-clones.js';
-import {MemoryReminders} from './memory-reminders.js';
-import { Curation } from './curation.js';
-import {RoleMemoryPermissions} from './role-memory-permissions.js';
-import {OfficeDiscussions} from './office-discussions.js';
-import { initSeatArchive, retireSeatEngine } from './office-seat-archive.js';
-import {OfficeModelChecks} from './office-model-checks.js';
-import {OfficeTaskExecutions} from './office-task-executions.js';
-import {OfficeGuidanceTasks} from './office-guidance-tasks.js';
-import {OfficeRules} from './office-rules.js';
-import {RoleReorganization} from './role-reorganization.js';
-import {OfficeArtifacts} from './office-artifacts.js';
-import {OfficeScripts} from './office-scripts.js';
+import {MembershipInsights} from './insights-membership.js';
+import {TaskInsights} from './insights-task.js';
+import {KnowledgeInsights} from './insights-knowledge.js';
+import {PerformanceInsights} from './insights-performance.js';
+import {ExperimentInsights} from './insights-experiments.js';
+import * as crypto from 'crypto';
+import * as path from 'path';
+import { open, type Database } from 'sqlite';
+import sqlite3 from 'sqlite3';
+import { getErrorMessage } from '../infra/errors.js';
+import { createModuleLogger } from '../infra/logger.js';
+import { anchorIssueField, AnchorStore, diagnoseAnchors, normalizeAnchors, type MemoryAnchor } from './anchors.js';
+import { admitDegreeNeighbour, DEFAULT_MAX_ASSOCIATION_DEGREE, degreeNeighbours, degreeRepairPlan, evictDegreeNeighbour } from './association-degree.js';
+import { CollaborationStore } from './collaboration.js';
 import { ConnectionCoordinator } from './connection-coordinator.js';
-import {preparePrivateDatabase,reservePrivateBackup} from './sqlite-files.js';
-import { admitDegreeNeighbour, degreeNeighbours, degreeRepairPlan, evictDegreeNeighbour, DEFAULT_MAX_ASSOCIATION_DEGREE } from './association-degree.js';
-import { databaseFilesystem } from './runtime-status.js';
-import { ProfileRetrieval, type ProfileRetrievalDependencies } from './profile-retrieval.js';
-import { retrievalStatus } from './retrieval-status.js';
+import { assemblePresentedRecall, assembleRecall, EXPANSION_HINT, recallEntry, validateContextBudget } from './context-assembly.js';
+import { Curation } from './curation.js';
+import { DEFAULT_DIMENSION_CONFIGURATION, dimensionPolicy, LEGACY_DIMENSION_CONFIGURATION, migrateDimensionPresentation, validateDimensionConfiguration, type DimensionConfiguration } from './dimension-config.js';
+import { domainKey, normalizeDomain, resolveReadDomains, sameDomain, verifyTeamWriteGrant, type DomainReadContext, type MemoryDomainRef, type TeamOperation } from './domain.js';
 import type { RetrievalConfigInput } from './embedding-profiles.js';
-import {embeddingRuntimeSchema} from './embedding-profiles.js';
-import {ProfileVectorIndex} from './profile-vector-index.js';
+import { acceptsUnlabelledZhVectors, getZhEmbeddingService, isChineseText, legacyZhEmbeddingIdentity, zhDims, zhEnabled } from './embedding-zh.js';
+import { acceptsUnlabelledLegacyVectors, getEmbeddingService, legacyEmbeddingIdentity } from './embedding.js';
+import { MindPondError } from './errors.js';
+import { asOfSchema, linkNotes, relationSchema, sourceWindows } from './evidence-context.js';
+import { RecallHistory } from './graph-recall-history.js';
+import { HUMAN_OWNED_NODE_SQL, bufferToVector, NODE_COLUMNS_NO_EMBEDDING, rowToEdge, rowToMembership, rowToNode, safeParse, storedDomain, type NodeRow } from './graph-records.js';
+import { GraphRetrieval } from './graph-retrieval.js';
+import { initializeGraphSchema } from './graph-schema.js';
+import { type AssociationBasis, type AssociationEvidence, type Dimension, type ExtractionCaptureContext, type ExtractionJob, type MemoryAssociation, type MemoryEdge, type MemoryEditPatch, type MemoryFinishInput, type MemoryLayer, type MemoryMembership, type MemoryNode, type MemoryQuery, type MemoryUseReportInput, type MemoryWriteHooks, type OrganizationJob, type OrganizationOperation, type OrganizationPlan, type RecallFeedbackInput, type RecallFeedbackSummary, type RecallResult, type RelatedMemory, type SaveOptions, type SavePreview, type SearchResult, type SearchResults, type WorkContext, type WorkTask, type WorkTaskStatus } from './graph-types.js';
+import { GraphViews } from './graph-views.js';
+import { digest, GrowthStore, normalizeSources, sourceObservationContext, stableJSON, textField, type CheckpointInput, type SourceObservation, type SourceReference, type SynthesizeOperation } from './growth.js';
+import { invalidateSupportedReviews, markReviewed, reviewDependencies, reviewSeed, type ReviewMode } from './incremental-review.js';
+import { dimensionPlacements, legacyDimension, normalizeDimensions, type KnowledgeDimension } from './knowledge.js';
+import { linkCandidates, reviewBatch, reviewQuery, type LinkCheck } from './link-review.js';
+import { MemoryOwners } from './memory-owners.js';
+import { MemoryReminders } from './memory-reminders.js';
+import { MemoryRevisions } from './memory-revisions.js';
 import { MemoryWorkflow } from './memory-workflow.js';
-import { initializeTextIndex, trigramExpression } from './text-index.js';
-import { PriorityQueue } from './priority-queue.js';
-import { DEFAULT_DIMENSION_CONFIGURATION, LEGACY_DIMENSION_CONFIGURATION, validateDimensionConfiguration, migrateDimensionPresentation, dimensionPolicy, type DimensionConfiguration } from './dimension-config.js';
-import { assembleRecall, assemblePresentedRecall, EXPANSION_HINT, recallEntry, validateContextBudget, type RecallBudget } from './context-assembly.js';
+import { OfficeArtifacts } from './office-artifacts.js';
+import { OfficeBuilding } from './office-building.js';
+import { OfficeCollaboration } from './office-collaboration.js';
+import { OfficeDiscussions } from './office-discussions.js';
+import { OfficeGuidanceTasks } from './office-guidance-tasks.js';
+import { OfficeModelChecks } from './office-model-checks.js';
+import { OfficeRules } from './office-rules.js';
+import { OfficeScripts } from './office-scripts.js';
+import { initSeatArchive, retireSeatEngine } from './office-seat-archive.js';
+import { OfficeTaskExecutions } from './office-task-executions.js';
+import { OfficeTaskStore } from './office-tasks.js';
+import { OfficeStore } from './office.js';
+import { organizationMaterial } from './organization-material.js';
+import { ORGANIZATION_POLICY_VERSION } from './organization-policy.js';
+import { OrganizationRequestStore } from './organization-request.js';
+import { ProfileRetrieval, type ProfileRetrievalDependencies } from './profile-retrieval.js';
+import { evidenceNotes } from './recall-strategy.js';
+import { retrievalStatus } from './retrieval-status.js';
+import { RoleClones } from './role-clones.js';
+import {initTaskRuns} from './task-runs.js';
+import { initTaskRegistry, TaskRegistry } from './task-registry.js';
+import { initRecording, TaskRecording } from './task-recording.js';
+import { RoleContinuityStore } from './role-continuity.js';
+import { RoleMemoryPermissions } from './role-memory-permissions.js';
+import { RoleReorganization } from './role-reorganization.js';
+import { RoleStore } from './roles.js';
+import { databaseFilesystem } from './runtime-status.js';
+import { MEMORY_SAVE_LIMITS } from './save-policy.js';
+import { SemanticIndex } from './semantic-index.js';
+import { preparePrivateDatabase, reservePrivateBackup } from './sqlite-files.js';
+import { initializeTextIndex } from './text-index.js';
+import { cosineSimilarity, VectorIndex, type VectorItem } from './vector-index.js';
+export * from './graph-types.js';
+
 /**
  * Graph Memory — canonical bodies, independent space memberships, and ripple.
  *
@@ -44,388 +83,7 @@ import { assembleRecall, assemblePresentedRecall, EXPANSION_HINT, recallEntry, v
  * associative edges migrate only into their matching `legacy:<dimension>`
  * space, so migration never invents a cross-space relationship.
  */
-
-import * as path from 'path';
-import * as crypto from 'crypto';
-import sqlite3 from 'sqlite3';
-import { open, type Database } from 'sqlite';
-import { getEmbeddingService,legacyEmbeddingIdentity,acceptsUnlabelledLegacyVectors } from './embedding.js';
-import { VectorIndex, cosineSimilarity, type VectorItem } from './vector-index.js';
-import { zhEnabled, zhDims, isChineseText, getZhEmbeddingService,legacyZhEmbeddingIdentity,acceptsUnlabelledZhVectors } from './embedding-zh.js';
-import { createModuleLogger } from '../infra/logger.js';
-import { getErrorMessage } from '../infra/errors.js';
-import { MEMORY_SAVE_LIMITS } from './save-policy.js';
-import { normalizeDimensions, legacyDimension, dimensionPlacements, type KnowledgeDimension } from './knowledge.js';
-import { AnchorStore, normalizeAnchors, diagnoseAnchors, anchorIssueField, type MemoryAnchor, type StoredAnchor, type AnchorMatch } from './anchors.js';
-export type { KnowledgeDimension, MemoryAnchor, StoredAnchor };
-import { GrowthStore, normalizeSources, stableJSON, digest, textField, sourceObservationContext, type SourceReference, type SynthesizeOperation, type SourceObservation, type CheckpointInput } from './growth.js';
-import { normalizeDomain, resolveReadDomains, sameDomain, verifyTeamWriteGrant, domainKey, type DomainReadContext, type MemoryDomainRef, type TeamOperation } from './domain.js';
-import { MindPondError } from './errors.js';
-import { organizationMaterial } from './organization-material.js';
-import { ORGANIZATION_POLICY_VERSION } from './organization-policy.js';
-import { OrganizationRequestStore } from './organization-request.js';
-import { MemoryRevisions } from './memory-revisions.js';
-import { CollaborationStore } from './collaboration.js';
-import {OfficeStore} from './office.js';
-import {RoleStore} from './roles.js';
-import {OfficeBuilding} from './office-building.js';
-import {OfficeCollaboration} from './office-collaboration.js';
-import {OfficeTaskStore} from './office-tasks.js';
-import {MemoryOwners} from './memory-owners.js';
-import {RoleContinuityStore} from './role-continuity.js';
-
-/** Trusted service callbacks run while the SQLite writer lock is held.
- * Kept outside model arguments and receipt hashes. */
-export interface MemoryWriteHooks {
-  authorize?: () => Promise<void>;
-  authorizeAssociation?: (memoryAId:string, memoryBId:string) => Promise<void>;
-  saved?: (id:string) => Promise<void>;
-}
-export interface MemoryEditPatch {
-  dimensions?:KnowledgeDimension[]; replaceMembershipIds?:string[]; anchors?:MemoryAnchor[]; content?:string; importance?:number;
-  tags?:string[]; verified?:boolean; expectedUpdatedAt?:number; expectedContent?:string;
-  sourceRefs?:SourceReference[]; teamAuthorization?:string; context?:DomainReadContext; reason?:string; idempotencyKey?:string;
-}
-
 const logger = createModuleLogger('graph-memory');
-
-// ============================================
-// Types
-// ============================================
-
-export type Dimension = string;
-
-/** @deprecated Legacy SQLite storage values only. Use getDimensionPolicy() for configured identities. */
-export const VALID_DIMENSIONS: Dimension[] = ['fact', 'event', 'decision', 'lesson', 'skill'];
-
-/** Memory layers (inspired by TencentDB Agent Memory L0-L3) */
-export type MemoryLayer = 'L0' | 'L1' | 'L2' | 'L3';
-export type { MemoryDomainRef, MemoryDomainKind, TeamOperation } from './domain.js';
-
-/**
- * `dimension` and `layer` are legacy classification fields on the canonical
- * memory body.  They do not define graph distance or traversal decay.  The
- * actual retrieval topology lives in MemoryMembership/MemoryAssociation.
- */
-
-export interface MemoryNode {
-  dimensions?: KnowledgeDimension[];
-  kind?: 'knowledge' | 'event';
-  anchors?: StoredAnchor[];
-  id: string;
-  dimension: Dimension;
-  layer: MemoryLayer;        // L0=raw, L1=atom, L2=scenario, L3=persona
-  content: string;           // natural language, enough for LLM to understand
-  embedding: number[];
-  importance: number;        // 1-10
-  tags: string[];
-  verified?: boolean;        // lesson/decision only
-  source?: string;           // URL / log / message ref
-  sourceRefs?: SourceReference[];
-  profiles?: Array<{ membershipId: string; revision: number; title: string; coverage: string[]; unknowns: string[] }>;
-  /** Ownership/lifecycle boundary, independent from semantic space/type. */
-  domain: MemoryDomainRef;
-  sessionId?: string;
-  createdAt: number;
-  updatedAt: number;
-  accessCount: number;
-  /** A newer memory supersedes this one. Superseded nodes remain auditable but
-   * are excluded from normal retrieval. */
-  supersededBy?: string;
-  quarantined?: boolean;
-}
-
-export interface MemoryEdge {
-  directed?:boolean;
-  kind?:'semantic'|'provenance'|'support';
-  id: string;
-  fromId: string;
-  toId: string;
-  label: string;             // 'caused-by' | 'fixes' | 'similar-to' | 'related' | 'parent-of'
-  weight: number;            // 0-1
-  createdAt: number;
-}
-
-/** A memory body may participate in several independent spaces. */
-export interface MemoryMembership {
-  id: string;
-  memoryId: string;
-  spaceId: string;
-  memoryType: string;
-  active: boolean;
-  version: number;
-  createdAt: number;
-  updatedAt: number;
-  lastReviewedAt?: number;
-}
-
-/** An unordered, bidirectional association between two members in one space. */
-export interface AssociationBasis { relation?: Relation; reason: string; context: string }
-export interface AssociationEvidence extends AssociationBasis {
-  id: string; createdAt: number;
-  memberAId: string; memberBId: string; versionA: number; versionB: number;
-  review?: { decision: 'confirm' | 'retire'; reason: string; at: number;
-    memberAId: string; memberBId: string; versionA: number; versionB: number };
-}
-export interface RelatedMemory extends AssociationBasis {
-  memoryId?: string; membershipId?: string; spaceId?: string; memoryType?: string;
-  score: number;
-}
-export interface MemoryAssociation {
-  id: string;
-  spaceId: string;
-  memoryType: string;
-  memberAId: string;
-  memberBId: string;
-  weight: number;
-  createdAt: number;
-  updatedAt: number;
-  memoryA?: { id: string; content: string };
-  memoryB?: { id: string; content: string };
-  evidence?: AssociationEvidence[];
-  /** Relative to member A as returned by the graph. */
-  relations?: LinkNote[];
-  evidenceStatus?: 'supported' | 'needs_review' | 'missing' | 'retired';
-}
-
-export interface MemoryQuery {
-  view?:'compact'|'full'|'excerpts';
-  asOf?:string;
-  preferTime?:TimeWindow;
-  cursor?:string;
-  /** Human service only; never accepted from agent tool arguments. */
-  operatorAll?:boolean;
-  retrievalProfile?:string;
-  vectorAlgorithm?:'exact'|'hnsw';
-  reranker?:string;
-  /** recall() only: complete wire results budget; byte-based, not an exact tokenizer count. */
-  candidateLimit?:number;    // recall exploration budget, independent of returned records
-  contextBudgetBytes?: number;
-  useAnchors?: boolean;
-  /** Evidence records are terminal, explicit opt-in retrieval results. */
-  eventOnly?: boolean;       // explicit scene retrieval, independent of legacy layer
-  includeEvents?: boolean;
-  sourceContext?: string; // Evaluate source fingerprints in this checkout/ref; does not cross semantic spaces.
-  queries?: string[];        // at most 4 alternate entrances, one shared ripple/receipt
-  query?: string;            // text → auto-embed
-  embedding?: number[];      // pre-computed embedding
-  nodeId?: string;
-  dimension?: Dimension | Dimension[];  // search bias filter
-  /** Independent semantic spaces.  Ripple never crosses a space boundary. */
-  spaceId?: string | string[];
-  /** Type inside a space.  Associations only connect equal types. */
-  memoryType?: string | string[];
-  layer?: MemoryLayer | MemoryLayer[];  // layer filter
-  includeL0?: boolean;       // default false — L0 raw records excluded from ripple
-  includeSuperseded?: boolean; // explicit history/audit mode only
-  tags?: string[];
-  /** Explicit readable domains supplied by the host. Omit to read personal/default
-   * plus the current `sessionId` when one is supplied. Closed sessions never read. */
-  domains?: MemoryDomainRef[];
-  sessionId?: string;
-  maxDepth?: number;         // default 2
-  minScore?: number;         // default 0.3
-  limit?: number;            // default 20
-}
-
-export interface SearchResult {
-  sourceWindows?: ReturnType<typeof sourceWindows>;
-  routes?:string[];
-  rerankScore?:number;
-  matchedAnchors?: AnchorMatch[];
-  dimensionBridges?: Array<{memoryId:string;spaceId:string;from:string;to:string}>;
-  node: MemoryNode;
-  score: number;
-  depth: number;
-  path: string[];
-  /** Membership path makes a multi-space ripple explainable to its host. */
-  membershipPath?: string[];
-  associationPath?: MemoryAssociation[];
-  freshness?: Awaited<ReturnType<GrowthStore['freshness']>>;
-  spaceId?: string;
-  memoryType?: string;
-  /** Near-duplicate nodes (cosine ≥ 0.92) also present in this result set.
-   *  Host may deleteNode / mergeDuplicates to clean up redundant memories. */
-  nearDuplicates?: Array<{ id: string; similarity: number }>;
-}
-
-/** One host-visible retrieval event. `recallId` is the join key for later
- * adoption feedback; merely injecting a result into a prompt is not adoption. */
-export interface RetrievalDiagnostics {
-  preferredTime?:TimeWindow;
-  profile?:{selected:string;fallbackReason?:string;algorithm?:unknown;runtime?:unknown};
-  degraded:boolean;
-  channels:Array<{channel:string;status:'available'|'unavailable'|'failed'|'disabled';code?:string}>;
-}
-export type SearchResults=SearchResult[] & {retrieval?:RetrievalDiagnostics};
-export interface RecallResult {
-  nextCursor?:string|null;remaining?:number;
-  retrieval?:RetrievalDiagnostics;
-  contextBudget?: RecallBudget;
-  recallId: string;
-  results: SearchResult[];
-}
-
-export type RecallDisposition = 'used' | 'rejected' | 'unassessed';
-export interface RecallFeedbackInput {
-  recallId: string;
-  runId?: string;
-  hostId?: string;
-  decisions: Array<{ memoryId: string; disposition: RecallDisposition; reason?: string }>;
-}
-
-/** A task-local account of recalled evidence. It proposes review, never an
- * automatic semantic rewrite or association. */
-export interface MemoryFinishInput {
-  hostId: string; runId: string; stageId: string;
-  sessionId?: string; domains?: MemoryDomainRef[];
-  operations: Array<
-    {id: string; kind: 'save'; input: {content: string} & Parameters<GraphMemory['saveMemory']>[1]} |
-    {id: string; kind: 'update'; nodeId: string; input: MemoryEditPatch} |
-    {id: string; kind: 'use_report'; input: Omit<MemoryUseReportInput, 'hostId'|'runId'|'reportId'>}
-  >;
-}
-export interface MemoryUseReportInput {
-  reportId: string;
-  recallId: string;
-  runId?: string;
-  hostId?: string;
-  task: string;
-  outcome: 'completed' | 'partial' | 'failed' | 'unknown';
-  observations: Array<{
-    memoryId: string;
-    disposition: RecallDisposition;
-    reason: string;
-    issue?: 'incorrect' | 'outdated' | 'incomplete' | 'missing_anchor';
-    context?: string;
-    sourceRefs?: SourceReference[];
-  }>;
-  coUses?: Array<{
-    memoryIds: [string, string];
-    spaceId: string;
-    memoryType: string;
-    reason: string;
-    context: string;
-  }>;
-}
-
-/** Observational aggregates only. Feedback never changes association weights
- * until an independently evaluated policy explicitly chooses to do so. */
-export interface RecallFeedbackSummary {
-  recalls: number;
-  /** Number of result entries presented across all recall receipts. */
-  returned: number;
-  decisions: Record<RecallDisposition, number>;
-  /** Returned entries for which the host has not supplied a decision yet. */
-  unreported: number;
-}
-
-export interface OrganizationJob {
-  id: string;
-  domain: MemoryDomainRef;
-  spaceId: string;
-  memoryType: string;
-  status: 'leased' | 'completed';
-  attempts: number;
-  createdAt: number;
-  leaseExpiresAt?: number;
-  /** Complete source material and read versions; never an implicit corpus. */
-  members: Array<{ membership: MemoryMembership; memory: MemoryNode; profileDetails?: Awaited<ReturnType<GrowthStore['profileGet']>> }>;
-  associations?: MemoryAssociation[];
-  focus?: ReviewFocus;
-  linkCandidates?: LinkCandidate[];
-  dimensionPolicy?:Awaited<ReturnType<GraphMemory['getDimensionPolicy']>>;
-  growthRevision?: number;
-}
-
-export type WorkContextStatus = 'open' | 'completed' | 'cancelled';
-export type WorkTaskStatus = 'open' | 'claimed' | 'blocked' | 'submitted' | 'completed' | 'cancelled';
-export interface WorkContext {
-  id: string; domain: MemoryDomainRef; goal: string; participants: string[]; sessionRefs: string[];
-  status: WorkContextStatus; revision: number; createdAt: number; updatedAt: number;
-}
-export interface WorkTask {
-  id: string; contextId: string; parentId?: string; title: string; acceptanceCriteria: string[];
-  status: WorkTaskStatus; dependencies: string[]; assignee?: string; revision: number; attempt: number;
-  leaseUntil?: number; resultRefs: string[]; blockers: string[]; createdAt: number; updatedAt: number;
-}
-
-export type OrganizationOperation =
-  | {kind:'add_dimensions'; membershipIds:[string]; dimensions:string[]; reason:string}
-  | {kind:'reanchor';membershipIds:[string];anchors:MemoryAnchor[];reason:string}
-  | SynthesizeOperation
-  | { kind: 'keep' | 'defer'; membershipIds: string[]; reason?: string }
-  | { kind: 'associate'; relation?:Relation; membershipIds: [string, string]; weight: number; reason: string; context: string }
-  | {
-      kind: 'consolidate';
-      dimensions?:KnowledgeDimension[];anchors?:MemoryAnchor[];
-      membershipIds: string[];
-      content: string;
-      importance?: number;
-      tags?: string[];
-      reason?: string;
-    };
-
-export interface OrganizationPlan {
-  operations: OrganizationOperation[];
-}
-
-/** Issued by the host capture API, never inferred from untrusted transcript text. */
-export interface ExtractionCaptureContext {
-  spaceId: string;
-  observations: Array<{ id: string; sourceRefs: SourceReference[] }>;
-}
-
-export interface ExtractionJob {
-  captureContext?: ExtractionCaptureContext;
-  id: string;
-  sessionId?: string;
-  attempts: number;
-  createdAt: number;
-  l0Messages: Array<{ id: string; content: string }>;
-}
-
-/** Raw SQLite row shape for nodes table */
-interface NodeRow {
-  primary_dimension?:string|null;
-  dimensions?: string | null;
-  id: string;
-  dimension: string;
-  layer: string | null;      // L0/L1/L2/L3, defaults to 'L1'
-  content: string | null;
-  embedding: Buffer | null;
-  importance: number | null;
-  tags: string | null;
-  verified: number | null;
-  source: string | null;
-  domain_kind: string | null;
-  domain_id: string | null;
-  session_id: string | null;
-  created_at: number;
-  updated_at: number;
-  access_count: number | null;
-  superseded_by: string | null;
-}
-
-function storedDomain(row: Pick<NodeRow,'domain_kind'|'domain_id'|'session_id'>): MemoryDomainRef {
-  return {
-    kind: (row.domain_kind || (row.session_id ? 'session' : 'personal')) as MemoryDomainRef['kind'],
-    id: row.domain_id || row.session_id || 'default',
-  };
-}
-
-/**
- * Node columns without the embedding BLOB.
- * Search/read paths (hybrid/ANN/ngram/BFS/connections) never consume the
- * 768-dim vector, so they select only these columns and skip the decode.
- * Paths that need the vector (loadIndex, backfill, createNode) read the
- * embedding column explicitly.
- */
-const NODE_COLUMNS_NO_EMBEDDING =
-  'id, dimension, primary_dimension, dimensions, layer, content, importance, tags, verified, source, domain_kind, domain_id, session_id, created_at, updated_at, access_count, superseded_by';
-
-/** Same list prefixed for JOINs against the nodes table (alias n). */
-const NODE_COLUMNS_NO_EMBEDDING_N = NODE_COLUMNS_NO_EMBEDDING.split(', ').map(c => `n.${c}`).join(', ');
 
 // ============================================
 // Database
@@ -442,8 +100,6 @@ export class GraphMemory {
   /** 中文旁路向量索引（bge-small-zh, 512d）——仅 EMBEDDING_ZH_ENABLED 时使用 */
   private zhVectorIndex: VectorIndex | null = null;
 
-  private readonly DEFAULT_MIN_SCORE = 0.3;
-  private readonly DEFAULT_MAX_DEPTH = 2;
   private readonly maxAssociationDegree: number;
   /** Version stored in SQLite so a reader notices writes from another process. */
   private indexGeneration = -1;
@@ -468,6 +124,13 @@ export class GraphMemory {
   curation!:Curation;
   reminders!:MemoryReminders;
   roleMemoryPermissions!:RoleMemoryPermissions;
+  taskRecording!:TaskRecording;
+  experiments!:ExperimentInsights;
+  performanceInsights!:PerformanceInsights;
+  knowledge!:KnowledgeInsights;
+  taskInsights!:TaskInsights;
+  membershipInsights!:MembershipInsights;
+  taskRegistry!:TaskRegistry;
   roleContinuity!:RoleContinuityStore;
   discussions!:OfficeDiscussions;
   guidedTasks!:OfficeGuidanceTasks;
@@ -488,7 +151,9 @@ export class GraphMemory {
   private semanticIndex!:SemanticIndex;
   private retrievalConfig?:RetrievalConfigInput;
   private retrievalDependencies?:ProfileRetrievalDependencies;
-  private approximateIndexes=new WeakMap<VectorIndex,{generation:number;index:Promise<ProfileVectorIndex>}>();
+  private retrieval!: GraphRetrieval;
+  private history!: RecallHistory;
+  private views!: GraphViews;
 
   constructor(workspacePath = '.', opts: { maxDegree?: number; clock?: () => number; dbPath?: string;retrieval?:RetrievalConfigInput;retrievalDependencies?:ProfileRetrievalDependencies } = {}) {
     const rootPath = path.resolve(workspacePath, '..');
@@ -536,13 +201,6 @@ export class GraphMemory {
     if (domain.kind === 'team') verifyTeamWriteGrant(token, domain, operation);
   }
 
-  private queryDomains(query: MemoryQuery): MemoryDomainRef[] {
-    // M02.b: single shared derivation — session entries in query.domains are
-    // validated against query.sessionId, so no caller can widen into another
-    // session by listing it.
-    return resolveReadDomains({ domains: query.domains, sessionId: query.sessionId });
-  }
-
   /** M02.b: shared guard for bounded read/write entries that address a node by
    *  bare id.  When the entry supplies a context the node must sit inside the
    *  readable domains and its session (if any) must still be open.  Internal
@@ -550,12 +208,12 @@ export class GraphMemory {
   private async assertNodeInReadableDomains(node: Pick<MemoryNode, 'id' | 'domain'>, context: DomainReadContext): Promise<void> {
     const readable = resolveReadDomains(context);
     if (!readable.some(d => sameDomain(d, node.domain))) {
-      throw new Error(`node ${node.id} is outside the readable domains`);
+      throw new MindPondError('scope_denied','Requested node is outside the readable domains');
     }
     if (node.domain.kind === 'session') {
       const state = await this.db!.get<any>("SELECT status FROM memory_domains WHERE kind='session' AND id=?", [node.domain.id]);
       if (state?.status !== 'active' && state?.status !== 'paused') {
-        throw new Error(`session ${node.domain.id} is closed`);
+        throw new MindPondError('scope_denied','The requested session is closed');
       }
     }
   }
@@ -686,510 +344,7 @@ export class GraphMemory {
       driver: sqlite3.Database,
     }));
 
-    // Multi-process safety (host agent + mindpond-server may share one DB file):
-    // WAL lets readers proceed during writes; busy_timeout makes concurrent
-    // writers queue instead of throwing SQLITE_BUSY.
-    await this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`);
-
-    // Schema v3 — 4-dimension model + L0-L3 layers (TencentDB-inspired)
-    await this.db.exec(`
-      CREATE TABLE IF NOT EXISTS nodes (
-        id TEXT PRIMARY KEY,
-        dimension TEXT NOT NULL CHECK(dimension IN ('fact','event','decision','lesson')),
-        layer TEXT NOT NULL DEFAULT 'L1' CHECK(layer IN ('L0','L1','L2','L3')),
-        content TEXT NOT NULL,
-        embedding BLOB,
-        importance INTEGER NOT NULL DEFAULT 5,
-        tags TEXT NOT NULL DEFAULT '[]',
-        verified INTEGER DEFAULT 0,
-        source TEXT,
-        domain_kind TEXT NOT NULL DEFAULT 'personal' CHECK(domain_kind IN ('session','personal','team')),
-        domain_id TEXT NOT NULL DEFAULT 'default',
-        session_id TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        access_count INTEGER NOT NULL DEFAULT 0,
-        superseded_by TEXT REFERENCES nodes(id) ON DELETE SET NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS edges (
-        id TEXT PRIMARY KEY,
-        from_id TEXT NOT NULL,
-        to_id TEXT NOT NULL,
-        label TEXT NOT NULL,
-        weight REAL NOT NULL DEFAULT 0.5 CHECK(weight BETWEEN 0 AND 1),
-        created_at INTEGER NOT NULL,
-        UNIQUE(from_id, to_id, label),
-        FOREIGN KEY(from_id) REFERENCES nodes(id) ON DELETE CASCADE,
-        FOREIGN KEY(to_id) REFERENCES nodes(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS memory_action_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER NOT NULL,
-        action TEXT NOT NULL,
-        node_id TEXT,
-        edge_id TEXT,
-        from_id TEXT,
-        to_id TEXT,
-        label TEXT,
-        weight REAL,
-        reason TEXT
-      );
-
-      -- G5: host adoption feedback. Results are deliberately stored as ids and
-      -- scores, never copied bodies, so recall analytics does not create a
-      -- second memory corpus or expose a result to another domain.
-      CREATE TABLE IF NOT EXISTS memory_recalls (
-        id TEXT PRIMARY KEY,
-        run_id TEXT,
-        host_id TEXT,
-        query_hash TEXT NOT NULL,
-        result_ids TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS memory_recall_feedback (
-        recall_id TEXT NOT NULL REFERENCES memory_recalls(id) ON DELETE CASCADE,
-        memory_id TEXT NOT NULL,
-        disposition TEXT NOT NULL CHECK(disposition IN ('used','rejected','unassessed')),
-        reason TEXT,
-        run_id TEXT,
-        host_id TEXT,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY(recall_id, memory_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_memory_recall_feedback_disposition
-        ON memory_recall_feedback(disposition, created_at);
-      CREATE TABLE IF NOT EXISTS memory_use_reports (
-        id TEXT PRIMARY KEY,
-        recall_id TEXT NOT NULL REFERENCES memory_recalls(id) ON DELETE CASCADE,
-        request_hash TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        receipt TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS memory_improvement_signals (
-        id TEXT PRIMARY KEY,
-        report_id TEXT NOT NULL REFERENCES memory_use_reports(id) ON DELETE CASCADE,
-        kind TEXT NOT NULL CHECK(kind IN ('review_memory','review_association')),
-        domain_kind TEXT NOT NULL,
-        domain_id TEXT NOT NULL,
-        space_id TEXT,
-        memory_type TEXT,
-        memory_a_id TEXT NOT NULL,
-        memory_b_id TEXT,
-        reason TEXT NOT NULL,
-        context TEXT NOT NULL,
-        source_refs TEXT NOT NULL DEFAULT '[]',
-        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','reviewed','deferred','dismissed')),
-        resolution TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_memory_improvement_pending
-        ON memory_improvement_signals(domain_kind,domain_id,status,created_at);
-
-      -- Tiny KV store for scheduler state (last L3 distill time, edge-review cursor)
-      CREATE TABLE IF NOT EXISTS memory_meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-
-      -- Durable host-driven extraction jobs.  The LLM is outside this process,
-      -- so work cannot live only in a timer or JavaScript field.
-      CREATE TABLE IF NOT EXISTS memory_jobs (
-        id TEXT PRIMARY KEY,
-        kind TEXT NOT NULL CHECK(kind IN ('extract_l1')),
-        status TEXT NOT NULL CHECK(status IN ('queued','leased','completed')) DEFAULT 'queued',
-        session_id TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        lease_expires_at INTEGER,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        last_error TEXT
-      );
-      CREATE TABLE IF NOT EXISTS memory_job_sources (
-        job_id TEXT NOT NULL REFERENCES memory_jobs(id) ON DELETE CASCADE,
-        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-        position INTEGER NOT NULL,
-        PRIMARY KEY(job_id, node_id)
-      );
-      CREATE TABLE IF NOT EXISTS memory_job_context (
-        job_id TEXT PRIMARY KEY REFERENCES memory_jobs(id) ON DELETE CASCADE,
-        payload TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_memory_jobs_claim ON memory_jobs(kind, status, created_at);
-      CREATE INDEX IF NOT EXISTS idx_memory_job_sources_node ON memory_job_sources(node_id);
-
-      -- v5: canonical memory bodies are separate from their participation in
-      -- semantic spaces.  This is deliberately independent from nodes.dimension:
-      -- one body may be a member of many spaces, and no association can span one.
-      CREATE TABLE IF NOT EXISTS memory_memberships (
-        id TEXT PRIMARY KEY,
-        memory_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-        space_id TEXT NOT NULL,
-        memory_type TEXT NOT NULL,
-        active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
-        version INTEGER NOT NULL DEFAULT 1,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        last_reviewed_at INTEGER,
-        UNIQUE(memory_id, space_id, memory_type)
-      );
-      CREATE TABLE IF NOT EXISTS memory_associations (
-        id TEXT PRIMARY KEY,
-        space_id TEXT NOT NULL,
-        memory_type TEXT NOT NULL,
-        member_a_id TEXT NOT NULL REFERENCES memory_memberships(id) ON DELETE CASCADE,
-        member_b_id TEXT NOT NULL REFERENCES memory_memberships(id) ON DELETE CASCADE,
-        weight REAL NOT NULL CHECK(weight BETWEEN 0 AND 1),
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        CHECK(member_a_id < member_b_id),
-        UNIQUE(space_id, memory_type, member_a_id, member_b_id)
-      );
-      ${reviewSchema}
-      CREATE TABLE IF NOT EXISTS organization_cooldowns (
-        membership_id TEXT PRIMARY KEY REFERENCES memory_memberships(id) ON DELETE CASCADE,
-        space_id TEXT NOT NULL, memory_type TEXT NOT NULL,
-        member_version INTEGER NOT NULL, assoc_stamp TEXT NOT NULL, policy_version TEXT NOT NULL,
-        cooled_until INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-      CREATE INDEX IF NOT EXISTS idx_org_cooldowns
-        ON organization_cooldowns(space_id, memory_type, cooled_until);
-      CREATE INDEX IF NOT EXISTS idx_memberships_scope
-        ON memory_memberships(space_id, memory_type, active, updated_at);
-      CREATE INDEX IF NOT EXISTS idx_memberships_memory ON memory_memberships(memory_id);
-      CREATE INDEX IF NOT EXISTS idx_associations_a ON memory_associations(member_a_id);
-      CREATE INDEX IF NOT EXISTS idx_associations_b ON memory_associations(member_b_id);
-      CREATE TABLE IF NOT EXISTS association_evidence (
-        association_id TEXT NOT NULL REFERENCES memory_associations(id) ON DELETE CASCADE,
-        id TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        PRIMARY KEY(association_id, id)
-      );
-
-      -- Organization work is durable and host-driven.  MindPond stores no key
-      -- and invokes no model; the host leases a materialized snapshot, proposes
-      -- a plan, and commits it only if the snapshot versions still match.
-      CREATE TABLE IF NOT EXISTS organization_jobs (
-        id TEXT PRIMARY KEY,
-        domain_kind TEXT NOT NULL DEFAULT 'personal',
-        domain_id TEXT NOT NULL DEFAULT 'default',
-        space_id TEXT NOT NULL,
-        memory_type TEXT NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('leased','completed')),
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        lease_expires_at INTEGER,
-        attempts INTEGER NOT NULL DEFAULT 1,
-        last_error TEXT,
-        -- R02/T08: set atomically by cancelOrganizationJob; a cancelled job
-        -- rejects every later plan while keeping earlier committed receipts.
-        cancelled_at INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS organization_job_members (
-        job_id TEXT NOT NULL REFERENCES organization_jobs(id) ON DELETE CASCADE,
-        membership_id TEXT NOT NULL REFERENCES memory_memberships(id) ON DELETE CASCADE,
-        version INTEGER NOT NULL,
-        position INTEGER NOT NULL,
-        PRIMARY KEY(job_id, membership_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_organization_jobs_claim
-        ON organization_jobs(status, lease_expires_at, created_at);
-
-      -- Session lifecycle is explicit so closed session material cannot be
-      -- recalled merely because a caller omitted a filter.
-      CREATE TABLE IF NOT EXISTS memory_domains (
-        kind TEXT NOT NULL CHECK(kind IN ('session','personal','team')),
-        id TEXT NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('active','paused','closed')),
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        closed_at INTEGER,
-        PRIMARY KEY(kind,id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_domains_status ON memory_domains(kind,status,updated_at);
-
-      -- M03.d: a purged session id is permanently retired.  The tombstone
-      -- survives the deleted memory_domains row so replayed outbox writes,
-      -- stale work tokens and reopen attempts can never revive content under
-      -- the same external session id.
-      CREATE TABLE IF NOT EXISTS session_tombstones (
-        session_id TEXT PRIMARY KEY,
-        purged_at INTEGER NOT NULL,
-        deleted_nodes INTEGER NOT NULL DEFAULT 0,
-        reason TEXT
-      );
-
-      -- Coordination is structured operational state, intentionally separate
-      -- from natural-language memory nodes and MindPond host maintenance work.
-      CREATE TABLE IF NOT EXISTS work_contexts (
-        id TEXT PRIMARY KEY,
-        domain_kind TEXT NOT NULL CHECK(domain_kind IN ('session','personal','team')),
-        domain_id TEXT NOT NULL,
-        goal TEXT NOT NULL,
-        participants TEXT NOT NULL DEFAULT '[]',
-        session_refs TEXT NOT NULL DEFAULT '[]',
-        status TEXT NOT NULL CHECK(status IN ('open','completed','cancelled')) DEFAULT 'open',
-        revision INTEGER NOT NULL DEFAULT 1,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS work_tasks (
-        id TEXT PRIMARY KEY,
-        context_id TEXT NOT NULL REFERENCES work_contexts(id) ON DELETE CASCADE,
-        parent_id TEXT REFERENCES work_tasks(id) ON DELETE SET NULL,
-        title TEXT NOT NULL,
-        acceptance_criteria TEXT NOT NULL DEFAULT '[]',
-        status TEXT NOT NULL CHECK(status IN ('open','claimed','blocked','submitted','completed','cancelled')) DEFAULT 'open',
-        dependencies TEXT NOT NULL DEFAULT '[]',
-        assignee TEXT,
-        revision INTEGER NOT NULL DEFAULT 1,
-        attempt INTEGER NOT NULL DEFAULT 0,
-        lease_until INTEGER,
-        claim_token TEXT,
-        result_refs TEXT NOT NULL DEFAULT '[]',
-        blockers TEXT NOT NULL DEFAULT '[]',
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_work_tasks_claim ON work_tasks(context_id,status,lease_until,updated_at);
-      CREATE TABLE IF NOT EXISTS work_task_events (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES work_tasks(id) ON DELETE CASCADE,
-        actor TEXT NOT NULL,
-        event_id TEXT NOT NULL,
-        expected_revision INTEGER NOT NULL,
-        transition TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        payload TEXT NOT NULL DEFAULT '{}',
-        ts INTEGER NOT NULL,
-        UNIQUE(task_id,event_id)
-      );
-    `);
-
-    // Ensure memory_action_log exists for pre-existing databases (idempotent migration)
-    try {
-      await this.db.exec(`CREATE TABLE IF NOT EXISTS memory_action_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER NOT NULL,
-        action TEXT NOT NULL,
-        node_id TEXT,
-        edge_id TEXT,
-        from_id TEXT,
-        to_id TEXT,
-        label TEXT,
-        weight REAL,
-        reason TEXT
-      );`);
-    } catch { /* table already exists */ }
-
-    // O04/T17: action-log scope isolation — record which domain each entry
-    // belongs to so bounded readers can never see other scopes' content or
-    // reasons. Legacy rows (NULL domain) stay operator-only.
-    try {
-      const logCols = await this.db.all(`PRAGMA table_info(memory_action_log)`) as Array<{ name: string }>;
-      if (!logCols.some(c => c.name === 'domain_kind')) await this.db.exec('ALTER TABLE memory_action_log ADD COLUMN domain_kind TEXT');
-      if (!logCols.some(c => c.name === 'domain_id')) await this.db.exec('ALTER TABLE memory_action_log ADD COLUMN domain_id TEXT');
-    } catch (e) {
-      logger.warn('[GraphMemory] action-log domain migration failed', { error: getErrorMessage(e) });
-    }
-    await this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_action_log_ts ON memory_action_log(ts DESC);
-      CREATE INDEX IF NOT EXISTS idx_action_log_node_id ON memory_action_log(node_id,id DESC);
-      CREATE INDEX IF NOT EXISTS idx_action_log_action_id ON memory_action_log(action,id DESC);
-      CREATE TRIGGER IF NOT EXISTS attribute_memory_action AFTER INSERT ON memory_action_log
-      WHEN NEW.domain_kind IS NULL AND COALESCE(NEW.node_id,NEW.from_id,NEW.to_id) IS NOT NULL
-      BEGIN
-        UPDATE memory_action_log SET
-          domain_kind=(SELECT domain_kind FROM nodes WHERE id=COALESCE(NEW.node_id,NEW.from_id,NEW.to_id)),
-          domain_id=(SELECT domain_id FROM nodes WHERE id=COALESCE(NEW.node_id,NEW.from_id,NEW.to_id))
-        WHERE id=NEW.id;
-      END;
-    `);
-
-    // Migration: add layer column if missing (pre-v3 databases).
-    // MUST run before the indexes below — idx_nodes_layer references the
-    // layer column, and on pre-v3 databases CREATE INDEX would fail with
-    // SQLITE_ERROR "no such column: layer" and kill init().
-    let hasLayer = false;
-    try {
-      const cols = await this.db.all(`PRAGMA table_info(nodes)`);
-      hasLayer = (cols as Array<{ name: string }>).some(c => c.name === 'layer');
-      if (!hasLayer) {
-        await this.db.exec(`ALTER TABLE nodes ADD COLUMN layer TEXT NOT NULL DEFAULT 'L1' CHECK(layer IN ('L0','L1','L2','L3'))`);
-        hasLayer = true;
-        logger.info('[GraphMemory] migrated: added layer column');
-      }
-    } catch (e) {
-      logger.warn('[GraphMemory] layer migration check failed', { error: getErrorMessage(e) });
-    }
-
-    // Add supersession metadata to existing ponds without rewriting data.
-    try {
-      const cols = await this.db.all(`PRAGMA table_info(nodes)`);
-      if (!(cols as Array<{ name: string }>).some(c => c.name === 'superseded_by')) {
-        await this.db.exec(`ALTER TABLE nodes ADD COLUMN superseded_by TEXT`);
-      }
-    } catch (e) {
-      logger.warn('[GraphMemory] superseded_by migration failed', { error: getErrorMessage(e) });
-    }
-
-    // Domain migration v5 — strictly one-time, transactional, and restorable
-    // (roadmap M01; drift reproduced in B02.c).  The legacy backfill used to
-    // re-run on every init() and rewrote explicit personal/default rows that
-    // carry a source session_id into session domains.  PRAGMA user_version
-    // marks the migration done so no code path can re-run it; DDL + backfill
-    // + version bump share one transaction so a crash cannot leave a
-    // half-migrated schema (the whole migration then safely re-runs).
-    const DOMAIN_SCHEMA_VERSION = 5;
-    const backupPath = `${this.dataPath}.pre-domain-v5.bak`;
-    try {
-      const versionRow = await this.db.get<{ user_version: number }>('PRAGMA user_version');
-      if ((versionRow?.user_version ?? 0) < DOMAIN_SCHEMA_VERSION) {
-        const preCols = await this.db.all(`PRAGMA table_info(nodes)`);
-        const needsLegacyUpgrade = !(preCols as Array<{ name: string }>).some(c => c.name === 'domain_kind')
-          || !(preCols as Array<{ name: string }>).some(c => c.name === 'domain_id');
-        if (needsLegacyUpgrade) {
-          // Restorable snapshot BEFORE any DDL.  Restore procedure: stop all
-          // processes sharing the file, copy this backup over the database
-          // (removing -wal/-shm siblings), restart.
-          // Keep an earlier recovery snapshot if a previous attempt failed.
-          // Replacing it on retry could overwrite the last pre-upgrade copy.
-          await reservePrivateBackup(backupPath);
-          try{await this.db.run('VACUUM INTO ?',[backupPath]);}
-          catch(error){await (await import('node:fs/promises')).rm(backupPath,{force:true});throw error;}
-          logger.info(`[GraphMemory] domain migration backup written: ${backupPath}`);
-        }
-        await this.db.exec('BEGIN IMMEDIATE');
-        try {
-          // Re-read inside the write lock: a concurrent first instance may
-          // have committed the migration between our version check and here.
-          const cols = await this.db.all(`PRAGMA table_info(nodes)`);
-          const names = new Set((cols as Array<{ name: string }>).map(c => c.name));
-          const addedDomainKind = !names.has('domain_kind');
-          const addedDomainId = !names.has('domain_id');
-          if (addedDomainKind) await this.db.exec("ALTER TABLE nodes ADD COLUMN domain_kind TEXT NOT NULL DEFAULT 'personal'");
-          if (addedDomainId) await this.db.exec("ALTER TABLE nodes ADD COLUMN domain_id TEXT NOT NULL DEFAULT 'default'");
-          // Backfill only when the columns are created here: a row that
-          // already has explicit personal/default ownership and a session_id
-          // carries SOURCE metadata, not a domain scope — rewriting it is
-          // exactly the drift M01 forbids (source session ≠ ownership).
-          if (addedDomainKind || addedDomainId) {
-            await this.db.run("UPDATE nodes SET domain_kind='session', domain_id=session_id WHERE session_id IS NOT NULL AND domain_kind='personal' AND domain_id='default'");
-          }
-          const jobCols = await this.db.all(`PRAGMA table_info(organization_jobs)`);
-          const jobNames = new Set((jobCols as Array<{ name: string }>).map(c => c.name));
-          if (!jobNames.has('domain_kind')) await this.db.exec("ALTER TABLE organization_jobs ADD COLUMN domain_kind TEXT NOT NULL DEFAULT 'personal'");
-          if (!jobNames.has('domain_id')) await this.db.exec("ALTER TABLE organization_jobs ADD COLUMN domain_id TEXT NOT NULL DEFAULT 'default'");
-          if (!jobNames.has('cancelled_at')) await this.db.exec('ALTER TABLE organization_jobs ADD COLUMN cancelled_at INTEGER');
-          await this.db.exec(`PRAGMA user_version=${DOMAIN_SCHEMA_VERSION}`);
-          await this.db.exec('COMMIT');
-          if (addedDomainKind || addedDomainId) logger.info('[GraphMemory] migrated: domain columns + one-time legacy backfill (schema v5)');
-        } catch (txError) {
-          try { await this.db.exec('ROLLBACK'); } catch { /* no active transaction */ }
-          throw txError;
-        }
-      }
-    } catch (e) {
-      // M01: a failed domain migration must stop init() instead of continuing
-      // with a half-migrated schema — warn-and-continue hid the failure class
-      // this card exists to close.
-      throw new Error(`[GraphMemory] domain schema migration failed (restore ${backupPath} by copying it over the database after stopping all processes, if needed): ${getErrorMessage(e)}`);
-    }
-
-    // Migration: remove legacy temporal columns (valid_at/invalid_at) from pre-v4
-    // databases. Design rule (user mandate): deletion is deletion — no tombstones;
-    // memory_action_log is the audit trail. Previously-invalidated edges are
-    // physically deleted, then the columns are dropped (best-effort: old SQLite
-    // versions keep the unused columns, which is harmless).
-    try {
-      const edgeCols = await this.db.all(`PRAGMA table_info(edges)`);
-      const colNames = (edgeCols as Array<{ name: string }>).map(c => c.name);
-      if (colNames.includes('invalid_at')) {
-        const stale = await this.db.all<any>(`SELECT id, from_id, to_id, label, weight FROM edges WHERE invalid_at IS NOT NULL`);
-        for (const e of stale as Array<{ id: string; from_id: string; to_id: string; label: string; weight: number }>) {
-          await this.db.run(`DELETE FROM edges WHERE id = ?`, [e.id]);
-          await this.logAction({
-            action: 'edge_deleted', edgeId: e.id, fromId: e.from_id, toId: e.to_id,
-            label: e.label, weight: e.weight, reason: 'temporal tombstone removal (migration v4)',
-          });
-        }
-        if (stale.length > 0) logger.info(`[GraphMemory] migrated: hard-deleted ${stale.length} tombstoned edge(s)`);
-        try {
-          await this.db.exec(`ALTER TABLE edges DROP COLUMN valid_at`);
-          await this.db.exec(`ALTER TABLE edges DROP COLUMN invalid_at`);
-          logger.info('[GraphMemory] migrated: dropped edges.valid_at/invalid_at');
-        } catch { /* SQLite < 3.35: unused columns stay, harmless */ }
-      }
-    } catch (e) {
-      logger.warn('[GraphMemory] edge temporal cleanup failed', { error: getErrorMessage(e) });
-    }
-
-    await this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_nodes_dimension ON nodes(dimension);
-      CREATE INDEX IF NOT EXISTS idx_nodes_session ON nodes(session_id);
-      CREATE INDEX IF NOT EXISTS idx_nodes_domain ON nodes(domain_kind,domain_id);
-      CREATE INDEX IF NOT EXISTS idx_edges_from ON edges(from_id);
-      CREATE INDEX IF NOT EXISTS idx_edges_to ON edges(to_id);
-    `);
-
-    // Existing node rows predate explicit lifecycle state.  Restore their
-    // conservative ownership without granting access to an already closed ID.
-    await this.db.run(
-      "INSERT OR IGNORE INTO memory_domains(kind,id,status,created_at,updated_at) SELECT domain_kind,domain_id,CASE WHEN domain_kind='session' THEN 'paused' ELSE 'active' END,?,? FROM nodes",
-      [Date.now(), Date.now()],
-    );
-
-    // Existing ponds get one legacy space member per node.  Old associative
-    // edges are copied only when both endpoints share that legacy space; this
-    // avoids inventing cross-dimension meaning during migration.
-    const now = Date.now();
-    await this.db.run(
-      `INSERT OR IGNORE INTO memory_memberships
-         (id, memory_id, space_id, memory_type, active, version, created_at, updated_at)
-       SELECT 'legacy-member:' || id, id, 'legacy:' || dimension, dimension,
-              CASE WHEN superseded_by IS NULL THEN 1 ELSE 0 END, 1, ?, ?
-         FROM nodes WHERE NOT EXISTS (SELECT 1 FROM memory_memberships m WHERE m.memory_id = nodes.id)`,
-      [now, now]
-    );
-    const oldAssociative = [...GraphMemory.ASSOCIATIVE_LABELS].map(() => '?').join(',');
-    await this.db.run(
-      `INSERT OR IGNORE INTO memory_associations
-         (id, space_id, memory_type, member_a_id, member_b_id, weight, created_at, updated_at)
-       SELECT 'legacy-assoc:' || e.id, 'legacy:' || a.dimension, a.dimension,
-              CASE WHEN ma.id < mb.id THEN ma.id ELSE mb.id END,
-              CASE WHEN ma.id < mb.id THEN mb.id ELSE ma.id END,
-              e.weight, e.created_at, e.created_at
-         FROM edges e
-         JOIN nodes a ON a.id = e.from_id
-         JOIN nodes b ON b.id = e.to_id
-         JOIN memory_memberships ma ON ma.memory_id = a.id
-             AND ma.space_id = 'legacy:' || a.dimension AND ma.memory_type = a.dimension
-         JOIN memory_memberships mb ON mb.memory_id = b.id
-             AND mb.space_id = 'legacy:' || b.dimension AND mb.memory_type = b.dimension
-        WHERE e.label IN (${oldAssociative}) AND a.dimension = b.dimension
-          AND a.domain_kind=b.domain_kind AND a.domain_id=b.domain_id`,
-      [...GraphMemory.ASSOCIATIVE_LABELS]
-    );
-    if (hasLayer) {
-      await this.db.exec(`CREATE INDEX IF NOT EXISTS idx_nodes_layer ON nodes(layer)`);
-    }
-
-    await this.db.exec(`
-      CREATE TABLE IF NOT EXISTS organization_payloads (
-        job_id TEXT PRIMARY KEY REFERENCES organization_jobs(id) ON DELETE CASCADE,
-        snapshot TEXT NOT NULL, plan TEXT, receipt TEXT
-      );
-      CREATE TRIGGER IF NOT EXISTS membership_body_revision
-      AFTER UPDATE OF content, tags, importance, verified, session_id, superseded_by ON nodes
-      BEGIN
-        UPDATE memory_memberships SET version = version + 1, last_reviewed_at = NULL,
-          updated_at = NEW.updated_at WHERE memory_id = NEW.id;
-      END;
-    `);
-
-    await this.db.run('INSERT OR IGNORE INTO memory_meta(key,value) VALUES (?,?)',['pond_instance_id',crypto.randomUUID()]);
+    await initializeGraphSchema(this.db, this.dataPath, GraphMemory.ASSOCIATIVE_LABELS, entry => this.logAction(entry));
     this.growth = new GrowthStore(this.db, this.clock);
     await this.growth.init();
     await this.db.exec(invalidateSupportedReviews);
@@ -1214,10 +369,19 @@ export class GraphMemory {
     await this.memoryOwners.init();
     this.roleMemoryPermissions=this.coordinator.service(new RoleMemoryPermissions(this.db,work=>this.growthWrite(work),this.clock),['init','get','manage','authorize','directory','revoke','audit']);await this.roleMemoryPermissions.init();
     await this.roles.migrateModel();
-    this.roleContinuity=this.coordinator.service(new RoleContinuityStore(this.db,this,work=>this.growthWrite(work),this.clock),['init','resume','checkpoint','updateTask','tasks','history','archive']);
+    this.roleContinuity=this.coordinator.service(new RoleContinuityStore(this.db,this,work=>this.growthWrite(work),this.clock),['init','resume','assign','claim','execution','checkpoint','updateTask','tasks','history','archive']);
     await this.roleContinuity.init();
     this.guidedTasks=this.coordinator.service(new OfficeGuidanceTasks(this.db,this,work=>this.growthWrite(work),this.clock,work=>this.coordinator.transaction(this.db!,work,'read')),['init','run','readTask','settings','attention','usage','console']);
     await this.guidedTasks.init();
+    await this.growthWrite(async()=>{
+      await initRecording(this.db!);
+      await initTaskRegistry(this.db!);
+      await initTaskRuns(this.db!);
+    });
+    this.taskRegistry=this.coordinator.service(new TaskRegistry(this.db,work=>this.growthWrite(work),
+      work=>this.coordinator.transaction(this.db!,work,'read'),this.clock,this),['get','parents','configure','assess']);
+    this.taskRecording=this.coordinator.service(new TaskRecording(this.db,work=>this.growthWrite(work),
+      work=>this.coordinator.transaction(this.db!,work,'read'),this.clock),['get','configure','roleSummary','hostReceipt']);
     this.officeExecutions=this.coordinator.service(new OfficeTaskExecutions(this.db,this,work=>this.growthWrite(work),this.clock),
       ['init','manage','run','receipt']);
     await this.officeExecutions.init();
@@ -1235,6 +399,14 @@ export class GraphMemory {
     this.officeRules=new OfficeRules(this.db,this,work=>this.growthWrite(work),this.clock);await this.officeRules.init();
     this.roleReorganization=this.coordinator.service(new RoleReorganization(this.db,this,work=>this.growthWrite(work),this.clock),['init','choices','preview','apply']);await this.roleReorganization.init();
     this.roleClones=this.coordinator.service(new RoleClones(this.db,this,work=>this.growthWrite(work),this.clock),['init','manage','office','memory','describe','assertUsable','assertReorganizable']);await this.roleClones.init();
+    this.membershipInsights=this.coordinator.service(new MembershipInsights(this.db,this,work=>this.growthWrite(work),this.clock),['run']);
+    this.taskInsights=this.coordinator.service(new TaskInsights(this.db,this,work=>this.coordinator.transaction(this.db!,work,'read'),this.clock),['run']);
+    this.experiments=this.coordinator.service(new ExperimentInsights(this.db,this,work=>this.growthWrite(work),this.clock),['init','run']);
+    await this.experiments.init();
+    this.performanceInsights=this.coordinator.service(new PerformanceInsights(this.db,this,work=>this.growthWrite(work),this.clock,work=>this.coordinator.transaction(this.db!,work,'read')),['init','run']);
+    await this.performanceInsights.init();
+    this.knowledge=this.coordinator.service(new KnowledgeInsights(this.db,this,work=>this.growthWrite(work),this.clock),['init','run','observe']);
+    await this.knowledge.init();
     this.curation=this.coordinator.service(new Curation(this.db,this,work=>this.growthWrite(work),this.clock),
       ['init','status','configure','assign','result','role']);
     await this.curation.init();
@@ -1348,6 +520,7 @@ export class GraphMemory {
     if(this.semanticIndex.enabled&&process.env.MINDPOND_SEMANTIC_BUILD!=='off')this.later(()=>this.fillSemanticIndex(),1500);
     for(const id of await this.profileRetrieval.startupProfiles())this.scheduleProfileBuild(id);
 
+    this.bindGraphReaders(this.db);
     logger.info('[GraphMemory] initialized', { dataPath: this.dataPath });
     });
   }
@@ -1372,7 +545,7 @@ export class GraphMemory {
           cursor = row.index_rowid;
           if (!row.embedding) continue;
           try {
-            const embedding = this.bufferToVector(row.embedding);
+            const embedding = bufferToVector(row.embedding);
             if (!embedding.length) continue;
             if (embedding.length !== expectedDims) { skippedDims++; continue; }
             indexed.push({id: row.id, vector: embedding, metadata: this.indexMetadata({layer:row.layer ?? 'L1', domain:storedDomain(row), supersededBy:row.superseded_by ?? undefined})});
@@ -1389,13 +562,6 @@ export class GraphMemory {
       this.indexGeneration=-1;
       throw new MindPondError('temporarily_unavailable','Vector index reload failed; previous coverage cannot be assumed',{retryable:true});
     }
-  }
-
-  private bufferToVector(value: Buffer | Uint8Array): number[] {
-    const bytes = Buffer.isBuffer(value)?value:Buffer.from(value.buffer,value.byteOffset,value.byteLength);
-    if (bytes.byteLength % Float32Array.BYTES_PER_ELEMENT !== 0) return [];
-    const result=Array.from({length:bytes.byteLength/4},(_,i)=>bytes.readFloatLE(i*4));
-    return result.every(Number.isFinite)?result:[];
   }
 
   /** Refresh a local ANN mirror after another process commits through GraphMemory.
@@ -1509,7 +675,7 @@ export class GraphMemory {
       for (const row of rows) {
         if (!row.embedding) continue;
         try {
-          const vec = this.bufferToVector(row.embedding);
+          const vec = bufferToVector(row.embedding);
           if (vec.length !== dims) { skipped++; continue; }
           this.zhVectorIndex.add({ id: row.id, vector: vec });
           loaded++;
@@ -1676,15 +842,6 @@ export class GraphMemory {
     return node;
   }
 
-  private rowToMembership(row: any): MemoryMembership {
-    return {
-      id: row.id, memoryId: row.memory_id, spaceId: row.space_id,
-      memoryType: row.memory_type, active: Boolean(row.active), version: row.version,
-      createdAt: row.created_at, updatedAt: row.updated_at,
-      lastReviewedAt: row.last_reviewed_at ?? undefined,
-    };
-  }
-
   /** A02: placement resolution shared by saveMemory and validateMemorySave —
    * explicit memberships, or dimension expansion inside the owning domain's
    * space, or the legacy:<dimension> compatibility placement. */
@@ -1752,14 +909,14 @@ export class GraphMemory {
       (!rel.spaceId || m.space_id === rel.spaceId) && (!rel.memoryType || m.memory_type === rel.memoryType) &&
       placements.some(p => p.spaceId === m.space_id && p.memoryType === m.memory_type));
     if (matched.length === 1) {
-      const target = this.rowToMembership(matched[0]);
+      const target = rowToMembership(matched[0]);
       return { target, spaceId: target.spaceId };
     }
     if (!matched.length && layeredAssociations && rel.memoryId && !rel.membershipId && !rel.spaceId) {
       const sameType = candidates.filter((row: any) => (!rel.memoryType || rel.memoryType === row.memory_type)
         && placements.some(p => p.spaceId === 'memory' && p.memoryType === row.memory_type));
       if (new Set(sameType.map((row: any) => row.memory_type)).size === 1) {
-        const target = this.rowToMembership(sameType[0]);
+        const target = rowToMembership(sameType[0]);
         const current = (await this.getMemberships(target.memoryId)).find(m => m.spaceId === 'memory' && m.memoryType === target.memoryType);
         if (!current || current.active) return { target, spaceId: 'memory' };
       }
@@ -1769,30 +926,19 @@ export class GraphMemory {
     });
   }
 
-  /** Shared agent save contract. Invalid links reject the whole write. */
-  async saveMemory(content: string, options: {
-    dimensions?: KnowledgeDimension[]; anchors?: MemoryAnchor[];
-    dimension?: Dimension; source?: string; tags?: string[]; importance?: number; sessionId?: string;
-    domain?: MemoryDomainRef; teamAuthorization?: string;
-    memberships?: Array<{ spaceId: string; memoryType?: string }>; related?: RelatedMemory[]; layeredAssociations?: boolean;
-    sourceRefs?: SourceReference[]; idempotencyKey?: string;
-  } = {}, hooks:MemoryWriteHooks = {}) {
+  /** Shared read-only checks. The transaction rechecks mutable state after model work. */
+  private async prepareSave(content: string, options: Omit<SavePreview, 'content'>) {
     if (typeof content !== 'string' || !content.trim() || content.length > MEMORY_SAVE_LIMITS.content)
       throw new Error('content must contain 1–100000 characters');
     content = content.trim();
     const dimension = options.dimension ?? options.dimensions?.[0] ?? (await this.getDimensionConfiguration()).defaultDimension;
-    const dimensions=normalizeDimensions(options.dimensions,dimension);
+    const dimensions = normalizeDimensions(options.dimensions, dimension);
     const domain = normalizeDomain(options.domain, options.sessionId);
     await this.assertTeamWrite(domain, options.teamAuthorization, 'save');
     if (domain.kind === 'session') await this.assertSessionWritable(domain.id);
-    await this.ensureDomain(domain);
     const placements = this.resolveSavePlacements(options, dimensions, dimension, domain);
     if (options.related !== undefined && !Array.isArray(options.related)) throw new Error('related must be an array');
     if ((options.related?.length ?? 0) > MEMORY_SAVE_LIMITS.related) throw new Error('related supports at most 64 entries per save');
-    for (const rel of options.related ?? []) {
-      this.validateAssociationBasis(rel);
-      if (!Number.isFinite(rel.score) || rel.score < 0 || rel.score > 1) throw new Error('score must be 0–1');
-    }
     if (options.importance !== undefined && (!Number.isInteger(options.importance) || options.importance < 1 || options.importance > 10)) throw new Error('importance must be 1–10');
     if (options.tags !== undefined && (!Array.isArray(options.tags) || options.tags.length > MEMORY_SAVE_LIMITS.tags ||
         options.tags.some(t => typeof t !== 'string' || !t.trim() || t.length > MEMORY_SAVE_LIMITS.tagLength)))
@@ -1801,9 +947,19 @@ export class GraphMemory {
     if (options.sessionId !== undefined && (typeof options.sessionId !== 'string' || !options.sessionId.trim())) throw new Error('sessionId must be nonempty text when supplied');
     if (options.source !== undefined && (typeof options.source !== 'string' || !options.source.trim())) throw new Error('source must be nonempty text when supplied');
     const sourceRefs = normalizeSources(options.sourceRefs);
+    const rawKey = options.idempotencyKey === undefined ? undefined : textField(options.idempotencyKey, 'idempotencyKey', 256);
+    return { content, dimension, dimensions, domain, placements, tags, sourceRefs, rawKey };
+  }
+
+  /** Shared agent save contract. Invalid links reject the whole write. */
+  async saveMemory(input: string, options: SaveOptions = {}, hooks:MemoryWriteHooks = {}) {
+    const { content, dimension, dimensions, domain, placements, tags, sourceRefs, rawKey } = await this.prepareSave(input, options);
+    for (const rel of options.related ?? []) {
+      this.validateAssociationBasis(rel);
+      if (!Number.isFinite(rel.score) || rel.score < 0 || rel.score > 1) throw new Error('score must be 0–1');
+    }
     const anchorInputs=normalizeAnchors(options.anchors,content,placements);
     const preparedAnchors=await this.anchors.prepare(anchorInputs);
-    const rawKey = options.idempotencyKey === undefined ? undefined : textField(options.idempotencyKey, "idempotencyKey", 256);
     // R01/T02: receipt keys are scoped by ownership domain — two identities
     // reusing the same idempotencyKey never collide or cross receipts.
     const receiptKey = rawKey === undefined ? undefined : `save:${domainKey(domain)}:${rawKey}`;
@@ -1869,9 +1025,10 @@ export class GraphMemory {
         if (new Set(resolved.map(item => item.target.memoryId)).size > this.maxAssociationDegree)
           throw new MindPondError('invalid_input', `related exceeds the ${this.maxAssociationDegree} distinct neighbour limit`);
         await this.assertDimensions(dimensions);
+        await this.ensureDomain(domain);
         const id = crypto.randomUUID(), now = Date.now();
         await this.db!.run('INSERT INTO nodes (id, dimension, layer, content, embedding, importance, tags, source, domain_kind, domain_id, session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [id, legacyDimension(dimension), 'L1', content.trim(), embedding.length ? Buffer.from(new Float32Array(embedding).buffer) : null,
+          [id, legacyDimension(dimension), 'L1', content, embedding.length ? Buffer.from(new Float32Array(embedding).buffer) : null,
             options.importance ?? 5, JSON.stringify(tags), options.source ?? 'conversation', domain.kind, domain.id, options.sessionId ?? null, now, now]);
         await this.db!.run('UPDATE nodes SET embedding_profile=? WHERE id=?',[legacyEmbeddingIdentity(),id]);
         if (zhEmbedding.length) await this.db!.run('INSERT INTO nodes_zh (id, embedding,embedding_profile) VALUES (?, ?,?)', [id,Buffer.from(new Float32Array(zhEmbedding).buffer),legacyZhEmbeddingIdentity()]);
@@ -1938,7 +1095,7 @@ export class GraphMemory {
     const placements=focus?[focus]:await this.getMemberships(id,{activeOnly:true});
     const query=reviewQuery(memory);
     if (!placements.length || !query) return [];
-    const hits=await this.ngramSearch(query,{...context,minScore:0,
+    const hits=await this.retrieval.ngramSearch(query,{...context,minScore:0,
       spaceId:[...new Set(placements.map(p=>p.spaceId))],memoryType:[...new Set(placements.map(p=>p.memoryType))]},16);
     const nodes=new Map(hits.filter(h=>h.node.id!==id).map(h=>[h.node.id,h.node]));
     if (!nodes.size) return [];
@@ -1948,7 +1105,7 @@ export class GraphMemory {
     const entries=placements.map(membership=>({membership,memory}));
     for (const node of nodes.values()) for (const row of rows) {
       if (row.memory_id===node.id && placements.some(p=>p.spaceId===row.space_id && p.memoryType===row.memory_type))
-        entries.push({memory:node,membership:this.rowToMembership(row)});
+        entries.push({memory:node,membership:rowToMembership(row)});
     }
     return linkCandidates(this.db!,this.maxAssociationDegree,entries,check,id);
   }
@@ -1959,42 +1116,15 @@ export class GraphMemory {
    * {index, constraint, fix} so the host corrects exactly the invalid entries
    * and keeps the valid ones. Writes nothing and creates no task; correction
    * attempts are bounded by the save policy, not by extra state here. */
-  async validateMemorySave(options: {
-    content: string; dimensions?: KnowledgeDimension[]; dimension?: Dimension;
-    anchors?: unknown; memberships?: Array<{ spaceId: string; memoryType?: string }>;
-    related?: unknown; layeredAssociations?: boolean; importance?: number; tags?: string[]; source?: string;
-    sessionId?: string; domain?: MemoryDomainRef; teamAuthorization?: string;
-    idempotencyKey?: string; sourceRefs?: SourceReference[];
-  }) {
-    let content = options.content;
-    if (typeof content !== 'string' || !content.trim() || content.length > MEMORY_SAVE_LIMITS.content)
-      throw new Error('content must contain 1–100000 characters');
-    content = content.trim();
-    const dimension = options.dimension ?? options.dimensions?.[0] ?? (await this.getDimensionConfiguration()).defaultDimension;
-    const dimensions = normalizeDimensions(options.dimensions, dimension);
-    const domain = normalizeDomain(options.domain, options.sessionId);
-    await this.assertTeamWrite(domain, options.teamAuthorization, 'save');
-    if (domain.kind === 'session') await this.assertSessionWritable(domain.id);
+  async validateMemorySave(options: SavePreview) {
+    const { content, dimensions, domain, placements, sourceRefs } = await this.prepareSave(options.content, options);
     await this.assertDimensions(dimensions);
-    const placements = this.resolveSavePlacements(options, dimensions, dimension, domain);
-    if (options.importance !== undefined && (!Number.isInteger(options.importance) || options.importance < 1 || options.importance > 10)) throw new Error('importance must be 1–10');
-    if (options.tags !== undefined && (!Array.isArray(options.tags) || options.tags.length > MEMORY_SAVE_LIMITS.tags ||
-        options.tags.some(t => typeof t !== 'string' || !t.trim() || t.length > MEMORY_SAVE_LIMITS.tagLength)))
-      throw new Error('tags supports at most 16 nonempty strings of at most 64 characters');
-    if (options.sessionId !== undefined && (typeof options.sessionId !== 'string' || !options.sessionId.trim())) throw new Error('sessionId must be nonempty text when supplied');
-    if (options.source !== undefined && (typeof options.source !== 'string' || !options.source.trim())) throw new Error('source must be nonempty text when supplied');
-    if (options.idempotencyKey !== undefined) textField(options.idempotencyKey, 'idempotencyKey', 256);
-    const sourceRefs = normalizeSources(options.sourceRefs);
     const diagnosed = diagnoseAnchors(options.anchors, content, placements);
-    if (options.related !== undefined && !Array.isArray(options.related)) throw new Error('related must be an array');
-    if ((options.related?.length ?? 0) > MEMORY_SAVE_LIMITS.related) throw new Error('related supports at most 64 entries per save');
     const relatedIssues: Array<{ index: number; constraint: string; fix: string }> = [];
     const relatedNeighbours = new Set<string>();
     let relatedAccepted = 0;
     for (const [index, rel] of ((options.related as RelatedMemory[] | undefined) ?? []).entries()) {
       try {
-        this.validateAssociationBasis(rel);
-        if (!Number.isFinite(rel.score) || rel.score < 0 || rel.score > 1) throw new Error('score must be 0–1');
         const {target} = await this.resolveSaveRelated(rel, placements, domain, options.layeredAssociations);
         relatedNeighbours.add(target.memoryId);
         if (relatedNeighbours.size > this.maxAssociationDegree) throw new Error(`related exceeds the ${this.maxAssociationDegree} distinct neighbour limit`);
@@ -2358,7 +1488,7 @@ export class GraphMemory {
       `SELECT * FROM memory_memberships WHERE memory_id = ? AND space_id = ? AND memory_type = ?`,
       [memoryId, spaceId, memoryType]
     );
-    if (existing) return this.rowToMembership(existing);
+    if (existing) return rowToMembership(existing);
     const now = Date.now();
     const membership: MemoryMembership = {
       id: crypto.randomUUID(), memoryId, spaceId, memoryType, active: true,
@@ -2381,28 +1511,14 @@ export class GraphMemory {
        ORDER BY created_at ASC`,
       [memoryId]
     );
-    return rows.map((row: any) => this.rowToMembership(row));
-  }
-
-  // Batch within each phase. Recheck active placements after channel fusion,
-  // since another writer can move a memory while a query is in flight.
-  private async activePlacements(ids:Iterable<string>) {
-    const grouped=new Map<string,MemoryMembership[]>();
-    for(const id of ids)if(!grouped.has(id))grouped.set(id,[]);
-    if(!grouped.size)return grouped;
-    const rows=await this.db!.all<Array<{memory_id:string}>>(
-      `SELECT * FROM memory_memberships WHERE active=1
-       AND memory_id IN (SELECT value FROM json_each(?))
-       ORDER BY memory_id,created_at,rowid`,[JSON.stringify([...grouped.keys()])]);
-    for(const row of rows)grouped.get(row.memory_id)!.push(this.rowToMembership(row));
-    return grouped;
+    return rows.map((row: any) => rowToMembership(row));
   }
 
   async getMembershipById(id:string, context?:DomainReadContext):Promise<MemoryMembership> {
     const row=await this.db!.get<any>('SELECT * FROM memory_memberships WHERE id=? AND active=1',[id]);
     if(!row || !await this.getNodeById(row.memory_id,{trackAccess:false,context}))
       throw new MindPondError('not_found','Active membership not found in your knowledge');
-    return this.rowToMembership(row);
+    return rowToMembership(row);
   }
 
   private async associationEndpoints(id: string, field: string, context?: DomainReadContext) {
@@ -2598,16 +1714,12 @@ export class GraphMemory {
       createdAt: existing?.created_at ?? now, updatedAt: now, ...await this.associationEvidence(id, memberA, memberB) };
   }
 
-  // Match MemoryOwners.owner for older human-owned domains as well as the default.
-  private static readonly HUMAN_OWNED_NODE_SQL = `NOT (n.domain_kind='personal' AND (
-    EXISTS (SELECT 1 FROM memory_role_namespaces r WHERE r.domain_id=n.domain_id) OR
-    EXISTS (SELECT 1 FROM memory_office_namespaces o WHERE o.domain_id=n.domain_id)))`;
 
   async listSpaces(context?: DomainReadContext, humanOnly = false): Promise<any[]> {
     const readable = context ? resolveReadDomains(context) : undefined;
     if (readable && !readable.length) return [];
     const where: string[] = [];
-    if (humanOnly) where.push(GraphMemory.HUMAN_OWNED_NODE_SQL);
+    if (humanOnly) where.push(HUMAN_OWNED_NODE_SQL);
     if (readable) {
       where.push('(' + readable.map(() => '(n.domain_kind = ? AND n.domain_id = ?)').join(' OR ') + ')');
       where.push(`(n.domain_kind != 'session' OR EXISTS (
@@ -2878,7 +1990,7 @@ export class GraphMemory {
       if (!row) continue;
       const memory=await this.getNodeById(row.memory_id,{trackAccess:false,context:{domains:[domain]}});
       if (!memory || memory.supersededBy || memory.layer==='L0') continue;
-      candidates.push({membership:this.rowToMembership(row),memory:{...memory,embedding:[]},freshness:await this.growth.freshness(id),classes:[] as string[]});
+      candidates.push({membership:rowToMembership(row),memory:{...memory,embedding:[]},freshness:await this.growth.freshness(id),classes:[] as string[]});
     }
     // O03: cheap pre-LLM eligibility labels — why each candidate surfaced.
     const assocCount=new Map<string,number>();
@@ -2975,7 +2087,7 @@ export class GraphMemory {
           if (!memory) throw new Error('Memory disappeared');
           const profileDetails = memory.profiles?.some(p => p.membershipId === row.id)
             ? await this.growth.profileGet(row.id, { limit: 100 }) : undefined;
-          members.push({ membership: this.rowToMembership(row), memory: { ...memory, embedding: [] }, ...(profileDetails ? { profileDetails } : {}) });
+          members.push({ membership: rowToMembership(row), memory: { ...memory, embedding: [] }, ...(profileDetails ? { profileDetails } : {}) });
         }
         const allAssociations = await this.listAssociations(undefined, { membershipIds: members.map(m => m.membership.id) });
         // O03/T15: material budget discipline — never truncate material to fit;
@@ -3495,7 +2607,7 @@ export class GraphMemory {
         ORDER BY n.created_at ASC LIMIT ?`,
       [Math.max(1, Math.min(200, limit))]
     );
-    return rows.map((row: NodeRow) => this.rowToNode(row, false));
+    return rows.map((row: NodeRow) => rowToNode(row, false));
   }
 
   /** Lease the oldest ready job. A lease expiry returns abandoned work to a
@@ -3687,7 +2799,7 @@ export class GraphMemory {
   async getEdgeById(edgeId: string): Promise<MemoryEdge | null> {
     if (!this.db) return null;
     const row = await this.db.get<any>(`SELECT * FROM edges WHERE id = ?`, [edgeId]);
-    return row ? this.rowToEdge(row) : null;
+    return row ? rowToEdge(row) : null;
   }
 
   /**
@@ -3922,7 +3034,7 @@ export class GraphMemory {
        ORDER BY created_at DESC LIMIT ?`,
       [sinceMs, limit]
     );
-    return rows.map((r: any) => this.rowToNode(r, false));
+    return rows.map((r: any) => rowToNode(r, false));
   }
 
   async getNodeById(nodeId: string, opts: { trackAccess?: boolean; context?: DomainReadContext } = {}): Promise<MemoryNode | null> {
@@ -3930,7 +3042,7 @@ export class GraphMemory {
     const row = await this.db.get<any>(`SELECT * FROM nodes WHERE id = ?`, [nodeId]);
     if (!row) return null;
 
-    const node:MemoryNode = { ...this.rowToNode(row, true), ...(this.growth ? await this.growth.metadata(nodeId) : {}) };
+    const node:MemoryNode = { ...rowToNode(row, true), ...(this.growth ? await this.growth.metadata(nodeId) : {}) };
     // M02.b: bounded entries enforcing a host context reject before any
     // side effect (access tracking included).
     if (opts.context) await this.assertNodeInReadableDomains(node, opts.context);
@@ -4046,7 +3158,7 @@ export class GraphMemory {
       `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE layer = ? ORDER BY created_at DESC LIMIT ?`,
       [layer, limit]
     );
-    return rows.map((r: any) => this.rowToNode(r, false));
+    return rows.map((r: any) => rowToNode(r, false));
   }
 
   /** Global nodes only. Scoped memories must not silently become one shared
@@ -4059,7 +3171,7 @@ export class GraphMemory {
         ORDER BY created_at DESC LIMIT ?`,
       [layer, limit]
     );
-    return rows.map((row: NodeRow) => this.rowToNode(row, false));
+    return rows.map((row: NodeRow) => rowToNode(row, false));
   }
 
   /** Get L1 nodes created since timestamp (for L2 aggregation). */
@@ -4069,27 +3181,28 @@ export class GraphMemory {
       `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE layer = 'L1' AND created_at >= ? ORDER BY created_at ASC LIMIT ?`,
       [sinceMs, limit]
     );
-    return rows.map((r: any) => this.rowToNode(r, false));
+    return rows.map((r: any) => rowToNode(r, false));
   }
 
   /** Generic paged listing with optional filters. Embeddings excluded. */
-  async listNodes(opts: { layer?: MemoryLayer; dimension?: Dimension; sessionId?: string; domains?: MemoryDomainRef[]; operatorAll?: boolean; spaceId?: string; memoryType?: string; activeOnly?: boolean; limit?: number; offset?: number } = {}): Promise<{ nodes: MemoryNode[]; total: number }> {
+  async listNodes(opts: { layer?: MemoryLayer; dimension?: Dimension; sessionId?: string; domains?: MemoryDomainRef[]; operatorAll?: boolean; humanOnly?: boolean; spaceId?: string; memoryType?: string; activeOnly?: boolean; limit?: number; offset?: number } = {}): Promise<{ nodes: MemoryNode[]; total: number }> {
     if (!this.db) throw new Error('Database not initialized');
     const where: string[] = [];
     const params: unknown[] = [];
+    if (opts.humanOnly) where.push(HUMAN_OWNED_NODE_SQL);
     if (opts.layer) { where.push('layer = ?'); params.push(opts.layer); }
     if (opts.dimension === 'event') { where.push("dimension='event'"); }
-    else if (opts.dimension) { where.push('(EXISTS (SELECT 1 FROM json_each(nodes.dimensions) WHERE value=?) OR (nodes.dimensions IS NULL AND dimension=?))'); params.push(opts.dimension,opts.dimension); }
+    else if (opts.dimension) { where.push('(EXISTS (SELECT 1 FROM json_each(n.dimensions) WHERE value=?) OR (n.dimensions IS NULL AND dimension=?))'); params.push(opts.dimension,opts.dimension); }
     // M02.b: shared read-domain derivation — session entries require the
     // matching sessionId (normalizeDomain), default is personal + current
     // session. operatorAll is the human workbench whole-graph view.
     if (!opts.operatorAll) {
       const domains = resolveReadDomains({ domains: opts.domains, sessionId: opts.sessionId });
-      where.push('(' + domains.map(() => "(domain_kind=? AND domain_id=? AND (domain_kind!='session' OR EXISTS (SELECT 1 FROM memory_domains d WHERE d.kind=nodes.domain_kind AND d.id=nodes.domain_id AND d.status IN ('active','paused'))))").join(' OR ') + ')');
+      where.push('(' + domains.map(() => "(domain_kind=? AND domain_id=? AND (domain_kind!='session' OR EXISTS (SELECT 1 FROM memory_domains d WHERE d.kind=n.domain_kind AND d.id=n.domain_id AND d.status IN ('active','paused'))))").join(' OR ') + ')');
       for (const domain of domains) params.push(domain.kind, domain.id);
     }
     if (opts.spaceId || opts.memoryType || opts.activeOnly) {
-      const scope = ['m.memory_id = nodes.id'];
+      const scope = ['m.memory_id = n.id'];
       if (opts.spaceId) { scope.push('m.space_id = ?'); params.push(opts.spaceId); }
       if (opts.memoryType) { scope.push('m.memory_type = ?'); params.push(opts.memoryType); }
       if (opts.activeOnly) scope.push('m.active = 1');
@@ -4098,13 +3211,13 @@ export class GraphMemory {
     const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const limit = Math.min(500, Math.max(1, opts.limit ?? 50));
     const offset = Math.max(0, opts.offset ?? 0);
-    const total = (await this.db.get<any>(`SELECT COUNT(*) as c FROM nodes ${whereSql}`, params as any[]))?.c ?? 0;
+    const total = (await this.db.get<any>(`SELECT COUNT(*) as c FROM nodes n ${whereSql}`, params as any[]))?.c ?? 0;
     const rows = await this.db.all<any>(
-      `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes n ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
       [...params, limit, offset] as any[]
     );
     const descriptors=await this.growth.metadataMany(rows.map((r:any)=>r.id));
-    return { nodes: rows.map((r: any) => ({...this.rowToNode(r, false),...descriptors.get(r.id)})), total };
+    return { nodes: rows.map((r: any) => ({...rowToNode(r, false),...descriptors.get(r.id)})), total };
   }
 
   /**
@@ -4358,224 +3471,9 @@ export class GraphMemory {
     });
   }
 
-  // ============================================
-  // Search — Hybrid: ANN + Ngram text search (always combined)
-  // ============================================
-
   async search(query: MemoryQuery): Promise<SearchResults> {
     if (!this.db) throw new Error('Database not initialized');
-
-    // M02.b: validate the read context up front. A session entry that does not
-    // match the declared sessionId is a widening attempt and must be rejected
-    // explicitly before any channel is eligible to return scoped candidates.
-    this.queryDomains(query);
-    this.profileRetrieval.validateSelection(query);
-    const time=recallWindow(query,this.clock());
-    if(time)query={...query,preferTime:time};
-
-    await this.refreshIndexIfStale();
-    const limit = Math.min(500, Math.max(1, Math.floor(query.limit || 20)));
-    const minScore = query.minScore ?? this.DEFAULT_MIN_SCORE;
-    const maxDepth = Math.min(5, Math.max(0, Math.floor(query.maxDepth ?? this.DEFAULT_MAX_DEPTH)));
-
-    const retrieval:RetrievalDiagnostics={degraded:false,channels:[],...(time?{preferredTime:time}:{})};
-    const delivered=(hits:SearchResult[]):SearchResults=>Object.assign(hits,{retrieval});
-    // Step 1: Get seeds via hybrid search (ANN + text) or ID lookup
-    let seeds: Array<{routes?:string[];node:MemoryNode;score:number;spaceId?:string;memoryType?:string;matchedAnchors?:AnchorMatch[]}> = [];
-
-    if (query.nodeId) {
-      const node = await this.getNodeById(query.nodeId, { trackAccess: false });
-      if (node && await this.isNodeReadable(node, query)) seeds.push({ node, score: 1.0 });
-    } else if (query.query || query.queries?.length) {
-      if (query.queries && (!Array.isArray(query.queries) || query.queries.length > 4 || query.queries.some(text => typeof text !== 'string' || !text.trim() || text.length > 10000)))
-        throw new MindPondError('invalid_input', 'queries must contain at most four nonempty alternate entrances');
-      const entrances = [...new Set([query.query, ...(query.queries ?? [])].filter((text): text is string => !!text))];
-      const selection=await this.profileRetrieval.select(query.retrievalProfile);
-      const coverage=new Map<string,number>();
-      for(const entrance of entrances){
-        const matches=await this.hybridSearch(entrance,{...query,embedding:entrance===query.query?query.embedding:undefined},limit*2,retrieval,selection);
-        seeds.push(...matches);
-        for(const hit of matches){
-          if(hit.score<minScore)continue;
-          const key=hit.node.id+'|'+hit.spaceId+'|'+hit.memoryType;
-          coverage.set(key,(coverage.get(key)??0)+1);
-        }
-      }
-      // Distinct formulations may corroborate one membership. Never require all.
-      if(entrances.length>1)for(const hit of seeds){
-        const count=coverage.get(hit.node.id+'|'+hit.spaceId+'|'+hit.memoryType)??0;
-        if(count>1&&hit.score>=minScore)hit.score=Math.min(1,hit.score+.025*(count-1));
-      }
-    }
-
-    seeds = seeds.filter(seed => seed.score >= minScore);
-    const routes=new Map<string,Set<string>>();
-    for(const seed of seeds){
-      const set=routes.get(seed.node.id)??new Set<string>();
-      for(const route of seed.routes??[])set.add(route);
-      routes.set(seed.node.id,set);
-    }
-    if (seeds.length === 0) return delivered([]);
-
-    // Step 2: each direct hit becomes an independent entry point in every
-    // eligible space where it exists.  There is no implicit layer/dimension
-    // multiplier: a path score is exactly the direct-hit score multiplied by
-    // the association weights on that path.  Associations are unordered, so
-    // retrieval naturally has the "pull one root, bring its soil" behavior.
-    type RippleState = {
-      node: MemoryNode; membership: MemoryMembership; score: number; depth: number;
-      path: string[]; membershipPath: string[];
-      dimensionBridges:NonNullable<SearchResult['dimensionBridges']>;matchedAnchors?:AnchorMatch[];
-    };
-    const queue = new PriorityQueue<RippleState>();
-    const bestByMembership = new Map<string, number>();
-    const stateKey = (memberId:string, depth:number) => `${memberId}:${depth}`;
-
-    const seedPlacements=await this.activePlacements(routes.keys());
-    for (const seed of seeds) {
-      const memberships = seedPlacements.get(seed.node.id)!;
-      for (const membership of memberships) {
-        if (!this.matchesMembershipScope(membership, query)) continue;
-        if(seed.spaceId!==undefined && (seed.spaceId!==membership.spaceId || seed.memoryType!==membership.memoryType))continue;
-        const previous = bestByMembership.get(stateKey(membership.id, 0)) ?? -1;
-        if (seed.score <= previous) continue;
-        bestByMembership.set(stateKey(membership.id, 0), seed.score);
-        queue.push({ node: seed.node, membership, score: seed.score, depth: 0,
-          path: [seed.node.id], membershipPath: [membership.id],dimensionBridges:[],matchedAnchors:seed.matchedAnchors });
-      }
-    }
-
-    // A body may have multiple independent memberships.  Collapse them only
-    // for presentation, after traversal; they never allow a path to teleport
-    // from one space to another.
-    const bestByNode = new Map<string, SearchResult>();
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      if (current.score !== bestByMembership.get(stateKey(current.membership.id, current.depth))) continue;
-      const rendered: SearchResult = {
-        dimensionBridges:current.dimensionBridges,matchedAnchors:current.matchedAnchors,
-        node: current.node, score: current.score, depth: current.depth, path: current.path,
-        membershipPath: current.membershipPath, spaceId: current.membership.spaceId,
-        memoryType: current.membership.memoryType,
-      };
-      const previous = bestByNode.get(current.node.id);
-      if (!previous || rendered.score > previous.score ||
-          (rendered.score === previous.score && rendered.depth < previous.depth)) {
-        bestByNode.set(current.node.id, rendered);
-      }
-      if (current.depth >= maxDepth) continue;
-      // Events are terminal evidence. Being mentioned in the same log is not
-      // grounds to propagate from one piece of knowledge to another.
-      if(current.node.kind==='event')continue;
-      const dimensions=current.node.dimensions ?? [];
-      if(dimensions.length>1 && dimensions.includes(current.membership.memoryType as KnowledgeDimension)) {
-        for(const bridge of await this.getMemberships(current.node.id,{activeOnly:true})) {
-          if(bridge.spaceId!==current.membership.spaceId || !dimensions.includes(bridge.memoryType as KnowledgeDimension) || !this.matchesMembershipScope(bridge,query))continue;
-          if(current.score<=(bestByMembership.get(stateKey(bridge.id,current.depth)) ?? -1))continue;
-          bestByMembership.set(stateKey(bridge.id,current.depth),current.score);
-          queue.push({...current,membership:bridge,membershipPath:[...current.membershipPath,bridge.id],
-            dimensionBridges:[...current.dimensionBridges,{memoryId:current.node.id,spaceId:bridge.spaceId,from:current.membership.memoryType,to:bridge.memoryType}]});
-        }
-      }
-
-      const associations = await this.db.all<any>(
-        `SELECT a.*, m.id AS neighbor_membership_id, m.memory_id AS neighbor_memory_id,
-                m.space_id AS neighbor_space_id, m.memory_type AS neighbor_memory_type,
-                m.active AS neighbor_active, m.version AS neighbor_version,
-                m.created_at AS neighbor_membership_created_at, m.updated_at AS neighbor_membership_updated_at,
-                m.last_reviewed_at AS neighbor_last_reviewed_at,
-                ${NODE_COLUMNS_NO_EMBEDDING_N}
-           FROM memory_associations a
-           JOIN memory_memberships m ON m.id = CASE WHEN a.member_a_id = ? THEN a.member_b_id ELSE a.member_a_id END
-           JOIN nodes n ON n.id = m.memory_id
-          WHERE (a.member_a_id = ? OR a.member_b_id = ?) AND m.active = 1
-            AND (NOT EXISTS (SELECT 1 FROM association_evidence e WHERE e.association_id = a.id)
-              OR EXISTS (SELECT 1 FROM association_evidence e WHERE e.association_id = a.id AND COALESCE(json_extract(e.payload, '$.review.decision'), '') != 'retire'))
-          ORDER BY a.weight DESC`,
-        [current.membership.id, current.membership.id, current.membership.id]
-      );
-      // Private → team references are one-way and owned by the private side.
-      // Readability still checks the host's explicit team set on every hop.
-      if(current.node.domain.kind!=='team')associations.push(...await this.db.all<any[]>(
-        `SELECT r.*,m.id AS neighbor_membership_id,m.memory_id AS neighbor_memory_id,
-          m.space_id AS neighbor_space_id,m.memory_type AS neighbor_memory_type,
-          m.active AS neighbor_active,m.version AS neighbor_version,m.created_at AS neighbor_membership_created_at,
-          m.updated_at AS neighbor_membership_updated_at,m.last_reviewed_at AS neighbor_last_reviewed_at,
-          ${NODE_COLUMNS_NO_EMBEDDING_N}
-         FROM memory_team_references r JOIN memory_memberships m ON m.id=r.target_member_id JOIN nodes n ON n.id=m.memory_id
-         WHERE r.source_member_id=? AND m.active=1 AND n.domain_kind='team'`,[current.membership.id]));
-      for (const row of associations) {
-        const neighbor = this.rowToNode(row);
-        const membership = this.rowToMembership({
-          id: row.neighbor_membership_id, memory_id: row.neighbor_memory_id,
-          space_id: row.neighbor_space_id, memory_type: row.neighbor_memory_type,
-          active: row.neighbor_active, version: row.neighbor_version,
-          created_at: row.neighbor_membership_created_at, updated_at: row.neighbor_membership_updated_at,
-          last_reviewed_at: row.neighbor_last_reviewed_at,
-        });
-        if (!await this.isNodeReadable(neighbor, query, false) || !this.matchesMembershipScope(membership, query)) continue;
-        if(current.node.domain.kind==='team' && neighbor.domain.kind!=='team')continue;
-        // Ordinary historical associations must obey the same domain rule as new writes.
-        // Only an explicit one-way team reference may cross that boundary.
-        if(!sameDomain(current.node.domain,neighbor.domain) && !row.source_member_id)continue;
-        // The DB constraints and this guard make crossing dimensions/types
-        // impossible even if a future migration writes a malformed row.
-        if (membership.spaceId !== current.membership.spaceId || membership.memoryType !== current.membership.memoryType) continue;
-        const neighborScore = current.score * row.weight;
-        if (neighborScore < minScore) continue;
-        const prior = bestByMembership.get(stateKey(membership.id,current.depth+1)) ?? -1;
-        if (neighborScore <= prior) continue;
-        bestByMembership.set(stateKey(membership.id,current.depth+1), neighborScore);
-        queue.push({ node: neighbor, membership, score: neighborScore, depth: current.depth + 1,
-          path: [...current.path, neighbor.id], membershipPath: [...current.membershipPath, membership.id],
-          dimensionBridges:current.dimensionBridges,matchedAnchors:current.matchedAnchors });
-      }
-    }
-
-    let results = [...bestByNode.values()];
-    for(const hit of results){
-      const sources=routes.get(hit.node.id)??new Set<string>();
-      if(hit.depth)sources.add('graph');
-      if(time){
-        const stamp=hit.node[time.field??'createdAt'];
-        if(stamp>=time.from&&stamp<time.until)sources.add('time');
-      }
-      if(sources.size)hit.routes=[...sources];
-    }
-    results.sort((a, b) => b.score - a.score);
-    if(query.reranker&&query.query){
-      const ranked=await this.profileRetrieval.rerank(query.reranker,query.query,results);
-      results=ranked.items;
-      retrieval.channels.push({channel:'reranker',status:ranked.status,...(ranked.status==='failed'?{code:'reranker_unavailable'}:{})});
-      retrieval.degraded ||= ranked.status==='failed';
-    }
-    // Retain original ripple scores for audit. Window preference changes order only.
-    if(time&&!query.reranker) {
-      const priority=(h:SearchResult)=>h.score+(h.routes?.includes('time') ? .08 : 0);
-      results.sort((a,b)=>priority(b)-priority(a));
-    }
-    const top = (query.reranker||query.nodeId?results:spreadEvidence(results)).slice(0, limit);
-    const descriptors=await this.growth.metadataMany(top.map(hit=>hit.node.id));
-    // Carry the original situational basis to the host, not just a score.
-    for (const hit of top) {
-      Object.assign(hit.node, descriptors.get(hit.node.id));
-      const memberId = hit.membershipPath?.at(-1);
-      if (memberId) hit.freshness = !hit.node.sourceRefs?.length && !hit.node.profiles?.some(p=>p.membershipId===memberId) ? {status:'unknown',reasons:['no_source_evidence']} : await this.growth.freshness(memberId,query.sourceContext);
-      hit.associationPath = [];
-      for (let i = 1; i < (hit.membershipPath?.length ?? 0); i++) {
-        const [a, b] = [hit.membershipPath![i - 1], hit.membershipPath![i]].sort();
-        const r = await this.db.get<any>('SELECT * FROM memory_associations WHERE member_a_id = ? AND member_b_id = ?', [a, b]);
-        if (r) hit.associationPath.push({ id: r.id, spaceId: r.space_id, memoryType: r.memory_type,
-          memberAId: a, memberBId: b, weight: r.weight, createdAt: r.created_at, updatedAt: r.updated_at,
-          ...await this.associationEvidence(r.id, a, b) });
-        else {
-          const reference=await this.db.get<any>('SELECT r.*,m.space_id,m.memory_type,m.version current_source_version,t.version current_target_version FROM memory_team_references r JOIN memory_memberships m ON m.id=r.source_member_id JOIN memory_memberships t ON t.id=r.target_member_id WHERE r.source_member_id=? AND r.target_member_id=?',[hit.membershipPath![i-1],hit.membershipPath![i]]);
-          if(reference)hit.associationPath.push({id:reference.id,spaceId:reference.space_id,memoryType:reference.memory_type,memberAId:reference.source_member_id,memberBId:reference.target_member_id,weight:reference.weight,createdAt:reference.created_at,updatedAt:reference.created_at,evidenceStatus:reference.source_version===reference.current_source_version && reference.target_version===reference.current_target_version?'supported':'needs_review',evidence:[{id:reference.id,reason:reference.reason,context:reference.context,createdAt:reference.created_at,memberAId:reference.source_member_id,memberBId:reference.target_member_id,versionA:reference.source_version??0,versionB:reference.target_version??0}]});
-        }
-      }
-    }
-    this.markDuplicatesWithin(top);
-    return delivered(top);
+    return this.retrieval.search(query);
   }
 
   retrievalCoverage(){return {indexedVectors:this.vectorIndex.getStats().totalItems,collectionCutoff:null,auditProcessWriteFailures:this.auditWriteFailures,text:this.textIndexReady?'fts5-trigram-with-complete-short-query-fallback':'paged-like',outputBounded:true};}
@@ -4650,7 +3548,7 @@ export class GraphMemory {
     const {cursor,contextBudgetBytes,...scope}=query;
     const {selected:results,nextCursor,remaining,contextBudget}=await assemblePresentedRecall(candidates,contextBudgetBytes,resultLimit,
       async hit=>recallEntry(hit),{cursor,scope:digest(scope)});
-    const recallId=await this.recordRecall(query,results);
+    const recallId=await this.history.recordRecall(query,results);
     return {recallId,results,nextCursor,remaining,retrieval:candidates.retrieval,...(contextBudget?{contextBudget}:{})};
   }
 
@@ -4667,7 +3565,7 @@ export class GraphMemory {
       {cursor,scope:digest(scope),excerpts:query.view==='excerpts',cards:query.view==='compact'?await this.anchors.recallCards(candidates):undefined,
        query:[query.query,...(query.queries??[])].join(' '),softLimit:contextBudgetBytes===undefined&&defaultBudget!==undefined});
     const suggestions=evidenceNotes(selected);
-    const recallId=await this.recordRecall(query,selected,authorize,results);
+    const recallId=await this.history.recordRecall(query,selected,authorize,results);
     return {recallId,results,...(results.some(r=>r.representation==='summary'||r.representation==='excerpts')?{expansionHint:EXPANSION_HINT}:{}),
       nextCursor,remaining,retrieval:candidates.retrieval,...(suggestions.length?{suggestions}:{}),...(contextBudget?{contextBudget}:{})};
   }
@@ -4686,793 +3584,29 @@ export class GraphMemory {
     return {candidates,resultLimit};
   }
 
-  private async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];representation?:string;content?:unknown}>) {
-    const recallId = crypto.randomUUID();
-    const resultIds = results.map((result,i) => {
-      const row=presented?.[i];
-      const shown=row?.representation==='excerpts'&&typeof row.content==='string'
-        ?[row.content,...(row.evidence??[])]:row?.evidence;
-      return {id:result.node.id,score:result.score,depth:result.depth,
-        ...(shown?.length?{shown:shown.map(s=>[result.node.content.indexOf(s),s.length])}:{}),
-        updatedAt:result.node.updatedAt,contentHash:digest(result.node.content)};
-    });
-    const queryHash = crypto.createHash('sha256').update(stableJSON({
-      query: query.query ?? null, queries: query.queries ?? null, nodeId: query.nodeId ?? null, domains: query.domains ?? null,
-      sessionId: query.sessionId ?? null, spaceId: query.spaceId ?? null, memoryType: query.memoryType ?? null,
-      maxDepth: query.maxDepth ?? null, minScore: query.minScore ?? null, preferTime:query.preferTime??null,...(query.asOf?{asOf:query.asOf}:{}),
-    })).digest('hex');
-    await this.growthWrite(async () => {
-      await authorize?.();
-      await this.db!.run(
-        'INSERT INTO memory_recalls(id,run_id,host_id,query_hash,result_ids,created_at) VALUES (?,?,?,?,?,?)',
-        [recallId, query.runId ?? null, query.hostId ?? null, queryHash, stableJSON(resultIds), Date.now()]
-      );
-      await this.logAction({ action: 'memory_recalled', reason: stableJSON({ recallId, runId: query.runId ?? null, resultCount: resultIds.length }) });
-      // Log only delivered records, after the context budget has been applied.
-      // The action log records ids and ranking metadata, never a second copy of
-      // private memory text. The operator UI fetches the current node on demand.
-      for (const result of results) {
-        await this.logAction({ action: 'memory_read', nodeId: result.node.id, reason: stableJSON({
-          recallId, runId: query.runId ?? null, depth: result.depth, score: result.score,
-          path: result.path, routes:result.routes??[], spaceId: result.spaceId ?? null, memoryType: result.memoryType ?? null,
-        }) });
-      }
-    });
-    return recallId;
-  }
-
-  /** Idempotent host feedback. A conflicting re-write is rejected so an agent
-   * cannot rewrite a prior adoption decision after the fact. */
   async reportRecallFeedback(input: RecallFeedbackInput, context?:DomainReadContext): Promise<{ recallId: string; recorded: number; replayed: number }> {
-    return this.growthWrite(async () => { await this.authorizeRecall(input.recallId,context); return this.recordRecallFeedbackLocked(input); });
+    if (!this.db) throw new Error('Database not initialized');
+    return this.history.reportRecallFeedback(input, context);
   }
 
-  private async recordRecallFeedbackLocked(input: RecallFeedbackInput): Promise<{ recallId: string; recorded: number; replayed: number }> {
-    if (!input.recallId || !Array.isArray(input.decisions) || input.decisions.length === 0 || input.decisions.length > 500) {
-      throw new Error('recallId and 1..500 feedback decisions are required');
-    }
-    const seen = new Set<string>();
-    for (const decision of input.decisions) {
-      if (!decision.memoryId || seen.has(decision.memoryId) || !['used', 'rejected', 'unassessed'].includes(decision.disposition)) throw new Error('Invalid recall feedback decision');
-      seen.add(decision.memoryId);
-      if (decision.reason !== undefined && (typeof decision.reason !== 'string' || decision.reason.length > 2_000)) throw new Error('Invalid recall feedback reason');
-    }
-    const recall = await this.db!.get<any>('SELECT run_id,host_id,result_ids FROM memory_recalls WHERE id=?', [input.recallId]);
-    if (!recall) throw new MindPondError('not_found', 'Recall not found');
-    if ((recall.run_id ?? null) !== (input.runId ?? null)) throw new MindPondError('scope_denied', 'Recall run identity mismatch', {field:'runId',nextAction:'Use the runId recorded by the original recall; a different run cannot submit its feedback.'});
-    if ((recall.host_id ?? null) !== (input.hostId ?? null)) throw new MindPondError('scope_denied', 'Recall host identity mismatch', {field:'hostId',nextAction:'Use the hostId recorded by the original recall; a different host cannot submit its feedback.'});
-    const returned = new Set((JSON.parse(recall.result_ids) as Array<{ id: string }>).map(entry => entry.id));
-    let recorded = 0, replayed = 0;
-    for (const decision of input.decisions) {
-      if (!returned.has(decision.memoryId)) throw new MindPondError('invalid_input', 'Feedback may only address a memory returned by this recall', {field:'decisions'});
-      const existing = await this.db!.get<any>('SELECT disposition,reason FROM memory_recall_feedback WHERE recall_id=? AND memory_id=?', [input.recallId, decision.memoryId]);
-      if (existing) {
-        if (existing.disposition !== decision.disposition || (existing.reason ?? null) !== (decision.reason ?? null)) throw new MindPondError('idempotency_conflict', 'Recall feedback conflict');
-        replayed += 1;
-        continue;
-      }
-      await this.db!.run('INSERT INTO memory_recall_feedback(recall_id,memory_id,disposition,reason,run_id,host_id,created_at) VALUES (?,?,?,?,?,?,?)',
-        [input.recallId, decision.memoryId, decision.disposition, decision.reason ?? null, recall.run_id, recall.host_id, Date.now()]);
-      recorded += 1;
-    }
-    await this.logAction({ action: 'recall_feedback_recorded', reason: stableJSON({ recallId: input.recallId, recorded, replayed }) });
-    return { recallId: input.recallId, recorded, replayed };
-  }
-
-  /** One task-time call records actual use and preserves the circumstances
-   * needed by a later organizer. Signals only request review: semantic edits,
-   * association weights and importance never change here. */
   async reportMemoryUse(input: MemoryUseReportInput, context?:DomainReadContext,authorize?:()=>Promise<void>) {
-    textField(input.reportId, 'reportId', 256);
-    textField(input.recallId, 'recallId', 256);
-    textField(input.task, 'task', 1000);
-    if (!['completed','partial','failed','unknown'].includes(input.outcome)) throw new Error('Invalid task outcome');
-    if (!Array.isArray(input.observations) || input.observations.length > 64 ||
-        !Array.isArray(input.coUses ?? []) || (input.coUses?.length ?? 0) > 24 ||
-        input.observations.length + (input.coUses?.length ?? 0) === 0) throw new Error('Report requires 1..64 observations or 1..24 coUses');
-    const observedIds = new Set<string>(), usedIds = new Set<string>();
-    const observations = input.observations.map(item => {
-      textField(item.memoryId, 'memoryId', 256);
-      textField(item.reason, 'observation reason');
-      if (observedIds.has(item.memoryId)) throw new Error('Duplicate memory in report');
-      observedIds.add(item.memoryId);
-      if (!['used','rejected','unassessed'].includes(item.disposition)) throw new Error('Invalid disposition');
-      if (item.disposition === 'used') usedIds.add(item.memoryId);
-      if (item.issue !== undefined && !['incorrect','outdated','incomplete','missing_anchor'].includes(item.issue)) throw new Error('Invalid issue');
-      if (item.issue && !item.context) throw new Error('Issue review requires the original task context');
-      if (item.context !== undefined) textField(item.context, 'observation context');
-      return { ...item, sourceRefs: normalizeSources(item.sourceRefs) };
-    });
-    const coUses = (input.coUses ?? []).map(pair => {
-      if (!Array.isArray(pair.memoryIds) || pair.memoryIds.length !== 2 || pair.memoryIds[0] === pair.memoryIds[1] ||
-          pair.memoryIds.some(id => !usedIds.has(id))) throw new Error('Co-use needs two distinct memories reported used in this task');
-      textField(pair.spaceId, 'coUse.spaceId', 128); textField(pair.memoryType, 'coUse.memoryType', 128);
-      textField(pair.reason, 'coUse.reason'); textField(pair.context, 'coUse.context');
-      return { ...pair, memoryIds: [...pair.memoryIds].sort() as [string,string] };
-    });
-    if (new Set(coUses.map(pair => JSON.stringify([pair.memoryIds,pair.spaceId,pair.memoryType]))).size !== coUses.length)
-      throw new Error('Duplicate co-use pair');
-    const normalized = { ...input, observations, coUses };
-    const requestHash = digest(normalized);
-    return this.growthWrite(async () => {
-      await authorize?.();
-      await this.authorizeRecall(input.recallId,context);
-      const prior = await this.db!.get<any>('SELECT request_hash,receipt FROM memory_use_reports WHERE id=?',[input.reportId]);
-      if (prior) {
-        if (prior.request_hash !== requestHash) throw new Error('idempotency_conflict');
-        return JSON.parse(prior.receipt);
-      }
-      const recall = await this.db!.get<any>('SELECT run_id,host_id,result_ids FROM memory_recalls WHERE id=?',[input.recallId]);
-      if (!recall) throw new MindPondError('not_found', 'Recall not found');
-      if ((recall.run_id ?? null) !== (input.runId ?? null) || (recall.host_id ?? null) !== (input.hostId ?? null))
-        throw new MindPondError('scope_denied', 'Recall identity mismatch', {nextAction:'Submit the original recallId, runId and hostId together. A different run or host cannot report use for this recall.'});
-      const returned = new Set((JSON.parse(recall.result_ids) as Array<{id:string}>).map(r=>r.id));
-      for (const id of observedIds) if (!returned.has(id)) throw new MindPondError('invalid_input', 'Report may only address returned memories', {field:'observations'});
-      const signalRows: Array<{id:string;kind:'review_memory'|'review_association';domain:MemoryDomainRef;spaceId:string|null;memoryType:string|null;memoryAId:string;memoryBId:string|null;reason:string;context:string;sourceRefs:SourceReference[]}> = [];
-      for (const item of observations) {
-        if (!item.issue) continue;
-        const node = await this.db!.get<any>('SELECT domain_kind,domain_id FROM nodes WHERE id=?',[item.memoryId]);
-        if (!node) throw new Error('Memory to review no longer exists');
-        signalRows.push({id:crypto.randomUUID(),kind:'review_memory',domain:{kind:node.domain_kind,id:node.domain_id},spaceId:null,memoryType:null,
-          memoryAId:item.memoryId,memoryBId:null,reason:`${item.issue}: ${item.reason}`,context:item.context!,sourceRefs:item.sourceRefs});
-      }
-      for (const pair of coUses) {
-        const rows = await this.db!.all<any>(`SELECT DISTINCT n.id,n.domain_kind,n.domain_id FROM nodes n JOIN memory_memberships m ON m.memory_id=n.id
-          WHERE n.id IN (?,?) AND n.superseded_by IS NULL AND m.active=1 AND m.space_id=? AND m.memory_type=?`,
-          [...pair.memoryIds,pair.spaceId,pair.memoryType]);
-        if (rows.length !== 2 || rows[0].domain_kind !== rows[1].domain_kind || rows[0].domain_id !== rows[1].domain_id)
-          throw new Error('Co-use pair needs one active domain/space/type; no cross-scope suggestion is recorded');
-        signalRows.push({id:crypto.randomUUID(),kind:'review_association',domain:{kind:rows[0].domain_kind,id:rows[0].domain_id},
-          spaceId:pair.spaceId,memoryType:pair.memoryType,memoryAId:pair.memoryIds[0],memoryBId:pair.memoryIds[1],
-          reason:pair.reason,context:pair.context,sourceRefs:[]});
-      }
-      const feedback = observations.length ? await this.recordRecallFeedbackLocked({recallId:input.recallId,runId:input.runId,hostId:input.hostId,
-        decisions:observations.map(({memoryId,disposition,reason})=>({memoryId,disposition,reason}))}) : {recallId:input.recallId,recorded:0,replayed:0};
-      const now=Date.now();
-      const receipt={reportId:input.reportId,recallId:input.recallId,feedback,signals:signalRows.map(({id,kind})=>({id,kind})),
-        next:signalRows.length?'memory_improvement_list: review suggestions in their original domain; verify evidence before changing memory':'no memory maintenance required'};
-      await this.db!.run('INSERT INTO memory_use_reports(id,recall_id,request_hash,payload,receipt,created_at) VALUES (?,?,?,?,?,?)',
-        [input.reportId,input.recallId,requestHash,stableJSON(normalized),stableJSON(receipt),now]);
-      for (const row of signalRows) await this.db!.run(`INSERT INTO memory_improvement_signals
-        (id,report_id,kind,domain_kind,domain_id,space_id,memory_type,memory_a_id,memory_b_id,reason,context,source_refs,status,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)`,
-        [row.id,input.reportId,row.kind,row.domain.kind,row.domain.id,row.spaceId,row.memoryType,row.memoryAId,row.memoryBId,
-          row.reason,row.context,stableJSON(row.sourceRefs),now,now]);
-      await this.logAction({action:'memory_use_reported',reason:stableJSON({reportId:input.reportId,recallId:input.recallId,signals:signalRows.length})});
-      return receipt;
-    });
+    if (!this.db) throw new Error('Database not initialized');
+    return this.history.reportMemoryUse(input, context, authorize);
   }
 
-  /** Pending suggestions are domain-scoped and carry no authority to edit. */
   async listImprovementSignals(context: DomainReadContext|undefined, limit=10) {
-    if (!Number.isInteger(limit) || limit<1 || limit>50) throw new Error('limit must be 1..50');
-    const domains=context?resolveReadDomains(context):undefined;
-    if (domains&&!domains.length) return [];
-    const where=domains?domains.map(()=>'(s.domain_kind=? AND s.domain_id=?)').join(' OR '):'1=1';
-    const rows=await this.db!.all<any>(`SELECT s.* FROM memory_improvement_signals s WHERE s.status='pending' AND (${where})
-      AND (s.domain_kind!='session' OR EXISTS(SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=s.domain_id AND d.status IN ('active','paused')))
-      ORDER BY CASE s.kind WHEN 'review_memory' THEN 0 ELSE 1 END,s.created_at,s.id LIMIT ?`,
-      [...(domains?.flatMap(d=>[d.kind,d.id])??[]),limit]);
-    return rows.map((row:any)=>({id:row.id,kind:row.kind,domain:{kind:row.domain_kind,id:row.domain_id},
-      spaceId:row.space_id??undefined,memoryType:row.memory_type??undefined,memoryIds:[row.memory_a_id,...(row.memory_b_id?[row.memory_b_id]:[])],
-      reason:row.reason,context:row.context,sourceRefs:JSON.parse(row.source_refs),createdAt:row.created_at,
-      next:row.kind==='review_memory'?'Read current memory and actual evidence; use memory_update with expectedUpdatedAt only if a full correction is supported.':'Read both full memories and original context; use memory_association_upsert only if co-recall is still justified.'}));
+    if (!this.db) throw new Error('Database not initialized');
+    return this.history.listImprovementSignals(context, limit);
   }
 
   async resolveImprovementSignal(input:{signalId:string;status:'reviewed'|'deferred'|'dismissed';reason:string;context:DomainReadContext|undefined},authorize?:()=>Promise<void>) {
-    textField(input.signalId,'signalId',256);textField(input.reason,'resolution reason');
-    return this.growthWrite(async()=>{
-      await authorize?.();
-      const row=await this.db!.get<any>('SELECT * FROM memory_improvement_signals WHERE id=?',[input.signalId]);
-      if(!row)throw new Error('Improvement signal not found');
-      const domains=input.context?resolveReadDomains(input.context):undefined;
-      if(domains&&!domains.some(d=>d.kind===row.domain_kind&&d.id===row.domain_id))throw new Error('Improvement signal outside readable domains');
-      if(row.domain_kind==='session'){
-        const session=await this.db!.get<any>("SELECT status FROM memory_domains WHERE kind='session' AND id=?",[row.domain_id]);
-        if(!session||!['active','paused'].includes(session.status))throw new Error('Session is closed');
-      }
-      if(row.status!=='pending'){
-        if(row.status===input.status&&row.resolution===input.reason)return{id:input.signalId,status:input.status,replayed:true};
-        throw new Error('Improvement signal already resolved differently');
-      }
-      await this.db!.run('UPDATE memory_improvement_signals SET status=?,resolution=?,updated_at=? WHERE id=?',
-        [input.status,input.reason,Date.now(),input.signalId]);
-      await this.logAction({action:'memory_improvement_resolved',reason:stableJSON({signalId:input.signalId,status:input.status})});
-      return{id:input.signalId,status:input.status,replayed:false};
-    });
+    if (!this.db) throw new Error('Database not initialized');
+    return this.history.resolveImprovementSignal(input, authorize);
   }
 
   async recallFeedbackSummary(): Promise<RecallFeedbackSummary> {
-    const counts = await this.db!.get<{recalls:number;returned:number;decisions:string}>(`
-      SELECT COUNT(*) AS recalls, COALESCE(SUM(json_array_length(result_ids)),0) AS returned,
-        (SELECT json_group_object(disposition,total) FROM (
-          SELECT disposition,COUNT(*) AS total FROM memory_recall_feedback GROUP BY disposition
-        )) AS decisions
-      FROM memory_recalls`);
-    const {recalls,returned}=counts!;
-    const decisions:Record<RecallDisposition,number> = {used:0,rejected:0,unassessed:0,...JSON.parse(counts!.decisions)};
-    const reported = decisions.used + decisions.rejected + decisions.unassessed;
-    return { recalls, returned, decisions, unreported: Math.max(0, returned - reported) };
-  }
-
-  /** Apply the same privacy/state eligibility to every retrieval channel.
-   * A scoped search may read its own session and explicitly-global memories,
-   * but never another session via ANN, ngram, or graph traversal. */
-  private matchesNodeScope(node: MemoryNode, query: MemoryQuery, enforceDimension = true): boolean {
-    if(query.eventOnly && node.kind!=='event' && node.layer!=='L0')return false;
-    if (!query.includeSuperseded && node.supersededBy) return false;
-    // Uncertainty travels with the body/tags; it is not a reason to suppress
-    // useful candidates. Hosts must distinguish hypotheses from conclusions.
-    if (node.layer === 'L0' && !query.includeL0) return false;
-    if(node.kind==='event' && !query.includeEvents && !query.includeL0 && !(Array.isArray(query.dimension)?query.dimension.includes('event'):query.dimension==='event'))return false;
-    if (query.layer) {
-      const layers = Array.isArray(query.layer) ? query.layer : [query.layer];
-      if (!layers.includes(node.layer)) return false;
-    }
-    if (enforceDimension && query.dimension) {
-      const dimensions = Array.isArray(query.dimension) ? query.dimension : [query.dimension];
-      if (!dimensions.some(d=>d===node.dimension || node.dimensions?.includes(d as KnowledgeDimension))) return false;
-    }
-    const readable = this.queryDomains(query);
-    if (!query.operatorAll && !readable.some(domain => sameDomain(domain, node.domain))) return false;
-    if (query.tags?.length && !query.tags.some(tag => node.tags.includes(tag))) return false;
-    return true;
-  }
-
-  private async isNodeReadable(node: MemoryNode, query: MemoryQuery, enforceDimension = true): Promise<boolean> {
-    if (!this.matchesNodeScope(node, query, enforceDimension)) return false;
-    if (query.operatorAll || node.domain.kind !== 'session') return true;
-    const status = await this.db!.get<any>("SELECT status FROM memory_domains WHERE kind='session' AND id=?", [node.domain.id]);
-    return status?.status === 'active' || status?.status === 'paused';
-  }
-
-  private matchesMembershipScope(membership: MemoryMembership, query: MemoryQuery): boolean {
-    if (!membership.active) return false;
-    if (query.spaceId) {
-      const spaces = Array.isArray(query.spaceId) ? query.spaceId : [query.spaceId];
-      if (!spaces.includes(membership.spaceId)) return false;
-    }
-    if (query.memoryType) {
-      const types = Array.isArray(query.memoryType) ? query.memoryType : [query.memoryType];
-      if (!types.includes(membership.memoryType)) return false;
-    }
-    return true;
-  }
-
-  /** Eligibility shared by every ranked seed channel. SQL refers to the canonical node as n. */
-  private seedScope(query: MemoryQuery) {
-    const domains = this.queryDomains(query);
-    const clauses: string[] = [];
-    const params: string[] = [];
-    if (!query.operatorAll) {
-      clauses.push(`(n.domain_kind,n.domain_id) IN (SELECT json_extract(value,'$.kind'),json_extract(value,'$.id') FROM json_each(?))`,
-        "(n.domain_kind!='session' OR EXISTS (SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused')))");
-      params.push(JSON.stringify(domains));
-    }
-    if (!query.includeSuperseded) clauses.push('n.superseded_by IS NULL');
-    if (!query.includeL0) clauses.push("COALESCE(n.layer,'L1')!='L0'");
-    if (query.eventOnly) clauses.push("(n.dimension='event' OR n.layer='L0')");
-    const dimensions = query.dimension && [query.dimension].flat();
-    if (!query.includeEvents && !query.includeL0 && !dimensions?.includes('event'))
-      clauses.push("n.dimension!='event'");
-    if (dimensions) {
-      clauses.push(`EXISTS (SELECT 1 FROM json_each(
-        CASE WHEN json_valid(n.dimensions) AND json_array_length(n.dimensions)>0 AND n.dimension!='event'
-          THEN n.dimensions ELSE json_array(n.dimension) END)
-        WHERE value IN (SELECT value FROM json_each(?)))`);
-      params.push(JSON.stringify(dimensions));
-    }
-    if (query.layer) {
-      clauses.push("COALESCE(n.layer,'L1') IN (SELECT value FROM json_each(?))");
-      params.push(JSON.stringify([query.layer].flat()));
-    }
-    if (query.tags?.length) {
-      clauses.push(`EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(n.tags) THEN n.tags ELSE '[]' END)
-        WHERE value IN (SELECT value FROM json_each(?)))`);
-      params.push(JSON.stringify(query.tags));
-    }
-    const placement = ['m.memory_id=n.id', 'm.active=1'];
-    if (query.spaceId) {
-      placement.push('m.space_id IN (SELECT value FROM json_each(?))');
-      params.push(JSON.stringify([query.spaceId].flat()));
-    }
-    if (query.memoryType) {
-      placement.push('m.memory_type IN (SELECT value FROM json_each(?))');
-      params.push(JSON.stringify([query.memoryType].flat()));
-    }
-    clauses.push(`EXISTS (SELECT 1 FROM memory_memberships m WHERE ${placement.join(' AND ')})`);
-    return {where: clauses.join(' AND '), params};
-  }
-
-  private async eligibleNodeIds(nodeIds: string[], query: MemoryQuery): Promise<Set<string>> {
-    if (!this.db || !nodeIds.length) return new Set();
-    const scope = this.seedScope(query);
-    const rows = await this.db.all<Array<{id:string}>>(
-      `SELECT n.id FROM json_each(?) candidate CROSS JOIN nodes n ON n.id=candidate.value WHERE ${scope.where}`,
-      [JSON.stringify(nodeIds), ...scope.params],
-    );
-    return new Set(rows.map(row => row.id));
-  }
-
-  /**
-   * Annotate a result set with in-set near-duplicates (cosine ≥ 0.92 on the
-   * vector index). Hosts can then call deleteNode / mergeDuplicates to clean
-   * up redundant memories. Result sets are tiny (≤ limit), so pairwise is cheap.
-   */
-  private markDuplicatesWithin(results: SearchResult[]): void {
-    if (results.length < 2) return;
-    const DUP_THRESHOLD = 0.92;
-    for (let i = 0; i < results.length; i++) {
-      const source = results[i].node;
-      if (source.supersededBy || source.layer === 'L0') continue;
-      const a = this.vectorIndex.get(source.id)?.vector;
-      if (!a) continue;
-      for (let j = i + 1; j < results.length; j++) {
-        const target = results[j].node;
-        if (target.supersededBy || target.layer === 'L0' || !sameDomain(source.domain,target.domain)) continue;
-        const b = this.vectorIndex.get(target.id)?.vector;
-        if (!b) continue;
-        const sim = cosineSimilarity(a, b);
-        if (sim >= DUP_THRESHOLD) {
-          (results[i].nearDuplicates ??= []).push({ id: results[j].node.id, similarity: sim });
-          (results[j].nearDuplicates ??= []).push({ id: results[i].node.id, similarity: sim });
-        }
-      }
-    }
-  }
-
-  /**
-   * Hybrid search: combines ANN vector search + ngram text search.
-   * Always runs both paths and merges results using reciprocal-rank fusion.
-   * This ensures memories are findable even without embeddings.
-   */
-  private async hybridSearch(queryText:string, query:MemoryQuery, limit:number, diagnostic:RetrievalDiagnostics,selection:Awaited<ReturnType<ProfileRetrieval['select']>>):Promise<Array<{node:MemoryNode;score:number;routes:string[];spaceId:string;memoryType:string;matchedAnchors:AnchorMatch[]}>> {
-    diagnostic.profile={selected:selection.id,...(selection.fallback?{fallbackReason:selection.reason}: {})};
-    diagnostic.degraded ||= selection.fallback;
-    let profileHits:Awaited<ReturnType<GraphMemory['profileSearch']>>|undefined;
-    const states:RetrievalDiagnostics['channels']=[];
-    const run=async<T>(channel:string, enabled:boolean, effective:()=>boolean, work:()=>Promise<T[]>):Promise<T[]>=>{
-      if(!enabled){states.push({channel,status:'disabled'});return [];}
-      try {const hits=await work();states.push({channel,status:effective()||hits.length?'available':'unavailable'});return hits;}
-      catch(error){states.push({channel,status:'failed',code:'retrieval_channel_failed'});logger.debug(`Retrieval channel ${channel} failed`,getErrorMessage(error));return [];}
-    };
-    const vectorEnabled=getEmbeddingService().status().state!=='disabled'||!!query.embedding?.length;
-    if(selection.id==='legacy' && query.vectorAlgorithm && !vectorEnabled)
-      diagnostic.profile.algorithm={requested:query.vectorAlgorithm,actual:'unavailable',fallbackReason:'vector_channel_disabled'};
-    const literals=query.minScore ? [] : literalTerms(queryText);
-    const [main,text,zh,exact,dated]=await Promise.all([
-      run('body-vector',vectorEnabled,()=>selection.id!=='legacy'||!!query.embedding?.length || getEmbeddingService().status().state==='ready',async()=>{
-        if(selection.id==='legacy') return this.annSearch(queryText,query,limit,diagnostic);
-        if(query.embedding?.length)throw new MindPondError('invalid_input','Precomputed vectors require a matching profile identity; use a text query');
-        profileHits=await this.profileSearch(selection.id,queryText,query,limit);
-        diagnostic.profile!.algorithm=profileHits.algorithm;diagnostic.profile!.runtime=profileHits.runtime;
-        if(profileHits.algorithm.fallbackReason)diagnostic.degraded=true;
-        return profileHits.body;
-      }),
-      run('body-text',true,()=>true,()=>this.ngramSearch(queryText,query,limit)),
-      run('body-zh',selection.id==='legacy'&&!!this.zhVectorIndex,()=>getZhEmbeddingService().status().state==='ready',()=>this.zhAnnSearch(queryText,query,limit)),
-      run('literal',!!literals.length,()=>true,()=>this.literalSearch(literals,query,limit)),
-      run('time',!!query.preferTime,()=>true,async()=>{
-        const t=query.preferTime!,column=t.field==='updatedAt'?'updated_at':'created_at';
-        const scope=this.seedScope(query);
-        const rows=await this.db!.all<NodeRow[]>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n
-          WHERE n.${column}>=? AND n.${column}<? AND ${scope.where} ORDER BY n.${column} DESC,n.id LIMIT ?`,
-          [t.from,t.until,...scope.params,Math.min(limit,40)]);
-        return rows.map(row=>this.rowToNode(row)).filter(n=>this.matchesNodeScope(n,query))
-          .map((node,i)=>({node,score:1/(i+1)}));
-      }),
-    ]);
-    const auxiliary=await run('semantic-index',(selection.id==='legacy'||!!profileHits)&&vectorEnabled&&!query.embedding?.length&&this.semanticIndex.enabled,()=>true,async()=>{
-        const scope=this.seedScope(query);
-        const {windows,factors}=await this.semanticIndex.search(queryText,scope,limit,
-          this.profileRetrieval.factorModel(selection.id),profileHits?.queryVector);
-        const ids=[...new Set([...windows,...factors].map(hit=>hit.id))];
-        if(!ids.length)return [];
-        const rows=await this.db!.all<Array<NodeRow & {version:number}>>(
-          `SELECT ${NODE_COLUMNS_NO_EMBEDDING_N},COALESCE(v.version,0) version FROM nodes n
-           LEFT JOIN memory_profile_body_versions v ON v.memory_id=n.id
-           WHERE n.id IN (SELECT value FROM json_each(?)) AND ${scope.where}`,[JSON.stringify(ids),...scope.params]);
-        const current=new Map(rows.map(row=>[row.id,{node:this.rowToNode(row),version:row.version}]));
-        return [['body-window',windows] as const,['factor',factors] as const].flatMap(([channel,hits])=>hits.flatMap(hit=>{
-          const record=current.get(hit.id);
-          return record?.version===hit.version&&this.matchesNodeScope(record.node,query)?[{channel,node:record.node,score:hit.score,exactFactor:hit.exactFactor}]:[];
-        }));
-    });
-    const hits=await run('anchors',query.useAnchors!==false,()=>false,async()=>{
-      const rows=await this.anchors.candidates();
-      const eligible=await this.eligibleNodeIds([...new Set(rows.map(r=>r.memory_id))],query);
-      const scoped=rows.filter(r=>eligible.has(r.memory_id) && this.matchesMembershipScope({active:true,spaceId:r.space_id,memoryType:r.memory_type} as MemoryMembership,query));
-      return [...await this.anchors.search(queryText,scoped,0.3,selection.id==='legacy',true),...(profileHits?.anchors??[])];
-    });
-    diagnostic.channels.push(...states);
-    diagnostic.degraded ||= states.some(s=>s.status==='failed' || (s.status==='unavailable' && s.channel!=='anchors'));
-    if(states.some(s=>s.status==='failed') && !states.some(s=>s.status==='available'))
-      throw new MindPondError('temporarily_unavailable','All effective retrieval channels failed; retry after checking service health',{retryable:true,details:{retrieval:diagnostic}});
-    type Hit={node:MemoryNode;score:number;spaceId?:string;memoryType?:string;match?:AnchorMatch};
-    const channels=new Map<string,Hit[]>([['body-vector',main],['body-text',text],['body-zh',zh],['literal',exact],['time',dated]]);
-    for(const channel of ['body-window','factor'])channels.set(channel,auxiliary.filter(hit=>hit.channel===channel));
-    const nodes=new Map([...main,...text,...zh,...auxiliary].map(h=>[h.node.id,h.node]));
-    const grouped=new Map<string,typeof hits>();
-    for(const h of hits){const list=grouped.get(h.match.channel)??[];list.push(h);grouped.set(h.match.channel,list);}
-    for(const [channel,list] of grouped) {
-      const best=new Map<string,number>();for(const h of list)best.set(h.memoryId,Math.max(best.get(h.memoryId)??-1,h.match.similarity));
-      const ids=new Set([...best].sort((a,b)=>b[1]-a[1] || a[0].localeCompare(b[0])).slice(0,limit).map(([id])=>id));
-      const candidates:Hit[]=[];
-      for(const h of list) {
-        if(!ids.has(h.memoryId))continue;
-        if(!nodes.has(h.memoryId)) {
-          const row=await this.db!.get<any>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE id=?`,[h.memoryId]);
-          if(row)nodes.set(h.memoryId,this.rowToNode(row));
-        }
-        const node=nodes.get(h.memoryId);
-        if(node && this.matchesNodeScope(node,query))candidates.push({node,score:h.match.similarity,spaceId:h.spaceId,memoryType:h.memoryType,match:h.match});
-      }
-      channels.set(channel,candidates);
-    }
-    const merged=new Map<string,{node:MemoryNode;spaceId:string;memoryType:string;strengths:Map<string,number>;matches:Map<string,AnchorMatch>}>();
-    const placements=await this.activePlacements([...channels.values()].flatMap(list=>list.map(hit=>hit.node.id)));
-    for(const [channel,list] of channels) {
-      const best=new Map<string,number>();for(const h of list)best.set(h.node.id,Math.max(best.get(h.node.id)??-1,h.score));
-      const ranked=[...best].sort((a,b)=>b[1]-a[1]);
-      const ranks=new Map<string,number>();
-      let rank=0, previousScore=Number.POSITIVE_INFINITY;
-      for(let i=0;i<ranked.length;i++){const [id,score]=ranked[i];if(score<previousScore){rank=i+1;previousScore=score;}ranks.set(id,rank);}
-      for(const h of list) {
-        const rank=ranks.get(h.node.id)!;
-        for(const m of placements.get(h.node.id)!) {
-          if(!this.matchesMembershipScope(m,query) || (h.spaceId!==undefined && (h.spaceId!==m.spaceId || h.memoryType!==m.memoryType)))continue;
-          const entry=merged.get(m.id)??{node:h.node,spaceId:m.spaceId,memoryType:m.memoryType,strengths:new Map(),matches:new Map()};
-          entry.strengths.set(channel,Math.max(entry.strengths.get(channel)??0,20/(19+rank)));
-          if(h.match && h.match.similarity>(entry.matches.get(h.match.id)?.similarity??-1))entry.matches.set(h.match.id,h.match);
-          merged.set(m.id,entry);
-        }
-      }
-    }
-    // Broadly related terms add candidates. Only a literal factor match can
-    // promote one over stronger or tied full-text evidence.
-    const confirmedFactors=new Set(auxiliary.filter(h=>h.exactFactor).map(h=>h.node.id));
-    const specificity=new Map(exact.map(h=>[h.node.id,Math.min(1,h.score)]));
-    const results=[...merged.values()].map(e=>{
-      // A project name matching every document ties them at literal rank 1.
-      // Preserve the ordering from independent body and anchor evidence.
-      const strongest=Math.max(0,...[...e.strengths].filter(([k])=>k!=='literal'&&k!=='time'&&k!=='factor').map(([,s])=>s));
-      const body=Math.max(e.strengths.get('body-vector')??0,e.strengths.get('body-window')??0)
-        +(e.strengths.get('body-text')??0)+(e.strengths.get('body-zh')??0);
-      const factor=e.strengths.get('factor')??0;
-      const anchor=Math.max(0,...[...e.strengths].filter(([k])=>k.startsWith('anchor-')).map(([,s])=>s));
-      const routes=[...new Set([...e.strengths.keys()].map(k=>k.startsWith('anchor-')?'anchor':k))];
-      // Keep the most selective literal even when many other records also
-      // match a common identifier and every generic word in the query.
-      if(e.strengths.has('literal')&&exact[0]?.node.id===e.node.id&&exact[0].score> (exact.at(-1)?.score??0))routes.push('rare');
-      const literal=e.strengths.get('literal')??0,dated=e.strengths.get('time')??0;
-      const basis=strongest ? .7*strongest+.3*(body+anchor)/4 : Math.max(.55*literal,.41*dated,.48*factor);
-      const score=Math.min(1,basis+(strongest&&confirmedFactors.has(e.node.id) ? .055*factor : 0)+.12*literal*(specificity.get(e.node.id)??0)+.04*dated);
-      return {node:e.node,spaceId:e.spaceId,memoryType:e.memoryType,score,routes,matchedAnchors:[...e.matches.values()]};
-    }).sort((a,b)=>b.score-a.score || a.node.content.localeCompare(b.node.content) || a.node.id.localeCompare(b.node.id));
-    const ids=new Set<string>(results.slice(0,1).map(h=>h.node.id));
-    const rare=results.find(h=>h.routes.includes('rare'));
-    if(rare&&ids.size<limit)ids.add(rare.node.id);
-    for(const channel of channels.keys()){
-      const top=results.find(h=>h.routes.includes(channel.startsWith('anchor-')?'anchor':channel));
-      if(top&&ids.size<limit)ids.add(top.node.id);
-    }
-    for(const h of results){if(ids.size>=limit)break;ids.add(h.node.id);}
-    return results.filter(h=>ids.has(h.node.id));
-  }
-
-  private async profileSearch(profileId:string,text:string,query:MemoryQuery,limit:number){
-    const eligible=await this.eligibleNodeIds(await this.profileRetrieval.ownerIds(profileId),query);
-    const rows=query.useAnchors===false ? [] : await this.anchors.candidates();
-    const scoped=rows.filter(row=>eligible.has(row.memory_id)&&this.matchesMembershipScope({active:true,spaceId:row.space_id,memoryType:row.memory_type} as MemoryMembership,query));
-    const hits=await this.profileRetrieval.search(profileId,text,eligible,new Set(scoped.map(row=>row.id)),limit,query.vectorAlgorithm);
-    const best=new Map<string,{score:number;version:string|undefined}>();
-    for(const hit of hits.body)if(hit.score>(best.get(hit.ownerId)?.score??-1))best.set(hit.ownerId,{score:hit.score,version:hit.version});
-    const ids=[...best].sort((a,b)=>b[1].score-a[1].score).slice(0,limit).map(([id])=>id);
-    const body:Array<{node:MemoryNode;score:number}>=[];
-    if(ids.length){
-      const nodes=await this.db!.all<Array<NodeRow & {profile_version:number}>>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING},COALESCE((SELECT version FROM memory_profile_body_versions v WHERE v.memory_id=n.id),0) profile_version FROM nodes n WHERE n.id IN (${ids.map(()=>'?').join(',')})`,ids);
-      for(const node of nodes){const memory=this.rowToNode(node);if(best.get(memory.id)?.version===String(node.profile_version)&&eligible.has(memory.id)&&this.matchesNodeScope(memory,query))body.push({node:memory,score:best.get(memory.id)!.score});}
-      body.sort((a,b)=>b.score-a.score);
-    }
-    const anchors:Array<{memoryId:string;spaceId:string;memoryType:string;match:AnchorMatch}>=[];
-    const latest=hits.anchors.length ? await this.anchors.candidates() : [];
-    const byId=new Map(latest.filter(row=>eligible.has(row.memory_id)&&this.matchesMembershipScope({active:true,spaceId:row.space_id,memoryType:row.memory_type} as MemoryMembership,query)).map(row=>[row.id,row]));
-    for(const hit of hits.anchors){const row=byId.get(hit.ownerId);if(row&&row.content_hash===hit.version)anchors.push({memoryId:row.memory_id,spaceId:row.space_id,memoryType:row.memory_type,match:{id:row.id,text:row.text,channel:'anchor-profile',similarity:hit.score}});}
-    return {body,anchors,queryVector:hits.queryVector,algorithm:hits.algorithm,runtime:hits.runtime};
-  }
-
-  /**
-   * ZH-side ANN search (bge-small-zh, 512d). Returns [] unless the side
-   * channel is enabled, its index is loaded, and the query is Chinese-dominant.
-   * Score semantics identical to annSearch (cosine similarity).
-   */
-  private async zhAnnSearch(
-    queryText: string,
-    query: MemoryQuery,
-    limit: number
-  ): Promise<{ node: MemoryNode; score: number }[]> {
-    if (!this.db || !this.zhVectorIndex || this.zhVectorIndex.size === 0) return [];
-    if (!isChineseText(queryText)) return [];
-
-    const embedding = await getZhEmbeddingService().generateEmbedding(queryText);
-    if (embedding.length === 0) return [];
-
-    return this.searchVectorIndex(this.zhVectorIndex, embedding, query, limit);
-  }
-
-  private async approximateSearch(index:VectorIndex,query:number[],eligible:Set<string>,limit:number){
-    let cached=this.approximateIndexes.get(index);
-    if(!cached||cached.generation!==this.indexGeneration){
-      const promise=(async()=>{
-        const accelerated=new ProfileVectorIndex();
-        await accelerated.load(index.getAll().map(item=>({id:item.id,ownerId:item.id,vector:Array.from(item.vector)})),embeddingRuntimeSchema.parse({algorithm:'hnsw'}));
-        return accelerated;
-      })();
-      cached={generation:this.indexGeneration,index:promise};this.approximateIndexes.set(index,cached);
-    }
-    return (await cached.index).search(query,eligible,limit,this.DEFAULT_MIN_SCORE);
-  }
-
-  /**
-   * ANN search with optional dimension filter.
-   */
-  private async annSearch(
-    queryText: string,
-    query: MemoryQuery,
-    limit: number,
-    diagnostic: RetrievalDiagnostics
-  ): Promise<{ node: MemoryNode; score: number }[]> {
-    if (!this.db) return [];
-
-    let embedding = query.embedding;
-    if (!embedding || embedding.length === 0) {
-      embedding = await getEmbeddingService().generateEmbedding(queryText);
-    }
-
-    if (!embedding.length) {
-      if (query.vectorAlgorithm)
-        diagnostic.profile!.algorithm={requested:query.vectorAlgorithm,actual:'unavailable',fallbackReason:'query_embedding_unavailable'};
-      return [];
-    }
-    const hits=await this.searchVectorIndex(this.vectorIndex, embedding, query, limit);
-    if (query.vectorAlgorithm==='hnsw') {
-      const index=await this.approximateIndexes.get(this.vectorIndex)?.index;
-      diagnostic.profile!.algorithm=index?.status();
-      if(index?.status().fallbackReason) diagnostic.degraded=true;
-    } else if (query.vectorAlgorithm==='exact') {
-      diagnostic.profile!.algorithm={requested:'exact',actual:'exact'};
-    }
-    return hits;
-  }
-
-  private async searchVectorIndex(index:VectorIndex, embedding:number[], query:MemoryQuery, limit:number) {
-    const eligible = await this.eligibleNodeIds(index.getAll().map(item => item.id), query);
-    const results = query.vectorAlgorithm === 'hnsw'
-      ? await this.approximateSearch(index, embedding, eligible, limit)
-      : index.search(embedding, {
-          topK: limit, minScore: this.DEFAULT_MIN_SCORE,
-          filterKey: crypto.createHash('sha256').update(JSON.stringify([...eligible].sort())).digest('hex'),
-          filter: item => eligible.has(item.id),
-        });
-    if (results.length === 0) return [];
-
-    // Batch-fetch all candidates in one query instead of one getNodeById
-    // round-trip per candidate (which also bumped access_count on every
-    // search). ANN distance order is preserved by iterating `results`.
-    const placeholders = results.map(() => '?').join(',');
-    const rows = await this.db!.all<NodeRow[]>(
-      `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes WHERE id IN (${placeholders})`,
-      results.map(r => r.id)
-    );
-    const nodesById = new Map<string, MemoryNode>(rows.map((r: NodeRow) => [r.id, this.rowToNode(r)]));
-
-    const nodes: { node: MemoryNode; score: number }[] = [];
-    for (const r of results) {
-      const node = nodesById.get(r.id);
-      if (!node) continue;
-      if (!eligible.has(node.id)) continue;
-
-      if (!this.matchesNodeScope(node, query)) continue;
-
-      nodes.push({ node, score: r.score });
-    }
-
-    return nodes;
-  }
-
-  /**
-   * Ngram-based text search — works for Chinese, English, and mixed text.
-   * Uses character bigrams/trigrams for CJK + whitespace tokens for Latin.
-   *
-   * FTS5/trigram narrows eligible candidates when available; short queries
-   * use escaped multi-token LIKE. Keyset pages score the complete matching
-   * set and retain the best bounded candidates, without a collection cutoff.
-   */
-  /** One bounded shortlist per literal. Count document frequency only inside
-   * the readable scope and only for terms actually present in this request. */
-  private async literalSearch(terms:string[],query:MemoryQuery,limit:number){
-    const scope=this.seedScope(query),freq=terms.map(()=>0);
-    const best=terms.map(()=>[] as {node:MemoryNode;matched:string[]}[]);
-    const trigram=this.textIndexReady?trigramExpression(terms):undefined;
-    const filter=trigram?'n.rowid IN (SELECT rowid FROM memory_text WHERE memory_text MATCH ?)':
-      terms.map(()=>"(instr(lower(n.content),?)>0 OR instr(lower(n.tags),?)>0)").join(' OR ');
-    const params=trigram?[trigram]:terms.flatMap(t=>[t,t]);
-    let cursor=0;
-    for(;;){
-      const rows=await this.db!.all<(NodeRow&{rid:number})[]>(`SELECT n.rowid rid,${NODE_COLUMNS_NO_EMBEDDING_N}
-        FROM nodes n WHERE n.rowid>? AND (${filter}) AND ${scope.where} ORDER BY n.rowid LIMIT 256`,[cursor,...params,...scope.params]);
-      if(!rows.length)break;
-      cursor=rows.at(-1)!.rid;
-      for(const row of rows){
-        const node=this.rowToNode(row);
-        if(!this.matchesNodeScope(node,query))continue;
-        const matched=literalMatches(node.content+' '+node.tags.join(' '),terms);
-        for(const term of matched){
-          const i=terms.indexOf(term);
-          freq[i]++;
-          best[i].push({node,matched});
-        }
-      }
-      for(const list of best){
-        list.sort((a,b)=>b.matched.length-a.matched.length||b.node.updatedAt-a.node.updatedAt||a.node.id.localeCompare(b.node.id));
-        list.splice(Math.min(40,limit));
-      }
-    }
-    const scores=new Map<string,{node:MemoryNode;score:number}>();
-    for(const {node,matched} of best.flat()){
-      const score=matched.reduce((sum,t)=>sum+1/Math.sqrt(freq[terms.indexOf(t)]),0);
-      scores.set(node.id,{node,score});
-    }
-    return [...scores.values()].sort((a,b)=>b.score-a.score).slice(0,limit);
-  }
-
-  private async ngramSearch(
-    queryText: string,
-    query: MemoryQuery,
-    limit: number
-  ): Promise<{ node: MemoryNode; score: number }[]> {
-    if (!this.db) return [];
-
-    const queryTokens = this.tokenize(queryText);
-    if (queryTokens.length === 0) return [];
-
-    // Keep technical identifiers intact but also accept the spelling used in
-    // prose (office_wait / office-wait / office wait). Count a group only once.
-    const codes = new Set(Array.from(queryText.matchAll(/\b[A-Z][A-Z0-9]{4,}\b/g), match=>match[0].toLowerCase()));
-    const identifiers = new Set<string>(codes);
-    const aliases = new Map<string, string[]>();
-    for (const token of queryTokens) {
-      const parts = token.split('_').filter(Boolean);
-      if (parts.length > 1) aliases.set(token, [parts.join(' '), parts.join('-')]);
-      if (parts.length > 1 || (/[a-z]/.test(token) && /[0-9]/.test(token))) identifiers.add(token);
-    }
-    // Do not let the first six long words hide a key detail at the end.
-    // Bound SQL size and sample across the query for exceptionally long input.
-    const terms = queryTokens.filter(t => t.length >= 2).sort((a,b)=>b.length-a.length);
-    const sampled = terms.length <= 32 ? terms : [
-      ...terms.filter(t=>identifiers.has(t)).slice(0,8),
-      ...terms.slice(0, 8),
-      ...Array.from({length:16}, (_,i)=>terms[8+Math.round((terms.length-9)*i/15)]),
-    ];
-    const discriminative = [...new Set(sampled)].flatMap(t=>[t, ...(aliases.get(t)??[])]);
-
-    // Honour explicit score thresholds and retain the original spelling
-    // aliases for identifier queries. Single terms need no proximity ranking.
-    const sparse = query.minScore === undefined && sampled.length >= 2 && !aliases.size
-      ? new SparseRecall(sampled) : undefined;
-    const pool = sparse ? Math.max(40,limit) : limit;
-
-    // Keyset pages bound working memory, not recall coverage. Rank the whole
-    // eligible match set rather than an arbitrary first 5000 SQL rows.
-    const conditions = discriminative.map(() => "content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'").join(' OR ');
-    const escapeLike = (text: string) => text.replace(/[\\%_]/g, c => '\\' + c);
-    const params = discriminative.flatMap(t => [`%${escapeLike(t)}%`, `%${escapeLike(t)}%`]);
-    const expression=this.textIndexReady?trigramExpression(discriminative):undefined;
-    const strongTerms=new Set(queryTokens.filter(t=>/^[a-z0-9_]{5,}$/.test(t) || /^[\u3400-\u9fff]{3}$/.test(t)));
-    const scored: { node: MemoryNode; score: number }[] = [];
-    const scope = this.seedScope(query);
-    const textFilter = expression ? 'AND n.rowid IN (SELECT rowid FROM memory_text WHERE memory_text MATCH ?)'
-      : conditions ? `AND (${conditions})` : '';
-    const sql = `SELECT n.rowid AS search_rowid, ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n
-      WHERE n.rowid > ? ${textFilter} AND ${scope.where} ORDER BY n.rowid LIMIT 256`;
-    const filters = [...(expression ? [expression] : params), ...scope.params];
-    const tokenWeight = (token:string) => token.length >= 3 ? 1 : token.length === 2 ? .8 : .2;
-    const maxScore = queryTokens.reduce((sum, token) => sum + tokenWeight(token), 0);
-    let cursor = 0;
-    for (;;) {
-      const allRows = await this.db.all<Array<NodeRow & {search_rowid:number}>>(sql, [cursor, ...filters]);
-      if (!allRows.length) break;
-      cursor = allRows.at(-1)!.search_rowid;
-      for (const row of allRows) {
-        const content = (row.content || '').toLowerCase();
-        const tags = (row.tags || '[]').toLowerCase();
-        const searchable = content + ' ' + tags;
-
-        let hitScore = 0, matchedWords = 0, identifier = false;
-        for (const token of queryTokens) {
-          if (searchable.includes(token) || aliases.get(token)?.some(form=>searchable.includes(form))) {
-            if (strongTerms.has(token)) matchedWords++;
-            if (identifiers.has(token) && token.length>=3) identifier=true;
-            // Longer tokens are more discriminative;
-            // unigrams (single CJK chars) are very common and add little signal
-            hitScore += tokenWeight(token);
-          }
-        }
-
-        if (hitScore > 0) {
-          const node = this.rowToNode(row);
-          if (!this.matchesNodeScope(node, query)) continue;
-
-          // Normalize score: hits / max possible
-          const normalizedScore = hitScore / maxScore;
-
-          // Boost by importance (1-10 → 0.9-1.1 multiplier)
-          const importanceBoost = 0.9 + (node.importance / 10) * 0.2;
-
-          // Length, punctuation and author role do not establish knowledge value.
-          // Rich procedures and useful open questions deserve the same entrances.
-          const score = normalizedScore * importanceBoost;
-          // A literal diagnostic code or multiple substantial terms can survive
-          // a verbose question. Keep their original rank below stronger hits,
-          // and never relax a caller-specified threshold.
-          const partial = query.minScore === undefined && (identifier || matchedWords >= 2);
-          const accepted = partial || score >= (query.minScore ?? this.DEFAULT_MIN_SCORE);
-          sparse?.add(node.id,searchable,accepted);
-          if (accepted) scored.push({ node, score });
-        }
-      }
-
-      // Keep only the best candidates between pages; no complete bodies are
-      // retained for discarded hits, regardless of the collection's size.
-      scored.sort((a, b) => b.score - a.score || a.node.id.localeCompare(b.node.id));
-      scored.splice(pool);
-    }
-    if (sparse) return sparse.rank(scored,limit,async ids=>{
-      const rows=await this.db!.all<NodeRow[]>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n
-        WHERE n.id IN (SELECT value FROM json_each(?)) AND ${scope.where}`,[JSON.stringify(ids),...scope.params]);
-      return rows.map(row=>this.rowToNode(row)).filter(node=>this.matchesNodeScope(node,query));
-    });
-    return scored.slice(0, limit);
-  }
-
-  /**
-   * Tokenize text for search: Chinese ngrams + English words.
-   * - CJK characters → bigrams + trigrams (sliding window)
-   * - Latin/numbers → split by whitespace/punctuation, keep tokens ≥ 2 chars
-   * - Single CJK chars also kept as unigrams for short queries
-   */
-  private tokenize(text: string): string[] {
-    const lower = text.toLowerCase();
-    const tokens: Set<string> = new Set();
-
-    // Extract CJK segments and generate ngrams
-    const cjkRegex = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+/g;
-    let match: RegExpExecArray | null;
-    while ((match = cjkRegex.exec(lower)) !== null) {
-      const segment = match[0];
-      // Unigrams (for single-char matching like "吃" "瓜")
-      for (const ch of segment) {
-        tokens.add(ch);
-      }
-      // Bigrams
-      for (let i = 0; i < segment.length - 1; i++) {
-        tokens.add(segment.slice(i, i + 2));
-      }
-      // Trigrams
-      for (let i = 0; i < segment.length - 2; i++) {
-        tokens.add(segment.slice(i, i + 3));
-      }
-    }
-
-    // Extract Latin/number tokens
-    const latinRegex = /[a-z0-9_]+/g;
-    while ((match = latinRegex.exec(lower)) !== null) {
-      if (match[0].length >= 2) {
-        tokens.add(match[0]);
-      }
-    }
-
-    return Array.from(tokens);
+    if (!this.db) throw new Error('Database not initialized');
+    return this.history.recallFeedbackSummary();
   }
 
   /**
@@ -5558,238 +3692,34 @@ export class GraphMemory {
   // Connections
   // ============================================
 
-  /**
-   * All connections of a node — BOTH outgoing and incoming edges.
-   * `direction` is from the queried node's perspective: 'out' = node → neighbor,
-   * 'in' = neighbor → node. Results sorted by edge weight desc.
-   */
   async getConnections(nodeId: string, context?: DomainReadContext): Promise<{ node: MemoryNode; edge: MemoryEdge; direction: 'out' | 'in' }[]> {
     if (!this.db) throw new Error('Database not initialized');
-    if (context) {
-      const target = await this.getNodeById(nodeId, { trackAccess: false, context });
-      if (!target) throw new Error(`node not found: ${nodeId}`);
-    }
-    // NOTE: edge columns are explicitly aliased — bare `e.*, n.*` would let
-    // n.id clobber e.id in the row object (duplicate column names).
-    const rows = await this.db.all<any>(
-      `SELECT e.id AS edge_id, e.from_id, e.to_id, e.label, e.weight, e.created_at AS edge_created_at, n.*, 'out' AS direction
-         FROM edges e JOIN nodes n ON e.to_id = n.id WHERE e.from_id = ?
-       UNION ALL
-       SELECT e.id AS edge_id, e.from_id, e.to_id, e.label, e.weight, e.created_at AS edge_created_at, n.*, 'in' AS direction
-         FROM edges e JOIN nodes n ON e.from_id = n.id WHERE e.to_id = ?`,
-      [nodeId, nodeId]
-    );
-    const readable = context ? resolveReadDomains(context) : null;
-    const mapped: { node: MemoryNode; edge: MemoryEdge; direction: 'out' | 'in' }[] = rows.map((r: any) => ({
-      node: this.rowToNode(r),
-      edge: {
-        id: r.edge_id,
-        fromId: r.from_id,
-        toId: r.to_id,
-        label: r.label,
-        weight: r.weight,
-        createdAt: r.edge_created_at,
-      },
-      direction: r.direction as 'out' | 'in',
-    }));
-    // M02.b: bounded entries never expose neighbors outside the readable set
-    // (associations are same-domain by construction; legacy dimension edges are not).
-    const filtered = readable ? mapped.filter(c => readable.some(d => sameDomain(d, c.node.domain))) : mapped;
-    filtered.sort((a, b) => b.edge.weight - a.edge.weight);
-    return filtered;
+    return this.views.getConnections(nodeId, context);
   }
 
-  /** Get all nodes and edges for graph visualization (excludes embeddings).
-   *  Optional layer filter keeps edges whose BOTH endpoints survive the filter —
-   *  otherwise L0 raw records drown the structured graph (43% of rpbot's nodes). */
-  /** Operator visualization uses the SAME semantic edges as ripple. Provenance
-   * is available separately/on demand and never masquerades as co-recall. */
   async getFullGraph(limit=200,layer?:MemoryLayer,options:{spaceId?:string;memoryType?:string;includeEvents?:boolean;context?:DomainReadContext;humanOnly?:boolean;associationsOnly?:boolean;keyword?:string;semanticLayout?:boolean}={}) {
-    const where=["n.superseded_by IS NULL","EXISTS(SELECT 1 FROM memory_memberships m WHERE m.memory_id=n.id AND m.active=1"+(options.spaceId?' AND m.space_id=?':'')+(options.memoryType?' AND m.memory_type=?':'')+")"];
-    const args:unknown[]=[...(options.spaceId?[options.spaceId]:[]),...(options.memoryType?[options.memoryType]:[])];
-    if (options.humanOnly) where.push(GraphMemory.HUMAN_OWNED_NODE_SQL);
-    if(options.context) {
-      const domains=resolveReadDomains(options.context);
-      where.push(domains.length ? '('+domains.map(()=>'(n.domain_kind=? AND n.domain_id=?)').join(' OR ')+')' : '0');
-      where.push("(n.domain_kind!='session' OR EXISTS(SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused')))");
-      args.push(...domains.flatMap(d=>[d.kind,d.id]));
-    }
-    if(!options.includeEvents)where.push("n.dimension!='event' AND n.layer!='L0'");
-    if(layer){where.push('n.layer=?');args.push(layer);}
-    // Keyword browsing is read-only. Never emit agent recall events for
-    // operator searches. Match literal terms, including "%" and "_".
-    const terms = options.keyword?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [];
-    if (terms.length > 12 || (options.keyword?.length ?? 0) > 256)
-      throw new MindPondError('invalid_input','搜索最多支持 12 个关键词，共 256 个字符。');
-    const match = terms.map(()=> " AND instr(lower(n.content || ' ' || COALESCE(n.tags,'')),?)>0").join('');
-    let rows=await this.db!.all<any[]>(`SELECT ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n WHERE ${where.join(' AND ')}${match} ORDER BY n.created_at DESC,n.id LIMIT ?`,[...args,...terms,limit]);
-    const matchIds = terms.length ? rows.map(row=>row.id as string) : undefined;
-    const activeEvidence = `(NOT EXISTS(SELECT 1 FROM association_evidence e WHERE e.association_id=a.id)
-      OR EXISTS(SELECT 1 FROM association_evidence e WHERE e.association_id=a.id AND COALESCE(json_extract(e.payload,'$.review.decision'),'')!='retire'))`;
-    if (matchIds?.length && rows.length < limit) {
-      // Fill only unused slots with direct, in-scope neighbors. Re-apply
-      // every node and edge predicate, even for the all-owners view.
-      const adjacent = await this.db!.all<any[]>(`
-        WITH hits(id) AS (SELECT value FROM json_each(?))
-        SELECT ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n
-        JOIN memory_memberships t ON t.memory_id=n.id
-        JOIN memory_associations a ON a.member_a_id=t.id OR a.member_b_id=t.id
-        JOIN memory_memberships m ON m.id=CASE WHEN a.member_a_id=t.id THEN a.member_b_id ELSE a.member_a_id END
-        JOIN nodes other ON other.id=m.memory_id AND n.domain_kind=other.domain_kind AND n.domain_id=other.domain_id
-        WHERE m.memory_id IN hits AND n.id NOT IN hits AND m.active=1 AND t.active=1
-          AND ${where.join(' AND ')} AND ${activeEvidence}
-          ${options.spaceId?' AND a.space_id=?':''} ${options.memoryType?' AND a.memory_type=?':''}
-        GROUP BY n.id ORDER BY MAX(a.weight) DESC,n.id LIMIT ?`,
-        [JSON.stringify(matchIds),...args,...(options.spaceId?[options.spaceId]:[]),...(options.memoryType?[options.memoryType]:[]),limit-rows.length]);
-      rows.push(...adjacent);
-    }
-    // A recent-only slice can erase an entire rare dimension from the graph.
-    // Reserve one readable representative of every identity present in scope;
-    // a multi-dimension memory counts for each identity it actually carries.
-    if(!matchIds && limit>=1) {
-      const hasDimension=(row:any,dimension:string)=>{
-        const parsed=safeParse(row.dimensions,[]);
-        return Array.isArray(parsed)&&parsed.length?parsed.includes(dimension):row.dimension===dimension;
-      };
-      const reserved=new Map<string,any>();
-      for(const {id:dimension} of (await this.getDimensionConfiguration()).definitions) {
-        let representative=rows.find(row=>hasDimension(row,dimension));
-        if(!representative) representative=await this.db!.get<any>(
-          `SELECT ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n WHERE ${where.join(' AND ')}
-           AND ((COALESCE(json_array_length(n.dimensions),0)=0 AND n.dimension=?) OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(n.dimensions) THEN n.dimensions ELSE '[]' END) d WHERE d.value=?))
-           ORDER BY n.created_at DESC LIMIT 1`,[...args,dimension,dimension]);
-        if(representative)reserved.set(representative.id,representative);
-      }
-      if(reserved.size) rows=[...reserved.values(),...rows.filter(row=>!reserved.has(row.id))]
-        .slice(0,limit).sort((a,b)=>b.created_at-a.created_at);
-    }
-    const ids=JSON.stringify(rows.map(r=>r.id));
-    const edges=await this.db!.all<any[]>(`SELECT a.*,m.memory_id from_id,t.memory_id to_id FROM memory_associations a
-      JOIN memory_memberships m ON m.id=a.member_a_id JOIN memory_memberships t ON t.id=a.member_b_id
-      JOIN nodes ax ON ax.id=m.memory_id JOIN nodes bx ON bx.id=t.memory_id
-      WHERE ax.domain_kind=bx.domain_kind AND ax.domain_id=bx.domain_id AND m.active=1 AND t.active=1 AND m.memory_id IN (SELECT value FROM json_each(?)) AND t.memory_id IN (SELECT value FROM json_each(?))
-      ${options.spaceId?' AND a.space_id=?':''} ${options.memoryType?' AND a.memory_type=?':''}
-      AND ${activeEvidence}
-      ORDER BY a.weight DESC LIMIT ?`,[ids,ids,...(options.spaceId?[options.spaceId]:[]),...(options.memoryType?[options.memoryType]:[]),limit*4]);
-    const references=options.associationsOnly ? [] : await this.db!.all<any[]>(`SELECT r.*,m.memory_id from_id,t.memory_id to_id,m.space_id FROM memory_team_references r
-      JOIN memory_memberships m ON m.id=r.source_member_id JOIN memory_memberships t ON t.id=r.target_member_id
-      WHERE m.active=1 AND t.active=1 AND m.memory_id IN (SELECT value FROM json_each(?)) AND t.memory_id IN (SELECT value FROM json_each(?))
-      ${options.spaceId?' AND m.space_id=?':''} ${options.memoryType?' AND m.memory_type=?':''} LIMIT ?`,[ids,ids,...(options.spaceId?[options.spaceId]:[]),...(options.memoryType?[options.memoryType]:[]),limit]);
-    const nodes=rows.map(r=>this.rowToNode(r));
-    const similarity=options.semanticLayout ? await this.profileRetrieval.layoutHints(nodes).catch(error=>{
-      logger.debug('Layout vectors unavailable',getErrorMessage(error));
-      return undefined;
-    }) : undefined;
-    return {nodes,...(similarity?{similarity}:{}),edges:[...edges.map(r=>({...this.rowToEdge({...r,label:r.memory_type}),kind:'semantic' as const,spaceId:r.space_id})),...references.map(r=>({...this.rowToEdge({...r,label:'team-reference'}),kind:'semantic' as const,directed:true,spaceId:r.space_id}))],
-      edgeSource:'memory_associations',...(matchIds ? {matchIds} : {}),window:{limit,returned:rows.length,neighborsOnDemand:true}};
+    if (!this.db) throw new Error('Database not initialized');
+    return this.views.getFullGraph(limit, layer, options);
   }
 
   async graphNeighborhood(nodeId:string,context?:DomainReadContext,limit=60,scope:{spaceId?:string;memoryType?:string;associationsOnly?:boolean}={}) {
-    const own=await this.getNodeById(nodeId,{trackAccess:false,context});if(!own)throw new MindPondError('not_found','Memory not found');
-    const neighbors=new Map<string,MemoryNode>([[own.id,own]]);const edges:MemoryEdge[]=[];
-    const associations=own.kind==='event'?[]:await this.listAssociations(nodeId,{context});
-    let total=0;
-    for(const a of associations) {
-      if(a.evidenceStatus==='retired' || (scope.spaceId && a.spaceId!==scope.spaceId) || (scope.memoryType && a.memoryType!==scope.memoryType))continue;
-      const id=a.memoryA?.id===nodeId?a.memoryB?.id:a.memoryA?.id;if(!id)continue;
-      const node=await this.getNodeById(id,{trackAccess:false});if(!node)continue;
-      if(context && !await this.isNodeReadable(node,{...context,includeEvents:true,includeL0:true},false))continue;
-      total++;if(neighbors.size>limit)continue;
-      neighbors.set(id,node);edges.push({id:a.id,fromId:nodeId,toId:id,label:a.memoryType,weight:a.weight,createdAt:a.createdAt,kind:'semantic'});
-    }
-    const references=scope.associationsOnly ? [] : await this.db!.all<any[]>(`SELECT r.*,t.memory_id FROM memory_team_references r JOIN memory_memberships m ON m.id=r.source_member_id JOIN memory_memberships t ON t.id=r.target_member_id WHERE m.memory_id=? AND m.active=1 AND t.active=1 ${scope.spaceId?' AND m.space_id=?':''} ${scope.memoryType?' AND m.memory_type=?':''}`,[nodeId,...(scope.spaceId?[scope.spaceId]:[]),...(scope.memoryType?[scope.memoryType]:[])]);
-    for(const reference of references) {
-      const node=await this.getNodeById(reference.memory_id,{trackAccess:false});if(!node)continue;
-      if(context && !await this.isNodeReadable(node,{...context,includeEvents:true,includeL0:true},false))continue;
-      total++;if(neighbors.size>limit)continue;
-      neighbors.set(node.id,node);edges.push({id:reference.id,fromId:nodeId,toId:node.id,label:'team-reference',kind:'semantic',directed:true,weight:reference.weight,createdAt:reference.created_at});
-    }
-    for(const c of await this.getConnections(nodeId,context)) {
-      if(!['derived_from','distills','aggregates'].includes(c.edge.label))continue;
-      total++;if(neighbors.size>limit)continue;
-      neighbors.set(c.node.id,c.node);edges.push({...c.edge,kind:'provenance'});
-    }
-    return {nodes:[...neighbors.values()].map(({embedding,...n})=>n),edges,total,truncated:total>edges.length};
+    if (!this.db) throw new Error('Database not initialized');
+    return this.views.graphNeighborhood(nodeId, context, limit, scope);
   }
 
-  /** Explicit evidence traversal; not called by ordinary ripple. */
   async traceMemory(nodeId:string,context?:DomainReadContext,maxDepth=3,limit=50) {
-    const first=await this.getNodeById(nodeId,{trackAccess:false,context});if(!first)throw new Error('Memory not found');
-    const nodes=new Map<string,MemoryNode>([[nodeId,first]]),edges:MemoryEdge[]=[];
-    const queue=[{id:nodeId,depth:0}];let truncated=false;
-    while(queue.length) {
-      const current=queue.shift()!;
-      const links=(await this.getConnections(current.id,context)).filter(c=>c.direction==='out' && ['derived_from','distills','aggregates'].includes(c.edge.label));
-      if(current.depth>=maxDepth){if(links.length)truncated=true;continue;}
-      for(const link of links) {
-        if(!nodes.has(link.node.id)) {
-          if(nodes.size>=limit){truncated=true;continue;}
-          nodes.set(link.node.id,link.node);queue.push({id:link.node.id,depth:current.depth+1});
-        }
-        edges.push({...link.edge,kind:'provenance'});
-      }
-    }
-    return {nodes:[...nodes.values()].map(({embedding,...n})=>n),edges,truncated};
+    if (!this.db) throw new Error('Database not initialized');
+    return this.views.traceMemory(nodeId, context, maxDepth, limit);
   }
 
-  /** Historical edge view for diagnostics; not the knowledge/ripple graph. */
   async getLegacyGraph(limit = 200, layer?: MemoryLayer): Promise<{ nodes: MemoryNode[]; edges: MemoryEdge[] }> {
     if (!this.db) throw new Error('Database not initialized');
-    const layerSql = layer ? `WHERE layer = ?` : ``;
-    const nodeRows = await this.db.all<any>(
-      `SELECT ${NODE_COLUMNS_NO_EMBEDDING} FROM nodes ${layerSql} ORDER BY created_at DESC LIMIT ?`,
-      layer ? [layer, limit] : [limit]
-    );
-    if (nodeRows.length === 0) return { nodes: [], edges: [] };
-    // 知识网络补全（2026-09-18）：窗口=最新 N 节点，但新知识节点的知识-知识边多连向窗外老知识，
-    // 边查询要求两端都在窗口内 → 全被裁掉，画布 0 边。把窗外知识对端拉进窗口（上限 limit/3）。
-    const ids = nodeRows.map((r: any) => r.id);
-    const ph = ids.map(() => '?').join(',');
-    const partnerRows = await this.db.all<any>(
-      `SELECT DISTINCT ${NODE_COLUMNS_NO_EMBEDDING_N}
-       FROM nodes n
-       WHERE n.id IN (
-         SELECT CASE WHEN e.from_id IN (${ph}) THEN e.to_id ELSE e.from_id END
-         FROM edges e WHERE e.from_id IN (${ph}) OR e.to_id IN (${ph})
-       )
-       AND n.id NOT IN (${ph})
-       AND n.dimension != 'event' AND COALESCE(n.layer, 'L1') != 'L0'
-       ORDER BY n.created_at DESC LIMIT ?`,
-      [...ids, ...ids, ...ids, ...ids, Math.floor(limit / 3)]
-    );
-    const allRows = [...nodeRows, ...partnerRows];
-    const allIds = allRows.map((r: any) => r.id);
-    const ph2 = allIds.map(() => '?').join(',');
-    const edgeRows = await this.db.all<any>(
-      `SELECT id, from_id, to_id, label, weight, created_at FROM edges
-       WHERE from_id IN (${ph2}) AND to_id IN (${ph2})
-       ORDER BY created_at DESC LIMIT ?`,
-      [...allIds, ...allIds, limit * 2]
-    );
-    return {
-      nodes: allRows.map((r: any) => this.rowToNode(r)),
-      edges: edgeRows.map((r: any) => this.rowToEdge(r)),
-    };
+    return this.views.getLegacyGraph(limit, layer);
   }
 
-  async getStats(context?:DomainReadContext): Promise<{ total: number; byDimension: Record<Dimension, number>; byLayer: Record<string, number>; bySession: Record<string, number> }> {
+  async getStats(context?:DomainReadContext, {activeOnly = false, humanOnly = false}: {activeOnly?: boolean; humanOnly?: boolean} = {}): Promise<{ total: number; byDimension: Record<Dimension, number>; byLayer: Record<string, number>; bySession: Record<string, number> }> {
     if (!this.db) throw new Error('Database not initialized');
-    const domains=context?resolveReadDomains(context):undefined;
-    const where=domains?' WHERE ('+domains.map(()=>'(n.domain_kind=? AND n.domain_id=?)').join(' OR ')+") AND (n.domain_kind!='session' OR EXISTS(SELECT 1 FROM memory_domains d WHERE d.kind='session' AND d.id=n.domain_id AND d.status IN ('active','paused')))":'';
-    const parameters=domains?.flatMap(d=>[d.kind,d.id])??[];
-    const total = await this.db.get<{ c: number }>(`SELECT COUNT(*) as c FROM nodes n${where}`,parameters);
-    const dims = await this.db.all<any>(`SELECT j.value AS dimension, COUNT(*) AS c FROM nodes n, json_each(CASE WHEN n.dimensions IS NULL OR n.dimension='event' THEN json_array(n.dimension) ELSE n.dimensions END) j${where} GROUP BY j.value`,parameters);
-    const layers = await this.db.all<any>(`SELECT layer, COUNT(*) as c FROM nodes n${where} GROUP BY layer`,parameters);
-    const byDim: Record<string, number> = {};
-    for (const d of dims) byDim[d.dimension] = d.c;
-    const byLayer: Record<string, number> = {};
-    for (const l of layers) byLayer[l.layer || 'L1'] = l.c;
-    return {
-      total: total?.c || 0,
-      byDimension: byDim as Record<Dimension, number>,
-      byLayer,
-      bySession: {},
-    };
+    return this.views.getStats(context, {activeOnly, humanOnly});
   }
 
   async pondIdentity(): Promise<string> {
@@ -5797,28 +3727,9 @@ export class GraphMemory {
   }
 
   /** Receipts contain only offsets. Resolve against the same authorized version. */
-  async recallExcerpts(recallId:string,authorized:ReadonlyMap<string,MemoryNode>){
-    const row=await this.db!.get<{result_ids:string}>('SELECT result_ids FROM memory_recalls WHERE id=?',[recallId]);
-    if(!row)throw new MindPondError('not_found','Recall unavailable. Repeat the search or omit recallId.');
-    const seen=new Map<string,string[]>();
-    for(const entry of JSON.parse(row.result_ids) as Array<{id:string;contentHash:string;shown?:[number,number][]}>){
-      if(!entry.shown?.length)continue;
-      const node=authorized.get(entry.id);
-      if(node&&digest(node.content)===entry.contentHash)
-        seen.set(entry.id,entry.shown.filter(([p])=>p>=0).map(([p,n])=>node.content.slice(p,p+n)));
-    }
-    return seen;
-  }
-
-  private async authorizeRecall(recallId:string, context?:DomainReadContext): Promise<void> {
-    if(!context)return;
-    const row=await this.db!.get<{result_ids:string}>('SELECT result_ids FROM memory_recalls WHERE id=?',[recallId]);
-    if(!row)throw new MindPondError('scope_denied','Recall unavailable in current scope');
-    for(const entry of JSON.parse(row.result_ids) as Array<{id:string}>) {
-      const node=await this.getNodeById(entry.id,{trackAccess:false});
-      if(!node)throw new MindPondError('scope_denied','Recall target no longer available in current scope');
-      await this.assertNodeInReadableDomains(node,context);
-    }
+  async recallExcerpts(recallId:string,authorized:ReadonlyMap<string,MemoryNode>) {
+    if (!this.db) throw new Error('Database not initialized');
+    return this.history.recallExcerpts(recallId, authorized);
   }
 
   async close(): Promise<void> {
@@ -5842,56 +3753,34 @@ export class GraphMemory {
     return this.closePromise;
   }
 
-  // ============================================
-  // Internal
-  // ============================================
-
-  /**
-   * Row → MemoryNode.
-   * `includeEmbedding` decodes the 768-dim BLOB into a JS array — only used
-   * by single-node reads (getNodeById). Search/BFS rows don't even SELECT
-   * the embedding column, so the vector stays [] on those paths.
-   */
-  private rowToNode(row: NodeRow, includeEmbedding = false): MemoryNode {
-    const dimensions:KnowledgeDimension[]=row.dimensions ? safeParse(row.dimensions,[]) : normalizeDimensions(undefined,row.dimension);
-    return {
-      dimensions,kind:row.dimension==='event'?'event':'knowledge',
-      id: row.id,
-      dimension: (row.dimension==='event' ? 'event' : row.primary_dimension&&dimensions.includes(row.primary_dimension)?row.primary_dimension: dimensions.includes(row.dimension as KnowledgeDimension) ? row.dimension : dimensions[0] ?? row.dimension) as Dimension,
-      layer: (row.layer || 'L1') as MemoryLayer,
-      content: row.content || '',
-      embedding: includeEmbedding && row.embedding
-        ? this.bufferToVector(row.embedding)
-        : [],
-      importance: row.importance ?? 5,
-      tags: safeParse(row.tags, []),
-      verified: row.verified === 1,
-      source: row.source || undefined,
-      domain: storedDomain(row),
-      sessionId: row.session_id || undefined,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      accessCount: row.access_count ?? 0,
-      supersededBy: row.superseded_by ?? undefined,
-      ...(row.superseded_by===row.id?{quarantined:true}:{}),
-    };
+  /** Rebind after each open. All modules share this instance's coordinated
+   * connection, authorization checks and write queue. */
+  private bindGraphReaders(db: Database) {
+    const graph = this;
+    const getNodeById = this.getNodeById.bind(this);
+    const assertNodeInReadableDomains = this.assertNodeInReadableDomains.bind(this);
+    this.retrieval = new GraphRetrieval(db, {
+      getNodeById, getMemberships: this.getMemberships.bind(this),
+      associationEvidence: this.associationEvidence.bind(this),
+      clock: this.clock, refreshIndexIfStale: () => this.refreshIndexIfStale(),
+      anchors: this.anchors, semanticIndex: this.semanticIndex,
+      profileRetrieval: this.profileRetrieval, growth: this.growth,
+      get vectorIndex() { return graph.vectorIndex; },
+      get zhVectorIndex() { return graph.zhVectorIndex; },
+      get indexGeneration() { return graph.indexGeneration; },
+      get textIndexReady() { return graph.textIndexReady; },
+    });
+    this.history = new RecallHistory(db, {
+      getNodeById, assertNodeInReadableDomains,
+      logAction: entry => this.logAction(entry), growthWrite: work => this.growthWrite(work),
+    });
+    this.views = new GraphViews(db, {
+      getNodeById, assertNodeInReadableDomains, profileRetrieval: this.profileRetrieval,
+      isNodeReadable: this.retrieval.isNodeReadable.bind(this.retrieval),
+      getDimensionConfiguration: () => this.getDimensionConfiguration(),
+      listAssociations: this.listAssociations.bind(this),
+    });
   }
-
-  private rowToEdge(row: any): MemoryEdge {
-    return {
-      id: row.id,
-      fromId: row.from_id,
-      toId: row.to_id,
-      label: row.label,
-      weight: row.weight,
-      createdAt: row.created_at,
-    };
-  }
-}
-
-function safeParse(str: string | null, fallback: any): any {
-  if (!str) return fallback;
-  try { return JSON.parse(str); } catch { return fallback; }
 }
 
 // Singleton

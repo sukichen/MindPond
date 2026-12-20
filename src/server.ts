@@ -90,7 +90,6 @@ import 'dotenv/config';
 import express from 'express';
 import { z } from 'zod';
 import path from 'path';
-import { createRequire } from 'node:module';
 import { defaultDatabasePath } from './core/runtime-paths.js';
 import { fileURLToPath } from 'url';
 import { timingSafeEqual } from 'node:crypto';
@@ -134,7 +133,6 @@ const ANONYMOUS_CONTEXT: TrustedCallContext = { v: 1, principal: 'anonymous', do
 const CORS_ORIGINS = new Set((process.env.MEMORY_CORS_ORIGINS ?? '').split(',').map(value => value.trim()).filter(Boolean));
 
 const WEB_DIR = path.resolve(__dirname, '..', 'web');
-const VIS_UMD = createRequire(import.meta.url).resolve('vis-network/standalone/umd/vis-network.min.js');
 
 const graphMemory = new GraphMemory();
 // The optional curator never runs in the ingestion or consolidation pipeline.
@@ -191,7 +189,6 @@ app.get('/collaboration', (_req, res) => res.sendFile(path.join(WEB_DIR, 'collab
 app.get('/collaboration/guide', (_req, res) => res.sendFile(path.join(WEB_DIR, 'office-guide.html')));
 app.get('/assets/marked.js', (_req,res)=>res.sendFile(fileURLToPath(new URL('./marked.umd.js',import.meta.resolve('marked')))));
 app.use('/assets', express.static(WEB_DIR));
-app.get('/vendor/vis-network.min.js', (_req, res) => res.type('application/javascript').sendFile(VIS_UMD));
 app.get('/licenses/third-party.txt', (_req, res) =>
   res.type('text/plain').sendFile(path.resolve(__dirname, '..', 'licenses', 'dependencies.txt')));
 
@@ -266,7 +263,8 @@ function failErr(res: express.Response, err: unknown, fallbackStatus = 500) {
 }
 
 // ---- routes ----
-app.get('/health', (_req, res) => ok(res, { service: 'mindpond', version:releaseInfo().version, port: PORT, mode: modelInfo()?'service (optional curation)':'service (no LLM inside)' }));
+const {version,buildId}=releaseInfo();
+app.get('/health', (_req, res) => ok(res, { service: 'mindpond', version, buildId, port: PORT, mode: modelInfo()?'service (optional curation)':'service (no LLM inside)' }));
 const humanOperator={v:1 as const,operator:true,principal:'human',issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 async function humanOwnerFilter(req:express.Request,src:Record<string,any>){
   if(!src.ownerRoleId&&!src.ownerOfficeId)return undefined;
@@ -327,9 +325,12 @@ app.get('/ready',async(_req,res)=>{
   }catch{res.status(503).json({ready:false,reason:'database_unavailable'});}
 });
 
-app.get('/api/memory/stats', async (_req, res) => {
+app.get('/api/memory/stats', async (req, res) => {
   try {
-    const stats = await graphMemory.getStats();
+    const { context, humanOnly } = await catalogOwnerScope(req);
+    const stats = await graphMemory.getStats(context ?? callerContext(req), {
+      activeOnly: req.query.activeOnly === 'true', humanOnly,
+    });
     ok(res, { stats });
   } catch (err) {
     failErr(res, err);
@@ -634,8 +635,9 @@ app.get('/api/memory/list', async (req, res) => {
       if (ctx === null) return;
       if (ctx !== 'operator') { sessionId = ctx.sessionId; domains = ctx.domains; }
     }
-    const ownerContext=await humanOwnerFilter(req,req.query);
+    const { context: ownerContext, humanOnly } = await catalogOwnerScope(req);
     const { nodes, total } = await graphMemory.listNodes({
+      humanOnly,
       layer: typeof req.query.layer === 'string' ? req.query.layer as never : undefined,
       dimension: typeof req.query.dimension === 'string' ? req.query.dimension as never : undefined,
       sessionId,
@@ -647,6 +649,18 @@ app.get('/api/memory/list', async (req, res) => {
       limit: Number(req.query.limit) || 50,
       offset: Number(req.query.offset) || 0,
     });
+    // A bounded display excerpt for the home page. The same owner filters
+    // and authorization apply. Search, full reads and stored bodies are unchanged.
+    if (req.query.projection === 'preview') {
+      ok(res, {
+        total,
+        nodes: await Promise.all(nodes.map(async n => ({
+          id: n.id, dimension: n.dimension, createdAt: n.createdAt,
+          excerpt: n.content.slice(0, 620), owner: await graphMemory.memoryOwners.owner(n),
+        }))),
+      });
+      return;
+    }
     ok(res, {
       total,
       nodes: await Promise.all(nodes.map(async n => ({
@@ -662,8 +676,10 @@ app.get('/api/memory/list', async (req, res) => {
   }
 });
 
-async function graphOwnerScope(req: express.Request) {
+async function catalogOwnerScope(req: express.Request) {
   const { ownerRoleId, ownerOfficeId, ownerUser } = req.query;
+  if (ownerUser !== undefined && CONTEXT_SECRET && !req.trusted?.operator)
+    throw new MindPondError('scope_denied','Owner selection requires human management access');
   if (ownerUser !== undefined && (ownerUser !== 'true' || ownerRoleId || ownerOfficeId))
     throw new MindPondError('invalid_input', 'Select one memory owner');
   return { context: await humanOwnerFilter(req, req.query), humanOnly: ownerUser === 'true' };
@@ -676,7 +692,7 @@ async function graphView(req:express.Request, res:express.Response) {
     const layerQ = typeof req.query.layer === 'string' ? req.query.layer : '';
     const layer = ['L0', 'L1', 'L2', 'L3'].includes(layerQ) ? layerQ as 'L0' | 'L1' | 'L2' | 'L3' : undefined;
     const graph = await graphMemory.getFullGraph(limit, layer, {
-      ...await graphOwnerScope(req), associationsOnly: true,
+      ...await catalogOwnerScope(req), associationsOnly: true,
       semanticLayout: req.query.layout==='semantic',
       keyword: req.method==='POST' ? z.string().trim().min(1).max(256).parse(req.body?.keyword) : undefined,
       spaceId: typeof req.query.spaceId === 'string' ? req.query.spaceId : undefined,
@@ -830,7 +846,7 @@ app.post('/api/weave/commit', async (req, res) => {
   }
 });
 
-// ---- Phase 1/2: edge review (host LLM re-rates a rotating batch) — operator pipeline ----
+// Operator inspection only. Context-free score submissions are deferred.
 app.get('/api/edges/review/batch', async (_req, res) => {
   if (!requireOperator(_req, res)) return;
   try {
@@ -908,7 +924,7 @@ app.get('/api/memory/spaces', async (req, res) => {
   try {
     if (req.query.ownerRoleId || req.query.ownerOfficeId || req.query.ownerUser !== undefined) {
       if (!requireOperator(req, res)) return;
-      const { context, humanOnly } = await graphOwnerScope(req);
+      const { context, humanOnly } = await catalogOwnerScope(req);
       ok(res, { spaces: await graphMemory.listSpaces(context, humanOnly) });
     } else {
       ok(res, { spaces: await graphMemory.listSpaces(callerContext(req, req.query)) });

@@ -461,7 +461,7 @@ export class OfficeStore {
     const characterSeats = a.roleId ? new Set((await this.db.all<Row[]>('SELECT seat_id FROM role_seats WHERE role_id=?',[a.roleId])).map(s=>s.seat_id)) : null;
     return rows.filter(
       (s) =>
-        (!characterSeats || characterSeats.has(s.id)) &&
+        (!characterSeats || (characterSeats.has(s.id)&&!['completed','cancelled'].includes(s.office_state))) &&
         (!a.assignmentIds || a.assignmentIds.includes(s.id)) &&
         !projects.some(
           (p) =>

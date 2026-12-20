@@ -19,12 +19,13 @@
   };
   const isEvent = n => n.dimension === 'event' || n.layer === 'L0';
   const identities = n => [...new Set((Array.isArray(n.dimensions) && n.dimensions.length ? n.dimensions : [n.dimension || 'fact']).filter(d => typeof d==='string' && d !== 'event').map(d=>{dimensionColor(d);return d;}))];
+  const layoutSpacing=count=>Math.min(180,Math.sqrt(1280000/Math.max(1,count)));
   // Start new components in free space. Grow each branch from its actual
   // parent, then settle the edges and resolve collisions in a spatial grid.
   function layout(nodes, edges, adjacency, old, similar=new Map()) {
     const points=new Map();
     const ordered=[...nodes].sort((a,b)=>(adjacency.get(b.id)?.length||0)-(adjacency.get(a.id)?.length||0)||a.id.localeCompare(b.id));
-    const spacing=Math.min(180, Math.sqrt(1280000/Math.max(1,nodes.length)));
+    const spacing=layoutSpacing(nodes.length);
     const restLength=edge=>spacing*(3.8-1.7*(edge.weight??.5));
     const seed=id=>({
       x:(unit(id,2)+.42*unit(id,3)+.28*unit(id,4)-.85)*1590,
@@ -227,7 +228,8 @@
       }`;
     const fragment = `#version 300 es
       precision mediump float; in vec4 vColor; out vec4 outColor;
-      void main() { outColor = vColor; }`;
+      uniform float uOpacity;
+      void main() { outColor = vec4(vColor.rgb,vColor.a*uOpacity); }`;
     const p = gl.createProgram();
     gl.attachShader(p, compile(gl, gl.VERTEX_SHADER, vertex));
     gl.attachShader(p, compile(gl, gl.FRAGMENT_SHADER, fragment)); gl.linkProgram(p);
@@ -248,7 +250,7 @@
     constructor(host, mode = 'auto') {
       this.host = host; this.nodes = []; this.edges = []; this.positions = new Map(); this.adjacency = new Map();
       this.listeners = new Map(); this.selected = null; this.hovered = null; this.zoom = 1; this.offset = { x: 0, y: 0 };
-      this.flashes = []; this.frame = 0; this.drag = null; this.lastClick = 0; this.dirtyBase = true;
+      this.flashes = []; this.frame = 0; this.lastClick = 0; this.dirtyBase = true;
       this.focus = null; this.hoverFocus = null; this.focusStartedAt = 0;
       this.edgeData=new Float32Array();this.nodeData=new Float32Array();this.glowData=new Float32Array();this.overviewEdges=[];this.nodeById=new Map();
       this.canvas = document.createElement('canvas'); this.canvas.className = 'graph-stage-canvas';
@@ -276,36 +278,70 @@
           position: gl.getAttribLocation(this.p, 'aPosition'), color: gl.getAttribLocation(this.p, 'aColor'), local: gl.getAttribLocation(this.p, 'aLocal'),
           resolution: gl.getUniformLocation(this.p, 'uResolution'), offset: gl.getUniformLocation(this.p, 'uOffset'), zoom: gl.getUniformLocation(this.p, 'uZoom'),
           dpr: gl.getUniformLocation(this.p, 'uDpr'), nodeScale: gl.getUniformLocation(this.p, 'uNodeScale'),
+          opacity: gl.getUniformLocation(this.p, 'uOpacity'),
         };
         gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       }
       this.effect = document.createElement('canvas'); this.effect.className = 'graph-effect-canvas'; this.host.append(this.effect);
       this.effectCtx = this.effect.getContext('2d');
       this.bind();
-      this.resizeObserver = new ResizeObserver(() => { this.resize(); if (this.nodes.length) this.fit(); else this.requestDraw(); }); this.resizeObserver.observe(host);
+      this.resizeObserver = new ResizeObserver(() => {
+        const {width, height} = this;
+        if (width === this.host.clientWidth && height === this.host.clientHeight &&
+            this.dpr === Math.min(window.devicePixelRatio || 1, 2)) return;
+        this.resize();
+        if (this.manualView) this.panBy((this.width - width) / 2, (this.height - height) / 2);
+        else if (this.nodes.length) this.fit();
+        // Resizing clears all three canvases. Paint before showing a blank frame.
+        cancelAnimationFrame(this.frame);
+        this.frame = 0;
+        this.draw(performance.now());
+      });
+      this.resizeObserver.observe(host);
       this.resize();
     }
     on(name, fn) { const list = this.listeners.get(name) || []; list.push(fn); this.listeners.set(name, list); }
     emit(name, value) { for (const fn of this.listeners.get(name) || []) fn(value); }
     bind() {
-      this.canvas.addEventListener('pointerdown', e => { this.drag = { x: e.clientX, y: e.clientY, ox: this.offset.x, oy: this.offset.y, moved: false }; this.canvas.setPointerCapture(e.pointerId); });
+      const pointers = new Map();
+      const point = e => ({ x:e.offsetX, y:e.offsetY });
+      let moved = false;
+      this.canvas.addEventListener('pointerdown', e => {
+        if (e.button !== 0 || pointers.size >= 2) return;
+        moved = pointers.size > 0;
+        pointers.set(e.pointerId, point(e));
+        this.canvas.setPointerCapture(e.pointerId);
+      });
       this.canvas.addEventListener('pointermove', e => {
-        if (this.drag) {
-          const dx = e.clientX - this.drag.x, dy = e.clientY - this.drag.y;
-          if (Math.abs(dx) + Math.abs(dy) > 3) this.drag.moved = true;
-          if (this.drag.moved) { this.offset = { x: this.drag.ox + dx, y: this.drag.oy + dy }; this.dirtyBase=true; this.requestDraw(); }
-        } else {
+        const from = pointers.get(e.pointerId);
+        if (!from) {
+          if (pointers.size || e.pointerType === 'touch') return;
           const id = this.pick(e.offsetX, e.offsetY);
           if (id !== this.hovered) { this.hovered = id; this.hoverFocus = id ? computeWeightedRipple(this.adjacency, id, { maxDepth: 1, maxNodes: 20 }) : null; this.canvas.style.cursor = id ? 'pointer' : 'grab'; this.emit('hover', { nodeId: id }); this.requestDraw(); }
+          return;
         }
+        const to = point(e);
+        if (!moved && Math.hypot(to.x - from.x, to.y - from.y) <= 4) return;
+        moved = true;
+        if (pointers.size === 2) {
+          // Keep the point under the two-finger midpoint stable even while panning.
+          const anchor = [...pointers.values()].find(p => p !== from);
+          const distance = p => Math.max(1, Math.hypot(p.x - anchor.x, p.y - anchor.y));
+          this.zoomBy(distance(to) / distance(from), (anchor.x + from.x) / 2, (anchor.y + from.y) / 2);
+          this.panBy((to.x - from.x) / 2, (to.y - from.y) / 2);
+        } else {
+          this.panBy(to.x - from.x, to.y - from.y);
+        }
+        pointers.set(e.pointerId, to);
       });
-      this.canvas.addEventListener('pointercancel',()=>{this.drag=null;});
+      const release = e => pointers.delete(e.pointerId);
+      this.canvas.addEventListener('pointercancel', release);
+      this.canvas.addEventListener('lostpointercapture', release);
       this.canvas.addEventListener('pointerleave',()=>{
         this.hovered=null;this.hoverFocus=null;this.emit('hover',{nodeId:null});this.requestDraw();
       });
       this.canvas.addEventListener('pointerup', e => {
-        const moved = this.drag?.moved; this.drag = null;
-        if (moved) return;
+        if (!release(e) || moved) return;
         const id = this.pick(e.offsetX, e.offsetY);
         const double = id && id === this.selected && performance.now() - this.lastClick < 320;
         this.lastClick = performance.now();
@@ -314,10 +350,8 @@
         this.emit(double ? 'doubleClick' : 'click', { nodes: id ? [id] : [] });
       });
       this.canvas.addEventListener('wheel', e => {
-        e.preventDefault(); const old = this.zoom, next = Math.max(.08, Math.min(8, old * Math.exp(-e.deltaY * .0012)));
-        this.offset.x = e.offsetX - (e.offsetX - this.offset.x) * next / old;
-        this.offset.y = e.offsetY - (e.offsetY - this.offset.y) * next / old;
-        this.zoom = next; this.dirtyBase=true; this.requestDraw();
+        e.preventDefault();
+        this.zoomBy(Math.exp(-e.deltaY * .0012), e.offsetX, e.offsetY);
       }, { passive: false });
       this.canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); this.emit('contextlost'); });
     }
@@ -363,7 +397,7 @@
     drawCells(){
       const ctx=this.cells.getContext('2d'),d=this.dpr,scale=this.nodeScale();
       ctx.setTransform(d,0,0,d,0,0);ctx.clearRect(0,0,this.width,this.height);
-      const gap=Math.min(180,Math.sqrt(1280000/Math.max(1,this.nodes.length)))*this.zoom;
+      const gap=layoutSpacing(this.nodes.length)*this.zoom;
       for(const node of this.nodes){
         if(isEvent(node))continue;
         const p=this.point(node.id);
@@ -375,7 +409,7 @@
         halo.addColorStop(0,color+'48');halo.addColorStop(1,color+'00');
         ctx.fillStyle=halo;const h=Math.max(radius*3,length*1.65);
         ctx.fillRect(p.x-h,p.y-h,h*2,h*2);
-        if(length<radius*1.55)continue;
+        if(length<radius*1.55 || length<4)continue;
         ctx.strokeStyle=color;ctx.lineCap='round';
         for(let i=0;i<4;i++){
           const angle=seed+i*TAU/4+((seed>>>(i*5))&15)*.079;
@@ -409,14 +443,15 @@
       if(!this.highlighted)return;
       ctx.save();
       ctx.fillStyle='rgba(4,14,22,.56)';ctx.fillRect(0,0,this.effect.width,this.effect.height);
+      const scale = this.nodeScale();
       for(const id of this.highlighted){
         const n=this.nodeById.get(id),p=this.point(id);
         if(!n||!p)continue;
         ctx.fillStyle=dimensionColor(n.dimension);
-        const radius=(this.radius(n)+2)*this.nodeScale();
+        const radius=(this.radius(n)+2)*scale;
         ctx.beginPath();ctx.arc(p.x*d,p.y*d,radius*.36*d,0,TAU);ctx.fill();
-        ctx.strokeStyle=ctx.fillStyle;ctx.lineWidth=d;
-        ctx.beginPath();ctx.arc(p.x*d,p.y*d,(radius+3)*d,0,TAU);ctx.stroke();
+        ctx.strokeStyle=ctx.fillStyle;ctx.lineWidth=d*Math.min(1,.50+scale);
+        ctx.beginPath();ctx.arc(p.x*d,p.y*d,(radius+3*scale)*d,0,TAU);ctx.stroke();
       }
       ctx.restore();
     }
@@ -456,6 +491,7 @@
       this.dirtyBase=true;
     }
     fit(ids) {
+      this.manualView = false;
       const positions = (ids?.length ? ids : this.nodes.map(n=>n.id)).map(id=>this.positions.get(id)).filter(Boolean);
       if (!positions.length) return;
       const xs = positions.map(p=>p.x), ys = positions.map(p=>p.y);
@@ -473,11 +509,33 @@
       }
       return best;
     }
-    nodeScale() { const cap=this.nodes.length<=3?2.6:this.nodes.length<100?1.6:1;
-      return Math.max(.36, Math.min(cap, Math.sqrt(this.width*this.height / Math.max(1,this.nodes.length*600)))); }
+    // A typical connected cell and its multi-dimension ring span 20 pixels.
+    // Fit that footprint to the actual spacing at this zoom, in both renderers.
+    // Preserve a visible core even at the widest view. Hit testing stays independent.
+    nodeScale() {
+      const count=this.nodes.length;
+      const cap=count<=3 ? 2.6 : count<100 ? 1.6 : 1.1;
+      return Math.max(.19,Math.min(cap,layoutSpacing(count)*this.zoom/20));
+    }
+    edgeOpacity(){return .27+.73*Math.min(1,this.nodeScale());}
     point(id) { const p=this.positions.get(id); return p ? {x:p.x*this.zoom+this.offset.x,y:p.y*this.zoom+this.offset.y} : null; }
     reveal(id) { const p=this.point(id); if(!p)return; if(p.x<70||p.x>this.width-70||p.y<95||p.y>this.height-95){this.offset.x+=this.width/2-p.x;this.offset.y+=this.height/2-p.y;this.dirtyBase=true;this.requestDraw();} }
-    zoomBy(factor) { const old=this.zoom,next=Math.max(.08,Math.min(8,old*factor));this.offset.x=this.width/2-(this.width/2-this.offset.x)*next/old;this.offset.y=this.height/2-(this.height/2-this.offset.y)*next/old;this.zoom=next;this.dirtyBase=true;this.requestDraw(); }
+    panBy(x, y) {
+      this.offset.x += x;
+      this.offset.y += y;
+      this.manualView = true;
+      this.dirtyBase = true;
+      this.requestDraw();
+    }
+    zoomBy(factor, x=this.width/2, y=this.height/2) {
+      const next = Math.max(.08, Math.min(8, this.zoom * factor));
+      this.offset.x = x - (x - this.offset.x) * next / this.zoom;
+      this.offset.y = y - (y - this.offset.y) * next / this.zoom;
+      this.zoom = next;
+      this.manualView = true;
+      this.dirtyBase = true;
+      this.requestDraw();
+    }
     flash(action) {
       const now=performance.now();
       const ids=[action.nodeId,action.fromId,action.toId].filter(id=>this.positions.has(id));
@@ -541,7 +599,9 @@
         gl.enableVertexAttribArray(l.color);gl.vertexAttribPointer(l.color,4,gl.FLOAT,false,32,8);
         gl.enableVertexAttribArray(l.local);gl.vertexAttribPointer(l.local,2,gl.FLOAT,false,32,24);
         gl.drawArrays(mode,0,data.length/8);};
+      gl.uniform1f(l.opacity, this.edgeOpacity());
       draw(this.edgeData,this.edgeBuffer,gl.LINES);
+      gl.uniform1f(l.opacity, 1);
       draw(this.glowData,this.glowBuffer,gl.TRIANGLES);
       draw(this.nodeData,this.nodeBuffer,gl.TRIANGLES);
     }
@@ -610,7 +670,7 @@
     drawSparseLabel(ctx,d) {
       if(this.nodes.length!==1)return;
       const node=this.nodes[0],point=this.point(node.id);if(!point)return;
-      const firstLine=(node.content||'记忆').trim().split('\n')[0];
+      const firstLine=(node.content||'记忆').trim().split('\n',1)[0].replace(/^#{1,6}\s+/, '');
       const label=firstLine.length>26?firstLine.slice(0,26)+'…':firstLine;
       ctx.font=`${12*d}px system-ui, sans-serif`;
       const width=Math.min(350,this.width-28,ctx.measureText(label).width/d+24);
@@ -625,6 +685,7 @@
     }
     drawCanvas() {
       const ctx=this.ctx,d=this.dpr;ctx.setTransform(d,0,0,d,0,0);ctx.clearRect(0,0,this.width,this.height);
+      const scale=this.nodeScale(), edgeAlpha=this.edgeOpacity();
       for(const e of this.overviewEdges){
         const a=this.point(e.fromId),b=this.point(e.toId);if(!a||!b)continue;
         if((a.x<0&&b.x<0)||(a.y<0&&b.y<0)||(a.x>this.width&&b.x>this.width)||(a.y>this.height&&b.y>this.height))continue;
@@ -633,21 +694,21 @@
         gradient.addColorStop(0,dimensionColor(this.nodeById.get(e.fromId).dimension));
         gradient.addColorStop(1,dimensionColor(this.nodeById.get(e.toId).dimension));
         ctx.strokeStyle=gradient;
-        ctx.globalAlpha=.88*Math.max(.36,e.weight??.5);ctx.lineWidth=.75+(e.weight??.5)*.9;
+        ctx.globalAlpha=.88*edgeAlpha*Math.max(.36,e.weight??.5);ctx.lineWidth=(.75+(e.weight??.5)*.9)*(.62+.38*Math.min(1,scale));
         ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.quadraticCurveTo(c.x,c.y,b.x,b.y);ctx.stroke();
       }
       for(const n of this.nodes){
         const p=this.point(n.id);if(!p||p.x<-20||p.y<-20||p.x>this.width+20||p.y>this.height+20)continue;
         const color=COLORS[n.dimension]||COLORS.event;
-        const radius=this.radius(n)*this.nodeScale();
+        const radius=this.radius(n)*scale;
         ctx.fillStyle=color;ctx.globalAlpha=isEvent(n)?.04:.10;ctx.beginPath();ctx.arc(p.x,p.y,radius*2.15,0,TAU);ctx.fill();
         ctx.globalAlpha=isEvent(n)?.55:1;
         const dims=identities(n);
         if(dims.length>1)dims.forEach((dim,i)=>{
           ctx.fillStyle=COLORS[dim];ctx.beginPath();ctx.moveTo(p.x,p.y);
           ctx.arc(p.x,p.y,radius,i*TAU/dims.length,(i+1)*TAU/dims.length);ctx.closePath();ctx.fill();
-          ctx.strokeStyle=COLORS[dim];ctx.lineWidth=2;ctx.beginPath();
-          ctx.arc(p.x,p.y,radius+3,i*TAU/dims.length,(i+1)*TAU/dims.length);ctx.stroke();
+          ctx.strokeStyle=COLORS[dim];ctx.lineWidth=2*scale;ctx.beginPath();
+          ctx.arc(p.x,p.y,radius+2.45*scale,i*TAU/dims.length,(i+1)*TAU/dims.length);ctx.stroke();
         });
         else {ctx.beginPath();ctx.arc(p.x,p.y,radius,0,TAU);ctx.fill();}
         if(!isEvent(n)){

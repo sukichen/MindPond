@@ -1,0 +1,78 @@
+.mp-perf { min-width:0; max-width:100%; line-height:1.5; font-size:13px; color:var(--ink); overflow-wrap:anywhere; }
+.mp-perf [role=status]:empty { display:none; }
+.mp-perf :is(p,small) { display:block; color:var(--muted); font-size:12px; }
+.mp-perf-controls,.mp-perf-context { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:12px 0; }
+.mp-perf-controls label { min-width:0; margin:0; gap:3px; }
+.mp-perf form { align-items:flex-end; }
+.mp-perf :is(button,input,select) { min-height:34px; min-width:0; max-width:100%; padding:6px 10px; font-size:13px; }
+.mp-perf [type=number] { max-width:110px; }
+.mp-perf [type=search] { width:min(100%,350px); }
+.mp-perf button[aria-pressed=true] { border-color:var(--pine); background:var(--pine); color:#fff; }
+.mp-perf-cards { display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(min(168px,100%),1fr)); }
+.mp-perf-cards>div { display:grid; align-content:start; gap:4px; padding:12px 15px; border-radius:10px; border:1px solid var(--line); background:var(--paper); }
+.mp-perf-cards strong { font-weight:600; font-size:20px; line-height:1.25; letter-spacing:-.025em; font-variant-numeric:tabular-nums; }
+.mp-perf-context { margin:20px 0 6px; }
+.mp-perf-context small { margin-left:auto; }
+.mp-perf-table { overflow:auto; max-width:100%; border-radius:10px; border:1px solid var(--line); background:var(--paper); margin-bottom:15px; }
+.mp-perf table { border-collapse:collapse; width:100%; text-align:left; font-size:12px; font-variant-numeric:tabular-nums; }
+.mp-perf :is(th,td) { text-align:left; padding:8px 10px; min-width:92px; max-width:280px; }
+.mp-perf :is(th,td):first-child { min-width:145px; }
+.mp-perf th { background:var(--wash); font-weight:600; white-space:nowrap; }
+.mp-perf td { border-top:1px solid var(--line); }
+.mp-perf td small { font-size:11px; min-width:116px; }
+.mp-perf .mp-perf-score { color:var(--pine); }
+.mp-perf code { user-select:all; }
+.mp-perf>div>small { margin-top:14px; }
+@media(max-width:540px){
+  .mp-perf-cards { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+  .mp-perf-cards>div { padding:9px; }
+  .mp-perf-cards strong { font-size:16px; }
+}
+
+.mp-perf small.mp-perf-scroll { display:none; }
+@media(max-width:1120px){
+  .mp-perf small.mp-perf-scroll { display:block; margin:6px 0; }
+}
+
+.mp-perf-empty,[data-insight]:not([data-insight=MindPondPerformance]){
+  padding:clamp(15px,2vw,24px);
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  background:var(--paper);
+}
+.mp-perf-empty{margin-block:18px}
+.mp-perf-empty strong{font-size:15px}
+.mp-perf-empty p{max-width:48em;font-size:14px;line-height:1.75;margin:8px 0 0}
+.mp-perf th:first-child,.mp-perf td:first-child{
+  position:sticky;left:0;max-width:min(32vw,220px);box-shadow:1px 0 var(--line)
+}
+.mp-perf td:first-child{background:var(--paper)}
+.mp-perf .mp-perf-context{gap:10px}
+.mp-perf .mp-perf-context strong{font-size:15px}
+.mp-perf .mp-perf-controls{margin-block:16px}
+.mp-perf .mp-perf-controls button{min-height:36px}
+.mp-perf .mp-perf-filter small{font-size:13px}
+.mp-perf .mp-perf-filter small+button{margin-inline-start:auto}
+.mp-perf .experiment-field{
+  display:grid;gap:5px;font-size:13px;min-width:0;margin:6px 0
+}
+.mp-perf .experiment-field :is(input,textarea,select){width:100%;font:inherit;min-height:38px}
+.mp-perf .experiment-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:6px 14px}
+[data-insight=MindPondExperiments] h4,[data-insight=MindPondMembership] input{margin-block:16px 8px}
+[data-insight=MindPondExperiments] button{margin-block:5px}
+[data-insight=MindPondExperiments] [role=alert]:not(:empty){color:#9a392e}
+#insightContent .office-continuity{margin:0;border:0;padding:0}
+[data-insight=MindPondMembership] p{font-size:13px;line-height:1.65;margin:6px 0}
+[data-insight=MindPondMembership] input{max-width:360px}
+[data-insight=MindPondMembership] article{display:grid;grid-template-columns:minmax(90px,1fr) minmax(100px,2fr) auto;min-height:54px}
+@media(max-width:600px){
+  .mp-perf .mp-perf-controls{gap:6px}
+  .mp-perf .mp-perf-controls button{font-size:12px;padding-inline:8px}
+  .mp-perf .mp-perf-filter{gap:8px}
+  .mp-perf .mp-perf-filter small{flex-grow:1}
+  .mp-perf :is(th,td):first-child{min-width:104px;max-width:115px}
+  .mp-perf td:first-child small{min-width:84px}
+  [data-insight=MindPondMembership] article{grid-template-columns:minmax(0,1fr) auto;gap:3px 12px}
+  [data-insight=MindPondMembership] article span{grid-column:1;grid-row:2;font-size:13px;color:var(--muted)}
+  [data-insight=MindPondMembership] article button{grid-column:2;grid-row:1/3;min-height:36px}
+}

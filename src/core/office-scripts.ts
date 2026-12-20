@@ -1,3 +1,4 @@
+import {officeKnowledgeRead} from './insights-knowledge-schema.js';
 /** Stored source artifacts only: the server never executes or installs scripts. */
 import {randomUUID,createHash} from 'node:crypto';
 import {z} from 'zod';
@@ -6,7 +7,7 @@ import type {GraphMemory} from './graph-memory.js';
 import type {TrustedCallContext} from './trust.js';
 import {MindPondError} from './errors.js';
 const id=z.string().regex(/^[A-Za-z0-9_.:-]{1,160}$/),text=(n:number)=>z.string().trim().min(1).max(n);
-export const scriptSchema=z.object({action:z.enum(['list','get','save','delete']),officeId:id.optional(),id:id.optional(),filename:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$/).refine(s=>!s.endsWith('.')&&!/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(s),'Use a portable filename, not a reserved device name').optional(),description:text(1000).optional(),usage:text(3000).optional(),language:text(40).optional(),content:z.string().max(131072).refine(s=>!s.includes('\0'),'Store text source only, not binary data').optional(),expectedRevision:z.number().int().min(0).optional(),key:text(256).optional(),afterId:id.optional(),offset:z.number().int().min(0).default(0),characters:z.number().int().min(256).max(8000).default(4000),limit:z.number().int().min(1).max(20).default(10),locked:z.boolean().optional()}).strict();
+export const scriptSchema=z.object({action:z.enum(['list','get','save','delete']),version:z.number().int().positive().optional(),officeId:id.optional(),id:id.optional(),filename:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$/).refine(s=>!s.endsWith('.')&&!/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(s),'Use a portable filename, not a reserved device name').optional(),description:text(1000).optional(),usage:text(3000).optional(),language:text(40).optional(),content:z.string().max(131072).refine(s=>!s.includes('\0'),'Store text source only, not binary data').optional(),expectedRevision:z.number().int().min(0).optional(),key:text(256).optional(),afterId:id.optional(),offset:z.number().int().min(0).default(0),characters:z.number().int().min(256).max(8000).default(4000),limit:z.number().int().min(1).max(20).default(10),locked:z.boolean().optional()}).strict();
 export const managedScriptSchema=scriptSchema.extend({roleId:z.string().uuid().optional()}).strict();
 type Row=Record<string,any>;
 function fail(code:'invalid_input'|'scope_denied'|'not_found'|'stale_version'|'idempotency_conflict'|'material_over_budget',message:string):never{throw new MindPondError(code,message);}
@@ -37,11 +38,19 @@ export class OfficeScripts{
    const records:Row[]=[];for(const row of rows.slice(0,i.limit)){const meta=this.present(row);if(Buffer.byteLength(JSON.stringify([...records,meta]))>12000)break;records.push(meta);}return {scripts:records,hasMore:rows.length>records.length,nextAfterId:records.at(-1)?.id??i.afterId??'',scope:scope.owner,notice:'Get complete source pages, verify revision and SHA-256, then review before any authorized local execution. Server storage does not install dependencies or grant execution/file/network permissions.'};
   }
   if(i.action!=='save'&&!i.id)fail('invalid_input','Script id is required');
-  const row=i.id?await this.db.get<Row>('SELECT * FROM office_scripts WHERE id=? AND '+where,[i.id,...params]):undefined;
+  if(i.version!==undefined&&i.action!=='get')fail('invalid_input','Only get accepts an immutable script version');
+  let row=i.id?await this.db.get<Row>('SELECT * FROM office_scripts WHERE id=? AND '+where,[i.id,...params]):undefined;
   if(i.action==='get'){
-   if(!row)fail('not_found','Script not found in this library');if(i.expectedRevision!==undefined&&i.expectedRevision!==row.revision)fail('stale_version','Script changed; restart download at offset 0');if(i.offset>0&&i.expectedRevision===undefined)fail('invalid_input','Continuation requires expectedRevision from the first page');if(i.offset>row.content.length)fail('invalid_input','Offset exceeds script length');
+   if(row&&i.version!==undefined&&i.version!==row.revision){
+     const archived=await this.db.get('SELECT record FROM knowledge_script_versions WHERE script=? AND revision=?',[row.id,i.version]);
+     row=archived?JSON.parse(archived.record):undefined;
+     if(row&&(row.role_id!==scope.roleId||row.office_id!==scope.officeId))fail('not_found','Script version unavailable');
+   }
+   if(!row)fail('not_found','Script not found in this library');if(i.expectedRevision!==undefined&&i.expectedRevision!==row.revision)fail('stale_version','Script changed; restart download at offset 0');if(i.offset>0&&i.expectedRevision===undefined&&!i.version)fail('invalid_input','Continuation requires expectedRevision from the first page');if(i.offset>row.content.length)fail('invalid_input','Offset exceeds script length');
    let end=Math.min(row.content.length,i.offset+i.characters);if(end<row.content.length&&/[\uD800-\uDBFF]/.test(row.content[end-1]))end--;
-   return {script:{...this.present(row),copyOrigin:await this.db.get("SELECT source_id sourceId,source_version sourceVersion,source_hash sourceHash,origin,created_at createdAt FROM role_knowledge_copies WHERE copy_id=? AND kind='script'",[row.id])??null},content:row.content.slice(i.offset,end),offset:i.offset,nextOffset:end<row.content.length?end:null,nextPage:end<row.content.length?{action:'get',id:row.id,...(scope.officeId?{officeId:scope.officeId}:scope.human?{roleId:scope.roleId}:{}),offset:end,characters:i.characters,expectedRevision:row.revision}:null,totalCharacters:row.content.length,encoding:'UTF-8 after concatenating all JavaScript-character pages; verify sha256 before saving/executing locally'};
+   if(!scope.human&&!i.offset)await officeKnowledgeRead(this.db,scope.writer,this.clock(),[{
+     space:scope.owner,kind:'script',id:row.id,version:row.revision,sha256:row.sha256,bytes:Buffer.byteLength(row.content.slice(0,end))}]);
+   return {script:{...this.present(row),copyOrigin:await this.db.get("SELECT source_id sourceId,source_version sourceVersion,source_hash sourceHash,origin,created_at createdAt FROM role_knowledge_copies WHERE copy_id=? AND kind='script'",[row.id])??null},content:row.content.slice(i.offset,end),offset:i.offset,nextOffset:end<row.content.length?end:null,nextPage:end<row.content.length?{action:'get',id:row.id,...(i.version?{version:i.version}:{}),...(scope.officeId?{officeId:scope.officeId}:scope.human?{roleId:scope.roleId}:{}),offset:end,characters:i.characters,expectedRevision:row.revision}:null,totalCharacters:row.content.length,encoding:'UTF-8 after concatenating all JavaScript-character pages; verify sha256 before saving/executing locally'};
   }
   if(row?.locked&&!scope.human)fail('scope_denied','This script is locked by the human manager');
   if(i.action==='delete'){

@@ -509,7 +509,8 @@ export class RoleStore {
     const clonePage=await adminDirectory(this.db,roleSelect,"r.state<>'merged' AND cl.state<>'purged' AND f.archived_at IS NULL",[],windows.clones);
     const roles=[...rolePage.rows,...clonePage.rows].map(projectDirectoryRole);
     const pending=await adminDirectory(this.db,"SELECT p.*,p.id directory_key,c.source chat_source,c.native_chat_id,a.name connector_name,a.host,a.state host_state FROM role_applications p JOIN office_agents a ON a.id=p.connector_id LEFT JOIN role_chat_sessions c ON c.runtime_id=p.runtime_id AND c.connector_id=p.connector_id AND c.principal=p.principal","p.state='pending'",[],windows.pending);
-    const mappings = await this.db.all('SELECT * FROM role_seats');
+    const mappings = await this.db.all(`SELECT rs.*,s.office_id,o.title office_title,s.enabled=1 AND o.state NOT IN ('completed','cancelled') currentSeat
+      FROM role_seats rs JOIN office_seats s ON s.id=rs.seat_id JOIN offices o ON o.id=s.office_id`);
     const links = await this.db.all('SELECT sender,recipient FROM role_links ORDER BY sender,recipient');
     const messages = (await this.db.all<Row[]>(`SELECT m.*,s.state,s.taken_at,s.completed_at,s.completion FROM role_messages m JOIN role_message_states s ON s.message_id=m.id ORDER BY m.seq DESC LIMIT 100`)).map(m=>({...m,state:messageState(m.state),body:previewText(m.body,700),bodyTruncated:Buffer.byteLength(m.body)>700}));
     const events = await this.db.all('SELECT seq,role_id,kind,body,ts FROM role_events ORDER BY seq DESC LIMIT 100');
@@ -558,6 +559,16 @@ export class RoleStore {
         s.agentId=assignment.connector_id;
         if (i.seats.filter((x: Row) => x.roleId === s.roleId).length > 1) fail('One character has one duty per office', 'invalid_input');
       }
+      if(!['completed','cancelled'].includes(i.state)){
+        for(const seat of i.seats??[]){
+          const occupied=await this.db.get<Row>(`SELECT o.title FROM role_seats rs JOIN office_seats s ON s.id=rs.seat_id
+            JOIN offices o ON o.id=s.office_id WHERE rs.role_id=? AND s.enabled=1 AND o.state NOT IN ('completed','cancelled')
+            AND s.office_id<>? AND NOT EXISTS(
+              SELECT 1 FROM role_seats x JOIN office_seats y ON y.id=x.seat_id
+              WHERE x.role_id=rs.role_id AND y.office_id=? AND y.enabled=1) LIMIT 1`,[seat.roleId,i.id,i.id]);
+          if(occupied)fail('此角色已在「'+occupied.title+'」任职。暂停仍保留岗位。可在效能中心交接离岗，或派遣一个分身。','invalid_input');
+        }
+      }
       const result = await this.offices.configureOffice(i, a);
       // Cached envelopes may contain material or contact previews from the old grant.
       await this.db.run('DELETE FROM office_response_pages');
@@ -570,6 +581,12 @@ export class RoleStore {
         // Preserve an existing primary location if still assigned, otherwise
         // choose deterministically. This never migrates knowledge or task ownership.
         await this.db.run('UPDATE character_roles SET primary_seat=(SELECT MIN(rs.seat_id) FROM role_seats rs JOIN office_seats s ON s.id=rs.seat_id WHERE rs.role_id=character_roles.id AND s.enabled=1) WHERE primary_seat IS NOT NULL AND NOT EXISTS(SELECT 1 FROM role_seats rs JOIN office_seats s ON s.id=rs.seat_id WHERE rs.role_id=character_roles.id AND rs.seat_id=primary_seat AND s.enabled=1)');
+        // Layout edits briefly replace all seats. Check the final membership,
+        // not individual DELETEs, before detaching an executor.
+        await this.db.run(`UPDATE task_runs SET state='closed',event='leave',at=?,revision=revision+1
+          WHERE state<>'closed' AND uid IN (SELECT uid FROM task_current WHERE office_id=?)
+          AND NOT EXISTS(SELECT 1 FROM role_seats rs JOIN office_seats s ON s.id=rs.seat_id
+            WHERE s.office_id=? AND rs.role_id=task_runs.role_id AND s.enabled=1)`,[this.clock(),i.id,i.id]);
         await this.event(null, 'office_assignments_changed', { officeId: i.id });
       }
       const seats=await this.db.all('SELECT s.id,s.label,s.role,rs.role_id roleId FROM office_seats s LEFT JOIN role_seats rs ON rs.seat_id=s.id WHERE s.office_id=? AND s.enabled=1 ORDER BY s.id',[i.id]);

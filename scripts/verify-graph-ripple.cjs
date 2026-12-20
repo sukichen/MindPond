@@ -5,7 +5,7 @@ const path = require('node:path');
 
 const window = {};
 const rendererSource = fs.readFileSync(path.join(__dirname, '../web/graph-renderer.js'), 'utf8');
-vm.runInNewContext(rendererSource, { window });
+vm.runInNewContext(rendererSource, { window, performance });
 const ripple = window.MindPondGraphRenderer.computeWeightedRipple;
 const adjacency = new Map();
 function connect(from, to, weight) {
@@ -89,3 +89,56 @@ assert.deepEqual([...layout(isolated,[e],directPair,new Map(),similar)], [...lay
   'explicit associations have placement priority');
 assert.deepEqual([...layout(isolated,[],new Map(),new Map(),new Map())],[...seeds],'missing similarities retain free layout');
 console.log('PASS semantic proximity without changing real adjacency');
+
+// Two fingers should never open a node, even if the second finger lifts without moving.
+{
+  const inputs = {};
+  const marks = [];
+  const scene = Object.assign(Object.create(window.MindPondGraphRenderer.prototype), {
+    zoom: 1, offset: {x: 10, y: 15}, width: 300, height: 200,
+    pick: () => null, requestDraw() {}, emit: name => marks.push(name),
+    canvas: {setPointerCapture() {}, addEventListener: (name, fn) => inputs[name] = fn},
+  });
+  scene.bind();
+  const point = (name, pointerId, x, y) =>
+    inputs[name]({pointerId, offsetX: x, offsetY: y, clientX:x, clientY:y, button:0});
+  point('pointerdown', 1, 50, 100);
+  point('pointerdown', 2, 150, 100);
+  point('pointermove', 2, 250, 100);
+  assert.equal(scene.zoom, 2);
+  assert.equal(scene.offset.x + 40 * scene.zoom, 50);
+  assert.equal(scene.offset.y + 85 * scene.zoom, 100);
+  point('pointerup', 2, 250, 100);
+  point('pointermove', 1, 70, 100);
+  assert.equal(scene.offset.x + 40 * scene.zoom, 70, 'pan continues from remaining finger');
+  point('pointerup', 1, 70, 100);
+  point('pointerdown', 3, 15, 20);
+  point('lostpointercapture', 3, 15, 20);
+  point('pointerup', 3, 15, 20);
+  assert.deepEqual(marks, []);
+  point('pointerdown', 4, 120, 10);
+  point('pointerup', 4, 120, 10);
+  assert.deepEqual(marks, ['click']);
+  inputs.wheel({preventDefault(){}, offsetX: 70, offsetY: 100, deltaY: -10000});
+  assert.equal(scene.zoom, 8);
+  assert.equal(scene.offset.x + 40 * scene.zoom, 70);
+}
+console.log('Graph touch pinch, anchor, pan, cancel and tap PASS');
+
+// Full overview and a close-up share one layout. Only glyph size and line contrast change.
+{
+  const nodes=Array.from({length:1000},(_,i)=>({id:i?String(i):'sample'}));
+  const scene=Object.assign(Object.create(window.MindPondGraphRenderer.prototype),{
+    nodes,zoom:.115,width:390,height:390,offset:{x:0,y:0},
+    positions:new Map(nodes.map(({id},i)=>[id,{x:100+i%40*50,y:200+Math.floor(i/40)*50}])),requestDraw(){}
+  });
+  const overview=scene.nodeScale(),opacity=scene.edgeOpacity(),anchor=scene.point('sample');
+  assert(overview>0 && overview*20<=5,'a dense overview cannot render each multi-dimension ring at full size');
+  assert.equal(scene.pick(anchor.x-8,anchor.y),'sample','small dots retain the touch hit area');
+  scene.zoomBy(5,anchor.x,anchor.y);
+  assert(scene.nodeScale()>overview*3 && scene.edgeOpacity()>opacity);
+  assert(Math.abs(scene.point('sample').x-anchor.x)<1e-6);
+  scene.zoomBy(100);
+  assert(scene.nodeScale()<=1.6 && scene.edgeOpacity()<=1,'zoomed glyphs do not obscure surrounding links');
+}
+console.log('PASS dense graph overview preserves touch targets and brings back detail on zoom');

@@ -35,9 +35,11 @@ const element=id=>{
 };
 element('limit').value='500';
 const renders=[];
-const graphContext=vm.createContext({document:{getElementById:element,createElement:()=>({})},URLSearchParams,clearTimeout(){},clearInterval(){}});
+const graphContext=vm.createContext({window:{},setTimeout(){return 1;},document:{getElementById:element,createElement:()=>({})},URLSearchParams,clearTimeout(){},clearInterval(){}});
+vm.runInContext(await fs.readFile(new URL('../web/memory-activity.js',import.meta.url),'utf8'),graphContext);
 const actualPage=source.replace('  main();',`
-  globalThis.handlers={state,loadGraph,activityVisible,ownerQuery,changeScope};
+  globalThis.handlers={state,loadGraph,activityVisible,ownerQuery,changeScope,process,showRead,acceptsLayer};
+  feed=action=>fixture.feed.push(action.id);
   stream=()=>fixture.stream(state.cursor);
   state.renderer=fixture.renderer;
   api=fixture.api;
@@ -48,7 +50,7 @@ const pending=[],cursorStarts=[];
 graphContext.fixture={
   stream:cursor=>cursorStarts.push(cursor),
   api:route=>new Promise(resolve=>pending.push({route,resolve})),
-  renderer:{setGraph:(nodes,edges)=>renders.push({nodes,edges})},
+  feed:[],renderer:{flash(){},setGraph:(nodes,edges)=>renders.push({nodes,edges})},
 };
 vm.runInContext(actualPage,graphContext);
 const {state:graphState,loadGraph,activityVisible}=graphContext.handlers;
@@ -95,3 +97,52 @@ finishPoll({log:[{id:99}]});
 await oldPoll;
 assert.deepEqual(processing,[],'an old connection poll cannot advance the new action cursor');
 console.log('PASS graph snapshot cursor precedes the snapshot, and reconnect discards in-flight old polls');
+
+// Just-created items are not yet in the owner's snapshot when SSE arrives.
+const event=(id,nodeId)=>graphContext.handlers.process({id,nodeId,action:'node_created'});
+event(42,'human-visible');
+event(43,'not-permitted');
+assert.deepEqual(graphContext.fixture.feed,[]);
+const refreshing=loadGraph();
+event(44,'arrived-later');
+pending.at(-1).resolve({nodes:[{id:'human-visible',content:'# 标题'},{id:'human-b'}]});
+await refreshing;
+assert.deepEqual(graphContext.fixture.feed,[42]);
+assert.match(element('activityToast').lastElementChild.textContent,/写入记忆 · 标题/);
+const followup=loadGraph();
+pending.at(-1).resolve({nodes:[{id:'arrived-later'},{id:'human-visible'}]});
+await followup;
+assert.deepEqual(graphContext.fixture.feed,[42,44]);
+event(45,'old-scope');
+element('owner').value='office:other';
+const moved=graphContext.handlers.changeScope();
+pending.at(-1).resolve({log:[]});
+await new Promise(resolve=>setImmediate(resolve));
+pending.at(-1).resolve({nodes:[{id:'old-scope'},{id:'other'}]});
+await moved;
+assert.deepEqual(graphContext.fixture.feed,[42,44],'switching scope discards pending actions');
+console.log('PASS scoped activity rechecks missing nodes after refresh and suppresses unrelated actions');
+
+element('owner').value='';
+for(const action of ['collaboration_office_configured','work_created','role_continuity_updated','host_tool_completed']){
+  assert.equal(activityVisible({action}),false);
+}
+assert.equal(activityVisible({action:'memory_recalled'}),true);
+assert.equal(activityVisible({action:'work_created',nodeId:'other'}),true);
+const {showRead, acceptsLayer}=graphContext.handlers;
+for(const raw of [{layer:'L0',dimension:'fact'},{dimension:'event',layer:'L1'}]){
+  const activity=showRead({id:46,action:'memory_read',nodeId:'outside'});
+  pending.at(-1).resolve({node:{id:'outside',...raw}});
+  await activity;
+  assert(!graphState.nodeById.has('outside'),'read must respect the raw-event setting');
+  element('events').checked=true;
+  assert.equal(acceptsLayer(raw),true);
+  element('events').checked=false;
+}
+const late=showRead({id:47,action:'memory_read',nodeId:'previous-owner'});
+graphState.generation++;
+pending.at(-1).resolve({node:{id:'previous-owner',dimension:'fact',layer:'L1'}});
+await late;
+assert(!graphState.nodeById.has('previous-owner'));
+assert.deepEqual(graphContext.fixture.feed,[42,44]);
+console.log('PASS memory activity excludes housekeeping, raw events and delayed reads from a previous scope');

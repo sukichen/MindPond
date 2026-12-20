@@ -1,0 +1,32 @@
+dialog.mp-task-view {
+  width:min(760px,calc(100vw - 24px)); max-width:none; max-height:calc(100dvh - 32px);
+  color:var(--ink,#183a30); background:var(--paper,#fff);
+  padding:16px; border:1px solid var(--line,#d2dfd8); border-radius:15px;
+  overflow-wrap:anywhere; font:inherit; font-size:13px; line-height:1.55; box-sizing:border-box;
+}
+dialog.mp-task-view[open] {display:flex; flex-direction:column}
+.mp-task-view::backdrop {background:rgba(10,37,31,.38)}
+.mp-task-view header,.mp-task-heading {display:flex; align-items:center; flex-wrap:wrap; gap:6px}
+.mp-task-view h2 {font-size:17px; margin:0 auto 0 0; min-width:0; flex:1 1 170px}
+.mp-task-view h3 {font-size:17px; line-height:1.4; margin:6px 0}
+.mp-task-view :is(h4,p) {margin:8px 0}
+.mp-task-view p:empty {display:none}
+.mp-task-view>section {overflow:auto; overscroll-behavior:contain; min-height:0; padding:6px}
+.mp-task-view :is(input,button) {min-width:0; max-width:100%; font-size:13px; padding:6px 10px; min-height:33px}
+.mp-task-view input {width:100%; box-sizing:border-box}
+.mp-task-view small {font-size:12px; color:var(--muted,#567066)}
+.mp-task-view code {user-select:all; font-size:12px; min-width:0}
+.mp-task-view :is(details,.mp-task-results button) {border:1px solid var(--line,#d2dfd8); border-radius:10px; margin-top:7px; padding:8px 10px}
+.mp-task-results button {display:grid; width:100%; gap:4px; grid-template-columns:minmax(0,1fr) auto; text-align:left; white-space:normal}
+.mp-task-results small {grid-column:1/-1}
+.mp-task-cards {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(152px,100%),1fr)); gap:6px; margin:8px 0}
+.mp-task-cards>div {display:grid; gap:3px; align-content:start; background:var(--wash,#f2f6f1); padding:9px; border-radius:9px}
+.mp-task-cards strong {font-size:15px; font-variant-numeric:tabular-nums}
+.mp-task-view ol {list-style:none; padding:0; margin:6px 0}
+.mp-task-view li {display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px; padding:3px 0}
+.mp-task-attempt {font-weight:600}
+.mp-task-view :is(time,.mp-task-gaps) {color:var(--muted,#567066); font-size:12px}
+@media(max-width:520px){
+  dialog.mp-task-view {padding:10px}
+  .mp-task-cards {grid-template-columns:repeat(2,minmax(0,1fr))}
+}

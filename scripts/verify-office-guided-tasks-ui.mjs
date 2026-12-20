@@ -102,11 +102,15 @@ find('查看同批共享证据').onclick();
 await new Promise(resolve=>setImmediate(resolve));
 find('另一专业的取证').onclick();
 assert.equal(calls.at(-1).materialId,'peer');
+let shown;
+window.MindPondTaskRecording={show(_body,data,page){shown={data,page};return true;}};
 find('模型用量').onclick();
 await new Promise(resolve=>setImmediate(resolve));
 assert.equal(calls.at(-1).path,'guided-tasks/usage');
-assert(all(panel).some(el=>el.textContent?.includes('DeepSeek · 执行 · 本地资源')));
-assert(all(panel).some(el=>el.textContent?.includes('实际 未知 · 估算 US$0.000100')));
+assert.equal(shown.data.entries[0].model,'DeepSeek');
+assert.equal(shown.data.billable.estimatedMicrousd,100);
+await shown.page(undefined,{key:'import'},7);
+assert.deepEqual({...calls.at(-1).args},{officeId:'office',taskId:'task',before:undefined,entry:{key:'import'},recordingRevision:7});
 console.log('PASS task UI: compact review, explicit acceptance, and separate local/billable usage');
 
 const findLabel=text=>all(panel).find(el=>el.tag==='label'&&el.textContent===text);
