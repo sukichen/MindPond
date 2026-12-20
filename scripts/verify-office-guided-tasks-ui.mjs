@@ -1,5 +1,5 @@
+import { loadPanel } from './helpers/panel.mjs';
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 
@@ -14,7 +14,7 @@ class Element {
 }
 const all=el=>[el,...el.children.flatMap(all)];
 const roots={officeView:new Element('main'),officeTabScene:new Element('button')};
-const window={MindPondOfficeMarkdown:{render:text=>Object.assign(new Element('p'),{textContent:text})}};
+const window={};
 const queue={id:'task',title:'离线验收',ownerId:'role',status:'review',revision:3,revisionsRequested:0,summary:'已交付',
   lastReportedAt:1794000000000,needsAttention:false,reviewSuggested:false,
   checks:[{criterion:'依赖已校验',status:'verified',hasEvidence:true,conclusion:'pass',observed:'缓存完整',evidenceVersion:'candidate-a'}]};
@@ -63,7 +63,7 @@ const api=async (path,args)=>{
   if(args.action==='evidence_index')return {evidence:[{title:'另一专业的取证',version:'candidate-a',reportedBy:'role',materialId:'peer'}]};
   return {tasks:[queue],reviewMode:'exceptions',policyRevision:1,supervisorId:'role',nextAfterId:null,riskReview};
 };
-vm.runInNewContext(await fs.readFile(new URL('../web/office-guided-tasks.js',import.meta.url),'utf8'),{
+vm.runInNewContext(await loadPanel('office-guided-tasks'),{
   window,crypto:webcrypto,URL,navigator:{clipboard:{writeText:async text=>{clipboard=text;}}},location:{href:'https://example.test/prefix/collaboration'},document:{createElement:tag=>new Element(tag),getElementById:id=>roots[id]}
 });
 const fixture={office:{office:{id:'office',state:'active'},seats:[{enabled:true}]},logged:true,generation:1,authEpoch:1};

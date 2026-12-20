@@ -1,7 +1,7 @@
 /* Small human-only editor; polling never replaces an unsaved rule draft. */
 (() => {
  'use strict';
- const node=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;};
+ const {node} = window.MindPondUI;
  function mount({getState,api,notice,confirmAction}){
   let editor=null;
   const hasDraft=()=>Boolean(editor?.dirty);

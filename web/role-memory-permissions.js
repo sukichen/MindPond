@@ -1,7 +1,7 @@
 /* Human-only, independent-version memory grants. No role/profile form mutation. */
 (() => {
  'use strict';
- const node=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;};
+ const {node} = window.MindPondUI;
  function mount({container,roleId,api,current,canEdit=()=>true,onBusy=()=>{}}){
   const root=node('section'),status=node('p'),read=node('input'),organize=node('input'),refresh=node('button','刷新权限'),retry=node('button','重试保存');
   root.className='office-role-memory-permissions';read.type=organize.type='checkbox';refresh.type=retry.type='button';retry.hidden=true;

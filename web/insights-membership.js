@@ -1,6 +1,5 @@
 window.MindPondMembership=(()=>{
-  const node=(tag,text)=>{const el=document.createElement(tag);if(text)el.textContent=text;return el;};
-  const button=(label,fn)=>{const b=node('button',label);b.type='button';b.onclick=fn;return b;};
+  const {node, button} = window.MindPondUI;
   async function mount(container,api){
     const call=body=>api('insights/membership',body);
     const {roles}=await call({action:'list'});

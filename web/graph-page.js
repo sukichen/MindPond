@@ -18,7 +18,7 @@
   }
   function setStatus(label,live){$('streamStatus').textContent=label;$('signal').classList.toggle('live',!!live);}
   const clock=ts=>new Date(ts||Date.now()).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
-  function text(tag,content,cls){const el=document.createElement(tag);el.textContent=content??'';if(cls)el.className=cls;return el;}
+  const {node: text} = window.MindPondUI;
   function safeReason(reason){if(!reason)return '';try{const o=JSON.parse(reason);if(o.recallId)return `召回 ${String(o.recallId).slice(0,8)} · ${o.resultCount??''} 条`;if(o.jobId)return `任务 ${String(o.jobId).slice(0,8)}`;if(o.spaceId)return `${o.spaceId} / ${o.memoryType||''}`;return '';}catch{return reason.length>70?reason.slice(0,70)+'…':reason;}}
   const actionName=window.memoryActionName;
   function actionTone(name){if(name==='memory_read')return 'read';if(/delete|retire|failed/.test(name))return 'danger';if(/association|edge_|reference/.test(name))return 'link';if(/organization|profile_|host_work/.test(name))return 'organize';if(/save|created|updated|membership/.test(name))return 'write';return 'neutral';}
@@ -120,7 +120,7 @@
     const info=[state.ownerLabels.get(ownerKey(node.owner))||'记忆',node.layer,dimensions(node).map(dimensionLabel).join(' / ')];
     if(meta.depth!==undefined)info.push('召回 '+meta.depth+' 跳');
     if(meta.score!==undefined)info.push('得分 '+Number(meta.score).toFixed(2));
-    const body=window.MindPondOfficeMarkdown.render(node.content||'记忆正文不可用');
+    const body=window.MindPondUI.markdown(node.content||'记忆正文不可用');
     if(node.updatedAt)info.push(new Date(node.updatedAt).toLocaleDateString('zh-CN'));
     box.replaceChildren(head,text('div',info.filter(Boolean).join(' · '),'minor'),body);
     if(node.tags?.length)box.append(text('div',node.tags.map(tag=>'#'+tag).join('  '),'minor'));

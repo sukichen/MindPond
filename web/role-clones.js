@@ -1,9 +1,7 @@
 /* Independent dispatch management. Server owns permissions and immutable versions. */
 (() => {
  'use strict';
- const el=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;};
- const button=(text,run)=>{const n=el('button',text);n.type='button';n.onclick=run;return n;};
- const label=(text,input)=>{const n=el('label',text);n.append(input);return n;};
+ const {node: el, button, label} = window.MindPondUI;
  const names={active:'可工作',revoked:'已停用',returned:'已收回，待整理',archived:'已归档',purged:'派遣资料已清理'},changes={new:'新增',changed:'已修改',inherited:'继承，未修改'};
  function mount({container,role,api,current,onBusy=()=>{},onDirty=()=>{},onLifecycleChanged,notice=()=>{},confirmAction=async()=>false}){
   const root=el('div');root.className='office-clones';const status=el('p');status.setAttribute('role','status');const content=el('div');root.append(status,content);container.append(root);
@@ -177,7 +175,7 @@
     const view=el('section');view.className='office-clone-review';box.review?.remove();box.review=view;box.append(view);
     if(first.done){view.append(el('p','本类经验已审阅完成。'));return;}
     const picker=el('select');for(const item of first.items){const o=el('option',(item.decision?'已审阅 · ':'待审阅 · ')+item.label);o.value=item.sourceId;picker.append(o);}picker.value=first.sourceId;picker.onchange=()=>viewReturn(report,kind,box,picker.value);
-    const body=el(kind==='script'?'pre':'div');if(kind==='memory'&&window.MindPondOfficeMarkdown)body.append(window.MindPondOfficeMarkdown.render(text));else body.textContent=text;
+    const body=el(kind==='script'?'pre':'div');if(kind==='memory')body.append(window.MindPondUI.markdown(text));else body.textContent=text;
     view.append(picker,body,el('small','固定经验版本 '+first.assetHash));
     const metadataButton=button('查看来源与使用说明',async()=>{if(busy||!current())return;const ticketAtStart=box.readTicket;metadataButton.disabled=true;try{let m=await api('role/clones',{roleId:report.parentId,action:'get',kind,part:'metadata',reportId:report.id,sourceId:first.sourceId}),full=m.content??'';while(m.nextOffset!==null&&m.nextOffset!==undefined){if(!current()||ticketAtStart!==box.readTicket)return;m=await api('role/clones',{roleId:report.parentId,action:'get',kind,part:'metadata',reportId:report.id,sourceId:first.sourceId,offset:m.nextOffset});full+=m.content;}if(current()&&ticketAtStart===box.readTicket)view.append(el('pre',JSON.stringify(JSON.parse(full),null,2)));}catch(e){fail(e);}finally{if(current()&&ticketAtStart===box.readTicket)metadataButton.disabled=false;}});view.append(metadataButton);
     if(first.decision){view.append(el('p','已'+(first.decision.decision==='accepted'?'吸收':'跳过')+'：'+first.decision.note));return;}

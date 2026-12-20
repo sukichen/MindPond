@@ -1,4 +1,5 @@
 /** Shipped permission editor with controlled response ordering, failure and navigation. */
+import { loadPanel } from './helpers/panel.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
@@ -8,7 +9,7 @@ class Element{
 }
 const all=n=>[n,...n.children.flatMap(all)],tick=()=>new Promise(r=>setImmediate(r));
 const window={},container=new Element('section'),requests=[],busy=[];let current=true,editable=true;
-vm.runInNewContext(await fs.readFile(new URL('../web/role-memory-permissions.js',import.meta.url),'utf8'),{window,document:{createElement:tag=>new Element(tag)}});
+vm.runInNewContext(await loadPanel('role-memory-permissions'),{window,document:{createElement:tag=>new Element(tag)}});
 window.MindPondRoleMemoryPermissions.mount({container,roleId:'role-fixture',api:(path,args)=>new Promise((resolve,reject)=>requests.push({path,args,resolve,reject})),current:()=>current,canEdit:()=>editable,onBusy:v=>busy.push(v)});
 const [read,organize]=all(container).filter(n=>n.tagName==='input'),refresh=all(container).find(n=>n.textContent==='刷新权限'),retry=all(container).find(n=>n.textContent==='重试保存');
 const policy=(revision,readOthers,organizeOthers)=>({roleId:'role-fixture',revision,readOthers,organizeOthers});

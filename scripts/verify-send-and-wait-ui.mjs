@@ -1,8 +1,9 @@
 /** Execute the actual human editor with delayed requests, stale policies and auth changes. */
+import { loadPanel } from './helpers/panel.mjs';
 import assert from 'node:assert/strict';import fs from 'node:fs/promises';import vm from 'node:vm';
 class Element{constructor(tag,text=''){Object.assign(this,{tagName:tag,textContent:text,children:[],listeners:{},value:'',disabled:false});}append(...n){this.children.push(...n);}replaceChildren(...n){this.children=n;}setAttribute(){}addEventListener(k,f){this.listeners[k]=f;}reportValidity(){return true;}}
 const window={},container=new Element('section'),requests=[],saved=[];let active=true;
-vm.runInNewContext(await fs.readFile(new URL('../web/office-reply-wait.js',import.meta.url),'utf8'),{window,document:{createElement:tag=>new Element(tag)}});
+vm.runInNewContext(await loadPanel('office-reply-wait'),{window,document:{createElement:tag=>new Element(tag)}});
 const ui=window.MindPondOfficeReplyWait.mount({container,api:(route,args)=>new Promise((resolve,reject)=>requests.push({route,args,resolve,reject})),current:()=>active,onSaved:r=>saved.push(r)});
 const all=n=>[n,...n.children.flatMap(all)],find=(tag,text)=>all(container).find(n=>n.tagName===tag&&(text===undefined||n.textContent===text)),input=all(container).find(n=>n.type==='number'),toggle=all(container).find(n=>n.type==='checkbox'),form=find('form'),fields=find('fieldset'),reload=find('button','重新读取设置');
 const policy=(revision,minimumSeconds,enabled=true)=>({revision,minimumSeconds,enabled,maximumSeconds:1800,defaultSeconds:300,toolTimeoutSeconds:1860});

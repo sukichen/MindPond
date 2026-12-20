@@ -1,7 +1,7 @@
 /* Human controls for ephemeral discussions and scoped source libraries. */
 (() => {
  'use strict';
- const node=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;};
+ const {node} = window.MindPondUI;
  const errorText=e=>[e.message||String(e),e.nextAction].filter(Boolean).join(' · ');
  const phaseNames={needs_approval:'待用户审批',waiting_join:'等待成员加入',pending_posts:'有未读发言',processing_posts:'有发言待处理',waiting_posts:'服务端正在等待发言',no_wait_observed:'未观测到等待'};
  const roomSummary=(title,status,locked=false)=>status?(locked?'🔒 已锁定 · ':'')+title+' · '+(phaseNames[status.phase]??'状态待确认')+' · '+status.joined+' 人已加入'+(status.pendingRequests?' · '+status.pendingRequests+' 项增员待批':''):(locked?'🔒 已锁定 · ':'')+title;
@@ -17,7 +17,7 @@
    if(window.crypto?.subtle){const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(content));const hash=[...new Uint8Array(bytes)].map(b=>b.toString(16).padStart(2,'0')).join('');if(hash!==metadata.sha256)throw Error('脚本校验失败，请重新下载。');}
    if(!current())throw Error('页面已变化，请重新打开脚本库。');return {...metadata,content};
   }
-  async function load(append=false){const own=++ticket;status.textContent='正在读取脚本…';const previous=cursor;try{const data=await call({action:'list',...(append?{afterId:cursor}:{})});if(own!==ticket||!current())return;if(!append)list.replaceChildren();cursor=data.nextAfterId;for(const r of data.scripts){const card=node('article');card.className='office-item';card.append(node('h4',r.filename),node('p',r.description),node('p',r.language+' · 版本 '+r.revision+' · '+r.bytes+' 字节'+(r.locked?' · 人类只读锁定':'')));const usage=node('details');usage.append(node('summary','使用摘要与校验值（完整说明见查看 / 编辑）'),window.MindPondOfficeMarkdown.render(r.usage),node('pre','SHA-256: '+r.sha256));card.append(usage);
+  async function load(append=false){const own=++ticket;status.textContent='正在读取脚本…';const previous=cursor;try{const data=await call({action:'list',...(append?{afterId:cursor}:{})});if(own!==ticket||!current())return;if(!append)list.replaceChildren();cursor=data.nextAfterId;for(const r of data.scripts){const card=node('article');card.className='office-item';card.append(node('h4',r.filename),node('p',r.description),node('p',r.language+' · 版本 '+r.revision+' · '+r.bytes+' 字节'+(r.locked?' · 人类只读锁定':'')));const usage=node('details');usage.append(node('summary','使用摘要与校验值（完整说明见查看 / 编辑）'),window.MindPondUI.markdown(r.usage),node('pre','SHA-256: '+r.sha256));card.append(usage);
     card.append(act('查看 / 编辑',async()=>edit(await read(r))),act('下载源码',async()=>{const source=await read(r);if(current()){download(source.content,source.filename);notice(window.crypto?.subtle?'已校验并下载脚本；请先审阅再运行。':'源码已下载，请在本地核对页面所列 SHA-256。');}}),act(r.locked?'解除只读锁定':'设为角色只读',async()=>{const source=await read(r);await save(source,{locked:!r.locked});if(current())await load();}),act('删除',async()=>{if(!await confirmAction('永久删除脚本「'+r.filename+'」？已下载的本地文件不受影响。',{destructive:true}))return;if(!current())return;await call({action:'delete',id:r.id,expectedRevision:r.revision});if(current())await load();}));list.append(card);}
     status.textContent=data.scripts.length?'':'此脚本库暂无源码。可以添加脚本，也可以让已连接角色通过 office_script 保存。';more.hidden=!data.hasMore;
    }catch(e){if(own===ticket&&current()){cursor=previous;status.textContent=errorText(e);more.hidden=!append;}}
@@ -81,7 +81,7 @@
    card.messages.replaceChildren(...posts.map(post=>{
     const article=node('article');
     article.className='office-item';
-    article.append(node('strong',post.authorName??post.author),node('small',' · '+new Date(post.created_at).toLocaleString()),window.MindPondOfficeMarkdown.render(post.body));
+    article.append(node('strong',post.authorName??post.author),node('small',' · '+new Date(post.created_at).toLocaleString()),window.MindPondUI.markdown(post.body));
     return article;
    }));
   }
@@ -127,14 +127,14 @@
    if(!records.length)return;card.requests.append(node('h4','增员申请 · 仅用户可以审批'),node('p','显示全部待审批及最近记录，最多 12 项。长说明可单独读取。'));
    for(const request of records){const row=node('article');row.className='office-participant-request';
     const names=request.participants.map(p=>p.name+(p.officeMember?'':request.state==='pending'?'（需先加入办公室）':'（当前不在办公室）')).join('、');
-    row.append(node('strong',request.requesterName+' 申请邀请：'+names),window.MindPondOfficeMarkdown.render(request.reason),node('p',({pending:'等待你审批',approved:'已批准邀请；当前成员状态见上方',rejected:'已拒绝',cancelled:'已取消'})[request.state]));
-    if(request.reasonTruncated||request.noteTruncated){const complete=node('section');row.append(act('读取完整申请与审批意见',async()=>{const detail=await api('discussions',{action:'request_get',id:roomId,requestId:request.id});if(!current(officeId,epoch)||card.requestSignature!==signature)return;complete.replaceChildren(window.MindPondOfficeMarkdown.render(detail.request.reason),...(detail.request.note?[window.MindPondOfficeMarkdown.render(detail.request.note)]:[]));}),complete);}
+    row.append(node('strong',request.requesterName+' 申请邀请：'+names),window.MindPondUI.markdown(request.reason),node('p',({pending:'等待你审批',approved:'已批准邀请；当前成员状态见上方',rejected:'已拒绝',cancelled:'已取消'})[request.state]));
+    if(request.reasonTruncated||request.noteTruncated){const complete=node('section');row.append(act('读取完整申请与审批意见',async()=>{const detail=await api('discussions',{action:'request_get',id:roomId,requestId:request.id});if(!current(officeId,epoch)||card.requestSignature!==signature)return;complete.replaceChildren(window.MindPondUI.markdown(detail.request.reason),...(detail.request.note?[window.MindPondUI.markdown(detail.request.note)]:[]));}),complete);}
     if(request.state==='pending'){
      const note=node('textarea');note.rows=2;note.maxLength=800;note.placeholder='审批意见，可说明拒绝原因';note.value=card.reviewDrafts.get(request.id)??'';note.oninput=()=>card.reviewDrafts.set(request.id,note.value);note.setAttribute('aria-label','审批意见');
      const review=decision=>async()=>{if(!current(officeId,epoch))return;if(!await confirmAction(decision==='approve'?'批准邀请这些角色？只添加会议邀请，对方仍需自行加入；不会增加办公室或记忆权限。':'拒绝这份增员申请？'))return;if(!current(officeId,epoch))return;await api('discussions',{action:'review_participants',id:roomId,requestId:request.id,expectedRevision:request.revision,decision,...(note.value.trim()?{note:note.value.trim()}:{})});if(current(officeId,epoch)){card.reviewDrafts.delete(request.id);await draw(roomId,card,officeId,epoch);await refresh(true);}};
      const approve=act('批准邀请',review('approve'));approve.disabled=request.participants.some(p=>!p.officeMember||!p.available);row.append(note,approve,act('拒绝申请',review('reject')));
      if(approve.disabled)row.append(node('p','先在办公室成员设置中明确添加并启用这些角色，再批准邀请；会议审批不会暗中授予知识权限。'));
-    }else if(request.note)row.append(window.MindPondOfficeMarkdown.render(request.note));
+    }else if(request.note)row.append(window.MindPondUI.markdown(request.note));
     card.requests.append(row);
    }
   }

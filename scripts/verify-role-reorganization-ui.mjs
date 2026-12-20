@@ -1,4 +1,5 @@
 /** Execute the actual editor, including abandoned replies and apply retries. */
+import { loadPanel } from './helpers/panel.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
@@ -9,7 +10,7 @@ class Element{
 const html=await fs.readFile(new URL('../web/collaboration.html',import.meta.url),'utf8');assert(/<script src="\.\/assets\/role-reorganization\.js[^>]*><\/script>/.test(html));
 const js=await fs.readFile(new URL('../web/office.js',import.meta.url),'utf8');assert(js.includes('MindPondRoleReorganization?.mount'));assert(js.includes("reorganizationTab=button('合并 / 拆分'"));
 const window={},container=new Element('section'),requests=[],completed=[],busy=[];let active=true,dirty=0;
-vm.runInNewContext(await fs.readFile(new URL('../web/role-reorganization.js',import.meta.url),'utf8'),{window,document:{createElement:tag=>new Element(tag)}});
+vm.runInNewContext(await loadPanel('role-reorganization'),{window,document:{createElement:tag=>new Element(tag)}});
 window.MindPondRoleReorganization.mount({container,role:{id:'source',name:'Source',introduction:'Source duty'},api:(path,args)=>new Promise((resolve,reject)=>requests.push({path,args,resolve,reject})),current:()=>active,onDirty:()=>dirty++,onBusy:v=>busy.push(v),complete:async r=>completed.push(r)});
 const all=n=>[n,...n.children.flatMap(all)],find=(tag,text)=>all(container).find(n=>n.tagName===tag&&(text===undefined||n.textContent===text));
 const tick=()=>new Promise(r=>setImmediate(r));

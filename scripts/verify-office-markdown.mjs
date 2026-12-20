@@ -10,9 +10,9 @@ class Node {
   set innerHTML(_value){throw Error('Untrusted HTML must not be inserted');}
 }
 const window={marked};
-vm.runInNewContext(await fs.readFile(new URL('../web/office-markdown.js',import.meta.url),'utf8'),{window,URL,document:{baseURI:'http://localhost/collaboration',createElement:tag=>new Node(tag),createTextNode:text=>new Node('#text',text)}});
+vm.runInNewContext(await fs.readFile(new URL('../web/ui.js',import.meta.url),'utf8'),{window,URL,document:{baseURI:'http://localhost/collaboration',createElement:tag=>new Node(tag),createTextNode:text=>new Node('#text',text)}});
 const flatten=n=>[n,...n.children.flatMap(flatten)];
-const render=text=>flatten(window.MindPondOfficeMarkdown.render(text));
+const render=text=>flatten(window.MindPondUI.markdown(text));
 const normal=render('# Review\n\n**Important** and `code`.\n\n- [x] Checked\n- [ ] Pending\n\n> Quoted\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n```js\nconst ok = true;\n```\n\n[Docs](https://example.com)');
 for(const tag of ['h1','strong','code','ul','li','blockquote','table','th','td','pre','a'])assert(normal.some(n=>n.tag===tag),tag);
 assert(normal.filter(n=>n.tag==='input').every(n=>n.disabled));

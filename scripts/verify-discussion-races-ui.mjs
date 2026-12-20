@@ -1,6 +1,6 @@
 /** Actual UI module with delayed detail/list responses and changing lock policy. */
+import { loadPanel } from './helpers/panel.mjs';
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import {webcrypto} from 'node:crypto';
 class Element{
@@ -13,8 +13,8 @@ class Element{
 const all=n=>[n,...n.children.flatMap(all)],tick=()=>new Promise(r=>setImmediate(r));
 const root=new Element('body'),tabs=new Element('nav'),office=new Element('section'),pending=[];
 const state={logged:true,authEpoch:1,office:{office:{id:'office'}}};
-const context=vm.createContext({window:{crypto:webcrypto,MindPondOfficeMarkdown:{render:text=>new Element('markdown',text)}},document:{body:root,createElement:tag=>new Element(tag),querySelector:()=>tabs,getElementById:()=>office},crypto:webcrypto,TextEncoder,Uint8Array});
-vm.runInContext(await fs.readFile(new URL('../web/office-resources.js',import.meta.url),'utf8'),context);
+const context=vm.createContext({window:{crypto:webcrypto},document:{body:root,createElement:tag=>new Element(tag),querySelector:()=>tabs,getElementById:()=>office},crypto:webcrypto,TextEncoder,Uint8Array});
+vm.runInContext(await loadPanel('office-resources'),context);
 const instance=context.window.MindPondOfficeResources.mount({getState:()=>state,api:(path,args)=>new Promise((resolve,reject)=>pending.push({path,args,resolve,reject})),run:async(fn,b)=>{if(b.disabled)return;b.disabled=true;try{await fn();}finally{b.disabled=false;}},setRoomTab(){},notice(){},confirmAction:async()=>true,download(){}});
 const panel=office.children.find(n=>n.id==='officeResource-discussions');panel.hidden=false;
 const status=phase=>({phase,joined:2,unreadPosts:phase==='pending_posts'?4:0,unprocessedPosts:phase==='pending_posts'?4:0,waiting:0,lastPostAt:1});

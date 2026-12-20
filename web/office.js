@@ -2,13 +2,8 @@
 (() => {
   'use strict';
   const UI_VERSION='0.2.0';
-  const el = (id) => document.getElementById(id),
-    make = (tag, text, className) => {
-      const n = document.createElement(tag);
-      if (text != null) n.textContent = text;
-      if (className) n.className = className;
-      return n;
-    };
+  const el = id => document.getElementById(id);
+  const {node: make, label} = window.MindPondUI;
   const uuid = () =>
     crypto.randomUUID
       ? crypto.randomUUID()
@@ -137,11 +132,6 @@
     const n = make('button', text);
     n.type = 'button';
     n.addEventListener('click', () => run(fn, n));
-    return n;
-  }
-  function label(text, control) {
-    const n = make('label', text);
-    n.append(control);
     return n;
   }
   function input(value = '', placeholder = '') {
@@ -840,9 +830,9 @@
     for (const m of data.messages) {
       const card = make('details'), summary = make('summary', `${m.sender_name ?? nameOf(m.sender)} → ${m.recipient_name ?? nameOf(m.recipient)} · ${m.kind} · ${mailStates[m.state]??m.state}`);
       card.dataset.messageId=m.id;card.open=openMessages.has(m.id);
-      card.append(summary, make('p', new Date(m.created_at).toLocaleString() + ' · ' + m.id), window.MindPondOfficeMarkdown.render(m.body));
+      card.append(summary, make('p', new Date(m.created_at).toLocaleString() + ' · ' + m.id), window.MindPondUI.markdown(m.body));
       if(m.bodyTruncated)card.append(make('p','此处是正文摘要。'));
-      if(m.completion)card.append(make('h4','处理反馈'),window.MindPondOfficeMarkdown.render(m.completion));
+      if(m.completion)card.append(make('h4','处理反馈'),window.MindPondUI.markdown(m.completion));
       card.append(button('打开完整消息',async()=>{const current=beginDetailRead();const result=await api('role/message',{messageId:m.id});if(current() && !el('officeRoleInspector').open)showDetail('角色消息 · '+(mailStates[result.message.state]??result.message.state),result.message);}));if(m.state==='processing')card.append(button('中止 / 重新安排',()=>window.MindPondOfficeOperations?.recover({id:m.id,officeId:m.office_id??null})));messages.append(card);
     }
     if (!data.messages.length) messages.append(make('p', '尚无角色消息。'));
@@ -1449,7 +1439,7 @@
       window.MindPondOfficeCollaboration?.applyReplayLayout?.(player.meta,event.layoutId);
       el('officeReplayNow').textContent=`#${event.seq} · ${replayName(event.actorKey)} · ${eventLabel(event)}`;
       el('officeReplaySeek').value=String(index);const current=el('officeReplayCurrent');current.hidden=false;current.replaceChildren(make('h4',`#${event.seq} · ${replayName(event.actorKey)} · ${eventLabel(event)}`),make('small',new Date(event.ts).toLocaleString()));
-      const body=event.body;current.append(typeof body.body==='string'?window.MindPondOfficeMarkdown.render(body.body):make('p',(event.kind==='guided_task'?body.title:null)??body.result??body.action??body.summary??body.title??(body.materialId?'材料 '+body.materialId:body.itemId?'任务 '+body.itemId:'事件已记录')));
+      const body=event.body;current.append(typeof body.body==='string'?window.MindPondUI.markdown(body.body):make('p',(event.kind==='guided_task'?body.title:null)??body.result??body.action??body.summary??body.title??(body.materialId?'材料 '+body.materialId:body.itemId?'任务 '+body.itemId:'事件已记录')));
       if(event.kind==='guided_task'&&body.ownerName)current.append(make('p',
         body.previousOwnerName?'负责人 · '+body.previousOwnerName+' → '+body.ownerName:'负责人 · '+body.ownerName));
       if(body.reason)current.append(make('p',body.reason));
@@ -1794,10 +1784,10 @@
       const snippet=make('span',(m.body??'').replace(/\s+/g,' ').trim().slice(0,160));
       snippet.className='mail-snippet';
       summary.append(snippet);
-      row.append(summary,window.MindPondOfficeMarkdown.render(m.body));
+      row.append(summary,window.MindPondUI.markdown(m.body));
       if(m.bodyTruncated)row.append(make('p','此处为摘要。打开完整消息查看全部正文。'));
       if(m.state==='processing')row.append(button('中止 / 重新安排',()=>window.MindPondOfficeOperations?.recover(m)));
-      if(m.result)row.append(make('h4','处理反馈'),window.MindPondOfficeMarkdown.render(m.result));
+      if(m.result)row.append(make('h4','处理反馈'),window.MindPondUI.markdown(m.result));
       if(m.resultTruncated)row.append(make('p','处理反馈为摘要。打开完整消息查看全部反馈。'));
       row.append(button('打开完整消息',async()=>{const current=beginDetailRead();const r=await api('message',{officeId:state.office.office.id,messageId:m.id});if(current())showDetail('消息 · '+(mailStates[r.message.state]??r.message.state),r.message);}));
       row.append(button('查看相关经验',()=>window.MindPondOfficeCollaboration?.openLearning?.(m.id)));
@@ -2132,10 +2122,10 @@
     const message=typeof data?.body==='string'?data.body:typeof data?.body?.body==='string'?data.body.body:null;
     n.replaceChildren();
     if(message===null){n.append(make('pre',JSON.stringify(data,null,2)));return;}
-    n.append(window.MindPondOfficeMarkdown.render(message));
+    n.append(window.MindPondUI.markdown(message));
     const feedback=data.result??data.completion;
-    if(typeof feedback==='string'&&feedback.trim())n.append(make('h3','处理反馈'),window.MindPondOfficeMarkdown.render(feedback));
-    if(data.quote?.body){const quote=make('blockquote');quote.append(make('strong','回复原文 · '+(data.quote.senderName??'')),window.MindPondOfficeMarkdown.render(data.quote.body));n.prepend(quote);}
+    if(typeof feedback==='string'&&feedback.trim())n.append(make('h3','处理反馈'),window.MindPondUI.markdown(feedback));
+    if(data.quote?.body){const quote=make('blockquote');quote.append(make('strong','回复原文 · '+(data.quote.senderName??'')),window.MindPondUI.markdown(data.quote.body));n.prepend(quote);}
     const raw=make('details');raw.append(make('summary','原始记录'),make('pre',JSON.stringify(data,null,2)));n.append(raw);
   }
   function mergeRecords(previous, incoming) {

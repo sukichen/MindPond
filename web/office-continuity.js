@@ -1,7 +1,7 @@
 /* Human management of role working state; never uses role MCP credentials. */
 (() => {
   'use strict';
-  const node=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;};
+  const {node} = window.MindPondUI;
   const statuses={todo:'待办',doing:'进行中',blocked:'遇到阻塞',waiting:'等待中',done:'已完成',cancelled:'已取消'};
   const summaryFields={goal:'当前目标',progress:'已做到哪里',nextSteps:'接下来做什么',blockers:'阻塞与等待',constraints:'必须遵守的约束'};
   const stamp=value=>new Date(value).toLocaleString();
@@ -16,7 +16,7 @@
     const officeName=id=>id?'办公室 · '+(offices.find(o=>o.id===id)?.title||id):'角色自己的工作';
     const request=(path,args={})=>api('role/continuity'+path,{roleId:role.id,contextBudgetBytes:32768,...args});
     const act=(label,fn)=>{const b=node('button',label);b.type='button';b.onclick=async()=>{b.disabled=true;try{await fn();}catch(error){if(current())feedback.textContent=error.message;}finally{b.disabled=false;}};return b;};
-    const md=value=>window.MindPondOfficeMarkdown.render(value);
+    const md=value=>window.MindPondUI.markdown(value);
     function sources(items,card){if(!items?.length)return;const d=node('details');d.append(node('summary','来源与版本'));for(const ref of items)d.append(node('p',(ref.kind==='external'?ref.uri:ref.kind+' · '+ref.id)+(ref.revision!==undefined?' · '+ref.revision:'')));card.append(d);}
     function body(record,history=false){
       const box=node('article');box.className='office-continuity-card';
@@ -169,7 +169,7 @@
 
 // Shared management-only editor. No per-card fetches or model context overhead.
 window.MindPondTaskDefinition=(()=>{
-  const make=(tag,text)=>{const el=document.createElement(tag);if(text)el.textContent=text;return el;};
+  const {node: make, button} = window.MindPondUI;
   const fields={specialty:'专业',workType:'任务类型',difficulty:'难度',risk:'风险',workload:'工作量',verifiability:'可验证性'};
   const modes={'':'暂不指定',self:'自主',human:'用户',supervisor:'主管',automatic:'自动',independent:'独立',combined:'组合'};
   async function open(api,source,revision,confirmAction){
@@ -180,7 +180,6 @@ window.MindPondTaskDefinition=(()=>{
     async function close(){
       if(!busy&&(!dirty||await confirmAction('放弃尚未保存的任务分类和验收设置？')))dialog.close();
     }
-    const button=(title,handler)=>{const b=make('button',title);b.type='button';b.onclick=handler;return b;};
     const header=make('header');header.append(heading,button('关闭',close));
     status.setAttribute('role','status');
     dialog.append(header,status);
@@ -288,7 +287,7 @@ window.MindPondTaskDefinition=(()=>{
 })();
 
 window.MindPondTaskReview=(()=>{
-  const node=(tag,text)=>{const el=document.createElement(tag);if(text)el.textContent=text;return el;};
+  const {node} = window.MindPondUI;
   const labels={accept:'通过',revise:'要求返工',reject:'拒绝',unknown:'未验证'};
   const help={self:'自主交付只记录完成。需要时可另行验收。',human:'由管理用户确认。',supervisor:'由主管或管理用户确认。',
     automatic:'录入自动测试报告和通过数，由用户确认。不会执行脚本。',

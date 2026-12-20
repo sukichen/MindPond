@@ -1,8 +1,7 @@
 /* Human control and evidence views. Never treat a reported capability as a live host. */
 (() => {
     'use strict';
-    const node = (tag, text) => { const n = document.createElement(tag); if (text !== undefined)
-        n.textContent = text; return n; };
+    const {node} = window.MindPondUI;
     function mount({ getState, api: request, run, showDetail, showMaterial, setRoomTab, notice, confirmAction, download, fitScene }) {
         async function api(...args) { const { authEpoch, generation } = getState(); const data = await request(...args); if (!getState().logged || getState().authEpoch !== authEpoch || getState().generation !== generation)
             throw Error('当前页面或登录已变化，请重新打开。'); return data; }
@@ -69,7 +68,7 @@
                         if(p.note)card.append(node('p','补充备注 · '+p.note));
                     }
                     if (p.summary)
-                        card.append(window.MindPondOfficeMarkdown.render(p.summary));
+                        card.append(window.MindPondUI.markdown(p.summary));
                     if (kind === 'learning') {
                         card.classList.add('office-learning-node');
                         card.dataset.memory = p.memoryId;

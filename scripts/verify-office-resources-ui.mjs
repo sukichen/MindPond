@@ -1,4 +1,5 @@
 /** Execute actual UI module handlers with delayed/reordered responses. */
+import { loadPanel } from './helpers/panel.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
@@ -15,8 +16,8 @@ const all=root=>[root,...root.children.flatMap(all)],body=new Element('body'),ta
 const requests=[],downloaded=[],errors=[];let live=true;const state={logged:true,authEpoch:1,office:{office:{id:'office-a'}}};
 const api=(path,args)=>new Promise((resolve,reject)=>requests.push({path,args,resolve,reject}));
 const run=async(fn,b)=>{if(b?.disabled)return;if(b)b.disabled=true;try{await fn();}catch(error){errors.push(error);}finally{if(b)b.disabled=false;}};
-const context=vm.createContext({window:{crypto:webcrypto,MindPondOfficeMarkdown:{render:text=>new Element('markdown',text)}},document:{body,createElement:tag=>new Element(tag),querySelector:s=>s==='.office-workspace-tabs'?tabs:null,getElementById:()=>office},crypto:webcrypto,TextEncoder,Uint8Array,console});
-vm.runInContext(await fs.readFile(new URL('../web/office-resources.js',import.meta.url),'utf8'),context);
+const context=vm.createContext({window:{crypto:webcrypto},document:{body,createElement:tag=>new Element(tag),querySelector:s=>s==='.office-workspace-tabs'?tabs:null,getElementById:()=>office},crypto:webcrypto,TextEncoder,Uint8Array,console});
+vm.runInContext(await loadPanel('office-resources'),context);
 const tick=()=>new Promise(r=>setImmediate(r));
 const resources=context.window.MindPondOfficeResources.mount({getState:()=>state,api,run,setRoomTab(){},notice(){},confirmAction:async()=>true,download:(...args)=>downloaded.push(args)});
 const discussions=office.children.find(n=>n.id==='officeResource-discussions');discussions.hidden=false;
@@ -30,7 +31,7 @@ requests[3].resolve(page([{seq:1,authorName:'A',body:'First verified step',creat
 assert.equal(card.open,true);assert.equal(all(card).find(n=>n.tagName==='textarea'),draft);assert.equal(draft.value,'Keep this selected conclusion');assert(all(card).some(n=>n.textContent==='New verified step'));
 assert.equal(all(card).find(n=>n.textContent==='加载更早消息').hidden,true,'head refresh must advance the already loaded cursor; no phantom continuation');
 const post=seq=>({seq,body:'Post '+seq,created_at:1});
-const visiblePosts=()=>all(card).filter(n=>n.tagName==='markdown').map(n=>n.textContent);
+const visiblePosts=()=>all(card).filter(n=>n.className==='office-markdown').map(n=>n.children[0].textContent);
 let historyStart=requests.length;
 for(const fn of card.listeners.toggle)fn();
 assert.equal(requests[historyStart].path,'discussion-history');
@@ -68,8 +69,8 @@ const collaboration=await fs.readFile(new URL('../web/office-collaboration.js',i
  const pending=[],failures=[],root=new Element('body'),nav=new Element('nav'),view=new Element('section');root.append(nav,view);
  const currentState={logged:true,authEpoch:4,office:{office:{id:'approval-office'}}};
  const api2=(path,args)=>new Promise((resolve,reject)=>pending.push({path,args,resolve,reject}));
- const scope=vm.createContext({window:{crypto:webcrypto,MindPondOfficeMarkdown:{render:text=>new Element('markdown',text)}},document:{body:root,createElement:tag=>new Element(tag),querySelector:()=>nav,getElementById:()=>view},crypto:webcrypto,TextEncoder,Uint8Array,console});
- vm.runInContext(await fs.readFile(new URL('../web/office-resources.js',import.meta.url),'utf8'),scope);
+ const scope=vm.createContext({window:{crypto:webcrypto},document:{body:root,createElement:tag=>new Element(tag),querySelector:()=>nav,getElementById:()=>view},crypto:webcrypto,TextEncoder,Uint8Array,console});
+ vm.runInContext(await loadPanel('office-resources'),scope);
  const instance=scope.window.MindPondOfficeResources.mount({getState:()=>currentState,api:api2,run:async(fn,b)=>{if(b.disabled)return;b.disabled=true;try{await fn();}catch(e){failures.push(e);}finally{b.disabled=false;}},setRoomTab(){},notice(){},confirmAction:async()=>true,download(){}});
  const panel=view.children.find(n=>n.id==='officeResource-discussions');panel.hidden=false;
  const observed={phase:'needs_approval',joined:3,pendingRequests:1,pendingPosts:2,waiting:1,lastPostAt:1};
@@ -92,8 +93,8 @@ console.log('PASS real resource UI: current role scope, live discussion/draft pr
 {
  const pending=[],failures=[],notices=[],root=new Element('body'),nav=new Element('nav'),view=new Element('section');root.append(nav,view);
  const s={logged:true,authEpoch:5,office:{office:{id:'locked-office'}}};
- const scope=vm.createContext({window:{crypto:webcrypto,MindPondOfficeMarkdown:{render:text=>new Element('markdown',text)}},document:{body:root,createElement:tag=>new Element(tag),querySelector:()=>nav,getElementById:()=>view},crypto:webcrypto,TextEncoder,Uint8Array,console});
- vm.runInContext(await fs.readFile(new URL('../web/office-resources.js',import.meta.url),'utf8'),scope);
+ const scope=vm.createContext({window:{crypto:webcrypto},document:{body:root,createElement:tag=>new Element(tag),querySelector:()=>nav,getElementById:()=>view},crypto:webcrypto,TextEncoder,Uint8Array,console});
+ vm.runInContext(await loadPanel('office-resources'),scope);
  const instance=scope.window.MindPondOfficeResources.mount({getState:()=>s,api:(path,args)=>new Promise((resolve,reject)=>pending.push({path,args,resolve,reject})),run:async(fn,b)=>{if(b.disabled)return;b.disabled=true;try{await fn();}catch(e){failures.push(e);}finally{b.disabled=false;}},setRoomTab(){},notice:text=>notices.push(text),confirmAction:async()=>true,download(){}});
  const panel=view.children.find(n=>n.id==='officeResource-discussions');panel.hidden=false;
  const record=(revision,locked,lockRevision)=>({id:'lock-room',title:'Lock fixture',revision,locked,lockRevision,status:{phase:'no_wait_observed',joined:2,pendingRequests:0}});

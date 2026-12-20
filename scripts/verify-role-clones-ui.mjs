@@ -1,10 +1,11 @@
 /** Execute actual dispatch editor with deterministic DOM and delayed responses. */
+import { loadPanel } from './helpers/panel.mjs';
 import assert from 'node:assert/strict';import fs from 'node:fs/promises';import vm from 'node:vm';
 class Element{
  constructor(tag,text=''){Object.assign(this,{tagName:tag.toUpperCase(),textContent:text,children:[],listeners:{},value:'',hidden:false,disabled:false});}
  append(...nodes){this.children.push(...nodes);}replaceChildren(...nodes){this.children=[];this.append(...nodes);}setAttribute(k,v){this[k]=v;}addEventListener(k,f){(this.listeners[k]??=[]).push(f);}reportValidity(){return true;}
 }
-const source=await fs.readFile(new URL('../web/role-clones.js',import.meta.url),'utf8');
+const source=await loadPanel('role-clones');
 const window={},requests=[],busy=[],notices=[];let active=true,key=0,dirty=0;
 vm.runInNewContext(source,{window,document:{createElement:tag=>new Element(tag)},crypto:{randomUUID:()=>`key-${++key}`}});
 const container=new Element('section');window.MindPondRoleClones.mount({container,role:{id:'parent',name:'Parent',introduction:'Duty',principal:'human',state:'active'},current:()=>active,onBusy:b=>busy.push(b),onDirty:()=>dirty++,notice:v=>notices.push(v),confirmAction:async()=>true,api:(route,args)=>new Promise((resolve,reject)=>requests.push({route,args,resolve,reject}))});

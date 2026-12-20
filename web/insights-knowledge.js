@@ -4,9 +4,7 @@ window.MindPondKnowledge=(()=>{
   const scopes={role:'角色',office:'办公室',project:'项目',shared:'共享'};
   const stages={presented:'已展示',selected:'候选提示',delivered:'宿主报告送达',expanded:'展开',used:'报告采用',rejected:'报告拒绝',
     recalled:'已召回',unassessed:'未评价',verified:'用户核对'};
-  function node(tag,text){
-    const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;
-  }
+  const {node} = window.MindPondUI;
   async function mount(container,api){
     const status=node('p'),controls=node('div'),main=node('div'),admin=node('div');
     const root=node('section');root.className='office-continuity';status.setAttribute('role','status');

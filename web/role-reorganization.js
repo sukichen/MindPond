@@ -1,9 +1,7 @@
 /* Human-only, explicit preview/apply. No polling replaces selections or drafts. */
 (() => {
  'use strict';
- const el=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;};
- const button=(text,fn)=>{const b=el('button',text);b.type='button';b.onclick=fn;return b;};
- const label=(text,input)=>{const l=el('label',text);l.append(input);return l;};
+ const {node: el, button, label} = window.MindPondUI;
  const kinds={memories:'记忆',scripts:'脚本',tasks:'任务',checkpoints:'工作摘要',artifacts:'附件',offices:'办公室'};
  function mount({container,role,api,current,onDirty,onBusy=()=>{},complete}){
   const form=el('form'),fields=el('fieldset'),mode=el('select'),name=el('input'),intro=el('textarea'),target=el('select'),checkpoint=el('select'),picker=el('section'),kind=el('select'),query=el('input'),list=el('div'),chosen=el('p'),status=el('p'),impact=el('section');

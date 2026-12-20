@@ -1,6 +1,6 @@
 /* Human-only operational view. Server observations never imply host execution. */
 (()=>{'use strict';
- const node=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;};
+ const {node} = window.MindPondUI;
  const bytes=n=>n==null?'未知':n>=1073741824?(n/1073741824).toFixed(1)+' GiB':n<1048576?(n/1024).toFixed(0)+' KiB':(n/1048576).toFixed(1)+' MiB';
  window.MindPondOfficeOperations={mount({getState,api,run,showDetail,notice,confirmAction,download,openOffice,refreshOffice}){
   let generation=0,recoveryGeneration=0,loading=false,capacityDraft=null,activeActions=0;

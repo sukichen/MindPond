@@ -1,11 +1,6 @@
 /** Read-only manager projection, shared by the role directory and office. */
 window.MindPondTaskInsights=(()=>{
-  const el=(tag,text,cls)=>{
-    const node=document.createElement(tag);
-    if(text!=null)node.textContent=text;
-    if(cls)node.className=cls;
-    return node;
-  };
+  const {node: el} = window.MindPondUI;
   const states={queued:'待领取',todo:'待办',working:'进行中',doing:'进行中',blocked:'阻塞',waiting:'等待',
     review:'待验收',done:'已完成',cancelled:'已取消'};
   const missing={disabled:'效能记录已关闭',no_observations:'当前记录档位下暂无进度变化',no_timeline:'当前档位下没有执行轨迹',

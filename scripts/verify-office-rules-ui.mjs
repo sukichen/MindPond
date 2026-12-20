@@ -1,4 +1,5 @@
 /** Exercise the real small rule editor with delayed replies and auth changes. */
+import { loadPanel } from './helpers/panel.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
@@ -15,7 +16,7 @@ assert(scriptTags.some(s=>s[1].includes('office-rules.js'))&&scriptTags.some(s=>
 for(const script of scriptTags)if(/src=/.test(script[1]))assert.equal(script[2].trim(),'','external script tags must close before the next entry');
 const all=n=>[n,...n.children.flatMap(all)],body=new Element('body'),requests=[],notices=[],confirmations=[];
 const state={logged:true,authEpoch:1},window={},context=vm.createContext({window,document:{body,createElement:tag=>new Element(tag)},crypto:webcrypto,TextEncoder});
-vm.runInContext(await fs.readFile(new URL('../web/office-rules.js',import.meta.url),'utf8'),context);
+vm.runInContext(await loadPanel('office-rules'),context);
 const editor=window.MindPondOfficeRules.mount({getState:()=>state,api:(path,args)=>new Promise((resolve,reject)=>requests.push({path,args,resolve,reject})),notice:text=>notices.push(text),confirmAction:async text=>{confirmations.push(text);return true;}});
 const policy={revision:0,rules:[{id:'memory',title:'Memory',text:'Remember verified lessons',frequency:'balanced'}],defaults:[{id:'memory',title:'Memory',text:'Remember verified lessons',frequency:'balanced'}],levels:[{id:'off',label:'关闭'},{id:'light',label:'每8次'},{id:'balanced',label:'每4次'},{id:'strong',label:'每次'},...[16,32,64,128].map(n=>({id:'every'+n,label:'每'+n+'次'}))]};
 const resolveGet=()=>requests.at(-1).resolve(structuredClone(policy));const tick=()=>new Promise(r=>setImmediate(r));

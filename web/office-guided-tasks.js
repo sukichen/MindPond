@@ -1,8 +1,7 @@
 /* The task view reads durable task state. Opening a card never claims work. */
 (() => {
   'use strict';
-  const node=(tag,text)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;return el;};
-  const label=(text,input)=>{const el=node('label',text);el.append(input);return el;};
+  const {node, label} = window.MindPondUI;
   const names={queued:'待领取',working:'进行中',blocked:'遇到阻塞',review:'已交付 · 待验收',done:'已完成',cancelled:'已取消'};
   const events={created:'创建任务',claim:'领取任务',block:'报告阻塞',submit:'提交交付',accepted:'正式验收',
     revision_requested:'要求修订',cancel:'取消任务',reassign:'改派任务',progress:'报告进展',guide:'更新任务指导',
@@ -132,7 +131,7 @@
     const consoleTime=new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
     const stamp=at=>consoleTime.format(at);
     const badge=(title,state)=>{const result=styled('span','office-console-badge',title);result.title=title;result.dataset.state=state;return result;};
-    const markdown=value=>window.MindPondOfficeMarkdown.render(value);
+    const markdown=value=>window.MindPondUI.markdown(value);
     const preview=(tag,cls,value)=>{const el=styled(tag,cls,value);el.title=value;return el;};
     const empty=text=>styled('p','office-console-empty',text);
     let dashboardKey='',dashboardVersion=0,dashboardLoading=false,consoleData=null,consoleDirty=false;
@@ -903,7 +902,7 @@
         for(const record of page.records){
           const card=node('article');card.className='office-item';
           card.append(node('strong',record.payload.title),node('small',' · '+memberName(record.role_id)+' · '+new Date(record.created_at).toLocaleString()),
-            window.MindPondOfficeMarkdown.render(record.payload.summary));
+            window.MindPondUI.markdown(record.payload.summary));
           for(const materialId of record.payload.materialIds??[])card.append(button('查看关联材料',()=>showMaterial(materialId,0)));
           sharedProgress.append(card);
         }
@@ -919,7 +918,7 @@
         }
       };
       body.append(button('查看共享进展',()=>viewProgress()),sharedProgress);
-      const markdown=window.MindPondOfficeMarkdown.render;
+      const markdown=window.MindPondUI.markdown;
       const content=(parent,name,value)=>{
         if(value)parent.append(node('strong',name),markdown(value));
       };

@@ -292,7 +292,7 @@ window.MindPondMemoryWorkspace = function mountMemoryWorkspace({
     reading.replaceChildren();
     $('memoryTabs').hidden=!data;
     if(data){
-      const body=window.MindPondOfficeMarkdown.render(data.node.content);
+      const body=window.MindPondUI.markdown(data.node.content);
       body.classList.add('memory-markdown');
       const meta=text('div','','reading-meta');
       for(const x of data.node.dimensions||[])meta.append(text('span',dimensionLabel(x),'badge'));

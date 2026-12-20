@@ -1,6 +1,6 @@
 /** Actual operations UI: delayed responses, recovery replay and human-only diagnostics. */
+import { loadPanel } from './helpers/panel.mjs';
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import {webcrypto} from 'node:crypto';
 class Element{
@@ -12,7 +12,7 @@ const elements=Object.fromEntries(['officeOperations','officeOperationsStatus','
 const calls=[],errors=[],downloads=[],notices=[];const state={logged:true,authEpoch:1,appView:'officeOperations',office:{office:{id:'room'},seats:[{id:'seat'}]},data:{characters:{roles:[{id:'role',name:'Synthetic role',state:'active'}],mappings:[{role_id:'role',seat_id:'seat'}]}}};
 const run=async fn=>{try{return await fn();}catch(e){errors.push(e);}};
 const events={};const context=vm.createContext({window:{addEventListener(name,fn){events[name]=fn;}},document:{hidden:false,createElement:t=>new Element(t),getElementById:id=>elements[id]},setInterval(){return 1;},clearInterval(){},crypto:webcrypto,console});
-vm.runInContext(await fs.readFile(new URL('../web/office-operations.js',import.meta.url),'utf8'),context);
+vm.runInContext(await loadPanel('office-operations'),context);
 const api=(route,input)=>new Promise((resolve,reject)=>calls.push({route,input,resolve,reject}));
 const operations=context.window.MindPondOfficeOperations.mount({getState:()=>state,api,run,showDetail(){elements.officeDetail.replaceChildren();},notice:(...v)=>notices.push(v),confirmAction:async()=>true,download:(...v)=>downloads.push(v),openOffice(){},refreshOffice:async()=>{}});
 const all=n=>[n,...n.children.flatMap(all)],button=(root,text)=>all(root).find(n=>n.tagName==='button'&&n.textContent===text),tick=()=>new Promise(r=>setImmediate(r));

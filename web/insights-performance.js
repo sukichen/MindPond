@@ -1,15 +1,7 @@
 /* Optional management surface. A comparison never starts or dispatches work. */
 window.MindPondPerformance=(()=>{
   'use strict';
-  const el=(tag,text,style)=>{
-    const node=document.createElement(tag);
-    if(text!=null)node.textContent=text;
-    if(style)node.className=style;
-    return node;
-  };
-  const button=(text,run)=>{
-    const b=el('button',text);b.type='button';b.onclick=run;return b;
-  };
+  const {node: el, button} = window.MindPondUI;
   const card=(label,value,hint)=>{
     const box=el('div');box.append(el('small',label),el('strong',value),el('small',hint));return box;
   };

@@ -383,7 +383,7 @@ class MailNode {
 const mailElements=Object.fromEntries(['officeContainers','officeRoomMessages','officeMessageStatus'].map(id=>[id,new MailNode('div')]));
 const mailState={office:{office:{id:'room'}},mail:null};
 const mailContext=vm.createContext({state:mailState,mailRenderVersions:new WeakMap(),mailStates:{pending:'待处理',processing:'处理中',archived:'已处理'},
-  el:id=>mailElements[id],make:(tag,text)=>new MailNode(tag,text),button:text=>new MailNode('button',text),window:{MindPondOfficeMarkdown:{render:text=>new MailNode('article',text)}}});
+  el:id=>mailElements[id],make:(tag,text)=>new MailNode(tag,text),button:text=>new MailNode('button',text),window:{MindPondUI:{markdown:text=>new MailNode('article',text)}}});
 vm.runInContext(source.slice(source.indexOf('  function renderFacilities('),source.indexOf('  async function loadMail(')),mailContext);
 const message={id:'one',seq:1,state:'processing',senderName:'A',recipientName:'B',sentAt:1,body:'Review evidence'};
 mailContext.renderFacilities({revision:1,messages:[message],containers:[]});

@@ -1,6 +1,6 @@
 // Operator-only isolated experiments. Do not put a management session in a worker.
 window.MindPondExperiments=(()=>{
-  const element=(tag,text)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;return n;};
+  const {node: element} = window.MindPondUI;
   const ratio=value=>value==null?'未知':(100*value).toFixed(1)+'%';
   const usd=value=>value==null?'未知':'$'+value/1e6;
   const methods={'B0/B3':'裸 Agent → 完整角色','B0/B1':'仅增加专业提示','B1/B2':'仅增加记忆','B2/B3':'仅增加技能与脚本',

@@ -5,7 +5,7 @@ const state = { spaces: [], dimensions:null, view: 'search', page: 0, selected: 
 const busy = new WeakSet();
 let memoryKeys={};
 const assignmentSelection=new Map();let memoryRoles=[],memoryOffices=[],memoryMcpUrl=null,memoryConnected=false,searchRevision=0,libraryRevision=0;
-const text = (tag, value, cls) => { const n = document.createElement(tag); n.textContent = value ?? ''; if (cls) n.className = cls; return n; };
+const {node: text} = window.MindPondUI;
 const empty = (title, note) => { const n = text('div', '', 'empty'); n.append(text('strong', title), text('span', note)); return n; };
 const badge = (value, cls = '') => text('span', value, 'badge ' + cls);
 const when = ts => ts ? new Date(ts).toLocaleString('zh-CN') : '—';
@@ -246,7 +246,7 @@ function card(n, result = false) {
   const actions=text('div','','row card-actions');
   actions.append(button('查看详情',()=>openMemory(n.id)),button('添加给角色',()=>assignMemories([n])));
   header.append(tags,actions);
-  const rendered=window.MindPondOfficeMarkdown.render(n.content);rendered.classList.add('memory-markdown');c.append(header,rendered);
+  const rendered=window.MindPondUI.markdown(n.content);rendered.classList.add('memory-markdown');c.append(header,rendered);
   if(result){const label=text('label','','check'),box=document.createElement('input');box.type='checkbox';box.className='memory-assignment-check';box.setAttribute('aria-label','选择分配 '+n.content.slice(0,38));box.checked=assignmentSelection.has(n.id);box.onchange=()=>{if(box.checked)assignmentSelection.set(n.id,n);else assignmentSelection.delete(n.id);$('assignSelected').disabled=!assignmentSelection.size;$('assignmentCount').textContent='已选择 '+assignmentSelection.size+' 条记忆';};label.prepend(box);header.prepend(label);}
   if(n.content.length>300 || n.content.split('\n').length>7){
     rendered.classList.add('is-short');

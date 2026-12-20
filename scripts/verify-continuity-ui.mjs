@@ -1,4 +1,5 @@
 /** Actual continuity UI handlers with deterministic out-of-order HTTP replies. */
+import { loadPanel } from './helpers/panel.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
@@ -12,8 +13,8 @@ class Element{
  remove(){if(this.parent)this.parent.children=this.parent.children.filter(n=>n!==this);}
 }
 const body=new Element('body'),requests=[];let live=true;
-const context=vm.createContext({document:{createElement:tag=>new Element(tag),body},window:{MindPondOfficeMarkdown:{render:value=>new Element('markdown',value)}},Option:function(label,value){this.tagName='option';this.textContent=label;this.value=value;},crypto:{randomUUID:()=>String(Math.random())},console});
-vm.runInContext(await fs.readFile(new URL('../web/office-continuity.js',import.meta.url),'utf8'),context);
+const context=vm.createContext({document:{createElement:tag=>new Element(tag),body},window:{},Option:function(label,value){this.tagName='option';this.textContent=label;this.value=value;},crypto:{randomUUID:()=>String(Math.random())},console});
+vm.runInContext(await loadPanel('office-continuity'),context);
 const mount=context.window.MindPondRoleContinuity.mount,container=new Element('section');
 const api=(path,args)=>new Promise((resolve,reject)=>requests.push({path,args,resolve,reject}));
 mount({container,role:{id:'role-a'},offices:[],api,current:()=>live,notice(){},confirmAction:async()=>true});

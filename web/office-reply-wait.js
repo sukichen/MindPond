@@ -1,12 +1,7 @@
 /* Human policy editor. Polling never replaces an unsaved draft or another login. */
 (()=>{
  'use strict';
- const el=(tag,text)=>{
-  const node=document.createElement(tag);
-  if(text!==undefined)node.textContent=text;
-  return node;
- };
-
+ const {node: el} = window.MindPondUI;
  function mount({container,api,current,onSaved=()=>{}}){
   let policy=null,dirty=false,busy=false,pending=null,draftPolicy=null;
   const form=el('form'),fields=el('fieldset'),toggle=el('input'),input=el('input');
