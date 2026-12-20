@@ -1,4 +1,5 @@
 /** Authenticated HTTP Office + Memory, two harnesses, isolated real SQLite. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -23,13 +24,13 @@ try{
  const connect=async(host:keyof typeof tokens,memory=true)=>{const c=new Client({name:'fictional-'+host,version:'1'});clients.push(c);await c.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:'+port+(memory?'/memory/mcp':'/mcp')),{requestInit:{headers:{Authorization:'Bearer '+tokens[host]}}}));return c;};
  const memory=await connect('codex'),office=await connect('codex',false),target=await connect('opencode'),targetOffice=await connect('opencode',false);
  const raw=(name:string,args:any={},chat='worker',c=memory,host='codex')=>c.callTool({name,arguments:args,_meta:{[host==='codex'?'threadId':'ai.opencode/sessionID']:chat}});
- const call=async(name:string,args:any={},chat='worker',c=memory,host='codex')=>{const result:any=await raw(name,args,chat,c,host);assert(!result.isError,JSON.stringify(result));return JSON.parse(result.content[0].text);};
+ const call=async(name:string,args:any={},chat='worker',c=memory,host='codex')=>toolJson(await raw(name,args,chat,c,host),'ok');
  const action=(tool:string,args:any={},chat='worker',c=memory,host='codex')=>call('memory_action',{tool,arguments:args},chat,c,host);
- const deny=async(tool:string,args:any,code:string,chat='worker',c=memory,host='codex')=>{const r:any=await raw('memory_action',{tool,arguments:args},chat,c,host);assert(r.isError,JSON.stringify(r));assert.equal(JSON.parse(r.content[0].text).error.code,code,JSON.stringify(r));};
+ const deny=async(tool:string,args:any,code:string,chat='worker',c=memory,host='codex')=>{const r:any=await raw('memory_action',{tool,arguments:args},chat,c,host);assert(r.isError,JSON.stringify(r));assert.equal(toolJson(r).error.code,code,JSON.stringify(r));};
  const signed=async(client:Client,chat:string,tool:string,args:any,model:string)=>{
    const hostContext=signHostSession(chat,tool,args,tokens.opencode,Date.now(),{id:model,provider:'fixture'});
    const response:any=await client.callTool({name:tool,arguments:{...args,hostContext}});
-   assert(!response.isError,JSON.stringify(response));return JSON.parse(response.content[0].text);
+   assert(!response.isError,JSON.stringify(response));return toolJson(response);
  };
  const roles=[];for(const chat of ['worker','peer']){const application=await call('role_application',{action:'submit',name:'Fictional '+chat,introduction:'Maintain the verified fixture task and preserve unfinished commitments',reason:'Continuity regression',key:'apply'},chat,office);roles.push(await approveRole(graph, application, admin));}
  const role=roles[0];
@@ -38,7 +39,7 @@ try{
  assert.match(malformed.content[0].text,/memory_brief requires task/);
  const badTitle:any=await raw('memory_action',{tool:'memory_continuity_task',arguments:{reason:'test',key:'long',
    task:{id:'check',status:'doing',expectedRevision:0,progress:'ok',title:'x'.repeat(201)}}});
- const guidance=JSON.parse(badTitle.content[0].text).error;
+ const guidance=toolJson(badTitle).error;
  assert.equal(guidance.field,'task.title');assert.match(guidance.nextAction,/task.progress/);
  const app=await call('role_application',{action:'submit',name:'OpenCode QA',introduction:'Synthetic',reason:'Signed model',key:'qa'},'qa',targetOffice,'opencode');
  const qa=await approveRole(graph, app, admin);
@@ -77,7 +78,7 @@ try{
  const rawResult:any=await memory.callTool({name:'memory_action',arguments:{tool:'memory_task_create',
    arguments:{goal:'Probe unknown model',key:'unknown',start:true}},_meta:{threadId:'peer',
    'mindpond/verifiedModel':{id:'forged',provider:'forged'},'mindpond/localModel':{id:'local',provider:'other'}}});
- const check=JSON.parse(rawResult.content[0].text);
+ const check=toolJson(rawResult);
  const unknown=(await graph.taskRecording.roleSummary({roleId:roles[1].roleId,taskId:check.taskId,officeId:null},admin)).timeline!;
  assert.equal(unknown.environments[1].source,'unknown');
  assert.equal(unknown.environments[1].model,null);
@@ -119,7 +120,7 @@ try{
  while(cursor){const p=await call('memory_resume',{cursor,contextBudgetBytes:6500});for(const t of p.tasks){assert(!seen.has(t.id));seen.add(t.id);}cursor=p.nextCursor;}
  assert.equal(seen.size,4);
  await action('memory_continuity_task',{task:{...task,id:'changed-pagination'},key:'change-page',reason:'A new commitment invalidates the prior page snapshot'});
- const stalePage:any=await raw('memory_resume',{cursor:firstPage.nextCursor,contextBudgetBytes:6500});assert(stalePage.isError);assert.equal(JSON.parse(stalePage.content[0].text).error.code,'stale_version');
+ const stalePage:any=await raw('memory_resume',{cursor:firstPage.nextCursor,contextBudgetBytes:6500});assert(stalePage.isError);assert.equal(toolJson(stalePage).error.code,'stale_version');
  const taskPage=await action('memory_continuity_tasks',{state:'all',contextBudgetBytes:6500});assert(taskPage.nextCursor);const taskPage2=await action('memory_continuity_tasks',{state:'all',contextBudgetBytes:6500,cursor:taskPage.nextCursor});assert(!taskPage2.records.some((t:any)=>taskPage.records.some((p:any)=>p.id===t.id)));
  console.log('PASS whole-response budgets, complete-record pagination and stale snapshot cursors');
 
@@ -174,7 +175,7 @@ try{
  await deny('memory_task_claim',{uid:pending.uid,expectedRevision:1},'scope_denied');
  const synced=await call('role_sync',{},'worker',office);assert.equal(synced.resume.tool,'memory_resume');
  const targetRequest=(await call('role_sync',{},'new-chat',targetOffice,'opencode')).activation;
- const registered=(await graph.roles.registry(admin)).roles.find((r:any)=>r.id===role.roleId);
+ const registered=(await graph.roles.registry(admin)).roles.find(r=>r.id===role.roleId);assert(registered);
  // Hold a public checkpoint after its call identity is captured but before its
  // write transaction. A second SQLite connection switches the actual binding.
  const switcher=new GraphMemory('.',{dbPath:file});await switcher.init();
@@ -184,7 +185,7 @@ try{
  const pendingWrite=raw('memory_action',{tool:'memory_continuity_checkpoint',arguments:{expectedRevision:1,summary:{...summary,progress:'Must not overwrite after role moves'},key:'during-switch',reason:'Race fixture'}});
  await entered;
  try{await switcher.roles.activate({requestId:targetRequest.id,roleId:role.roleId,expectedRevision:registered.revision},admin);}finally{release();graph.roleContinuity.checkpoint=originalCheckpoint;await switcher.close();}
- const fenced:any=await pendingWrite;assert(fenced.isError);assert.equal(JSON.parse(fenced.content[0].text).error.code,'scope_denied');
+ const fenced:any=await pendingWrite;assert(fenced.isError);assert.equal(toolJson(fenced).error.code,'scope_denied');
  assert.equal((await call('memory_resume')).mode,'human');
  await deny('memory_continuity_task',{task:{...task,expectedRevision:5},key:'old-chat',reason:'Must not overwrite after move'},'invalid_input');
  const moved=await call('memory_resume',{contextBudgetBytes:65536},'new-chat',target,'opencode');assert.equal(moved.role.id,role.roleId);assert(moved.tasks.some((t:any)=>t.id===task.id));assert(moved.checkpoints.some((p:any)=>p.officeId==='room'));
@@ -218,7 +219,7 @@ try{
  assert((await graph.roleContinuity.resume({roleId:role.roleId,human:true},{contextBudgetBytes:65536})).checkpoints.some((p:any)=>p.officeId==='room'));
  assert(moved.tasks.some((t:any)=>t.uid===pending.uid&&t.intake.origin==='manager'));
  const impact=await graph.officeCollaboration.impact({kind:'role',id:role.roleId},admin);assert(impact.counts.workingTasks>0&&impact.counts.workingHistory>0);
- const deleting=(await graph.roles.registry(admin)).roles.find((r:any)=>r.id===role.roleId);
+ const deleting=(await graph.roles.registry(admin)).roles.find(r=>r.id===role.roleId);assert(deleting);
  await graph.roles.deleteRole({roleId:role.roleId,expectedRevision:deleting.revision},admin);
  for(const table of ['role_continuity_checkpoints','role_continuity_tasks','role_continuity_history','role_continuity_receipts'])assert.equal((await db.get('SELECT COUNT(*) n FROM '+table+' WHERE role_id=?',[role.roleId])).n,0);
  assert(await graph.getNodeById(evidence.id),'Deleting working state must not delete independent canonical knowledge');

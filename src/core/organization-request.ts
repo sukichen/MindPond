@@ -556,13 +556,13 @@ export class OrganizationRequestStore {
     if (!row) throw new MindPondError('invalid_input', 'organization request not found', { field: 'requestId', retryable: false, nextAction: '用 memory_organization_request_start 创建新请求' });
     const afterSeq = Number.isInteger(opts.afterSeq) && opts.afterSeq! >= 0 ? opts.afterSeq! : 0;
     const limit = Math.min(500, Math.max(1, opts.limit ?? 100));
-    const events = await this.db.all<any>(
+    const events = await this.db.all<{seq:number;event_id:string;type:string;payload:string;ts:number}[]>(
       'SELECT seq, event_id, type, payload, ts FROM organization_request_events WHERE request_id = ? AND seq > ? ORDER BY seq LIMIT ?',
       [requestId, afterSeq, limit]);
     const latest = await this.db.get<any>('SELECT COALESCE(MAX(seq), 0) AS seq FROM organization_request_events WHERE request_id = ?', [requestId]);
     return {
       requestId, latestSeq: latest?.seq ?? 0,
-      events: events.map((e: any) => ({ seq: e.seq, eventId: e.event_id, type: e.type, payload: JSON.parse(e.payload), ts: e.ts })),
+      events: events.map(e => ({ seq: e.seq, eventId: e.event_id, type: e.type, payload: JSON.parse(e.payload), ts: e.ts })),
     };
   }
 }

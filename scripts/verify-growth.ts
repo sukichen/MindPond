@@ -107,7 +107,7 @@ try {
     await assert.rejects(g.finishHostWork({...done,workId:firstLease.id,leaseToken:firstLease.leaseToken}),/stale_work_lease/);
     await sql.run('UPDATE host_work SET lease_until=0,attempts=5 WHERE id=?',[recovered.id]);
     assert.equal(await g.claimHostWork(scope.spaceId,scope.memoryType),null);
-    assert.equal((await g.listHostWork(scope.spaceId,scope.memoryType)).find(w=>w.id===recovered.id).status,'failed');
+    assert.equal((await g.listHostWork(scope.spaceId,scope.memoryType)).find(w=>w.id===recovered.id)?.status,'failed');
     await g.retryHostWork(recovered.id,'Fixture verified retry cause');
     const retried=await g.claimHostWork(scope.spaceId,scope.memoryType);assert.equal(retried!.attempts,1);
     await g.finishHostWork({...done,workId:retried!.id,leaseToken:retried!.leaseToken});

@@ -1,4 +1,5 @@
 /** Actual separate HTTP MCP catalogs, multiplexed native chats and owner isolation. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -42,7 +43,7 @@ try {
     const catalog = (await office.listTools()).tools;
     assert(catalog.some(t => t.name === 'role_application'));
     assert(catalog.every(t => !t.name.startsWith('memory_')));
-    const call = async (c: Client, name: string, args: any = {}, session?: string) => { const r: any = await c.callTool({ name, arguments: args, ...(session ? { _meta: { 'ai.opencode/sessionID': session } } : {}) }); return { r, data: JSON.parse(r.content[0].text) }; };
+    const call = async (c: Client, name: string, args: any = {}, session?: string) => { const r: any = await c.callTool({ name, arguments: args, ...(session ? { _meta: { 'ai.opencode/sessionID': session } } : {}) }); return { r, data: toolJson(r) }; };
     const apply = async (session: string) => { const { r, data } = await call(office, 'role_application', { action: 'submit', name: session, introduction: 'Fictional role', reason: 'Isolation regression', key: 'apply' }, session); assert(!r.isError, JSON.stringify(data)); return approveRole(graph, data, admin); };
     const a = await apply('chat-a'), b = await apply('chat-b');
     assert.notEqual(a.roleId, b.roleId, 'fixed config label must not override per-call native session');
@@ -279,7 +280,7 @@ try {
     console.log('PASS owner isolation, independent copies and explicit human management');
     // Codex uses _meta.threadId, including on a shared transport with an old
     // fixed installation label. The same textual ID in OpenCode is distinct.
-    const codexCall=async(c:Client,name:string,args:any={},threadId='chat-a')=>{const r:any=await c.callTool({name,arguments:args,_meta:{threadId}});return {r,data:JSON.parse(r.content[0].text)};};
+    const codexCall=async(c:Client,name:string,args:any={},threadId='chat-a')=>{const r:any=await c.callTool({name,arguments:args,_meta:{threadId}});return {r,data:toolJson(r)};};
     assert.equal((await codexCall(office,'role_sync')).data.state,'unregistered');
     const codexRoles=[];
     for(const threadId of ['chat-a','chat-b']){
@@ -343,7 +344,7 @@ try {
     offset=0;
     await graph.curation.configure((await graph.curation.status()).revision,curatorGrant);
     assert((await graph.curation.status()).selected);
-    const currentRole=(await graph.roles.registry(admin)).roles.find((r:any)=>r.id===a.roleId);
+    const currentRole=(await graph.roles.registry(admin)).roles.find(r=>r.id===a.roleId);assert(currentRole);
     await graph.roles.activate({requestId:newChat.data.activation.id,roleId:a.roleId,expectedRevision:currentRole.revision},admin);
     await assert.rejects(()=>call(pinned,'memory_identity',{},'pinned-new-chat'),(e:any)=>e.code===401,'a switch revokes downloaded role credentials too');
     assert.equal((await graph.curation.status()).selected,null,'a new binding cannot inherit a curator grant');

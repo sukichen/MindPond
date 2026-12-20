@@ -85,9 +85,11 @@ export * from './graph-types.js';
 const logger = createModuleLogger('graph-memory');
 const personalProfile = "domain_kind='personal' AND domain_id='default' AND session_id IS NULL";
 
-// ============================================
-// Database
-// ============================================
+const actionLogSelect='SELECT id,ts,action,node_id AS nodeId,edge_id AS edgeId,from_id AS fromId,to_id AS toId,weight,reason FROM memory_action_log';
+type LogEntry = {
+  id:number; ts:number; action:string; nodeId:string|null; edgeId:string|null;
+  fromId:string|null; toId:string|null; weight:number|null; reason:string|null;
+};
 
 export class GraphMemory {
   private textIndexReady=false;
@@ -1297,8 +1299,8 @@ export class GraphMemory {
   async claimHostWork(spaceId:string,memoryType:string,domain:MemoryDomainRef={kind:'personal',id:'default'}) {return this.growthWrite(() => this.growth.workClaim(spaceId,memoryType,domain));}
   async finishHostWork(input:Parameters<GrowthStore['workFinish']>[0]) {return this.growthWrite(() => this.growth.workFinish(input));}
   async listHostWork(spaceId:string,memoryType:string,domain:MemoryDomainRef={kind:'personal',id:'default'}) {
-    const rows=await this.db!.all<any>('SELECT id,status,attempts,available_at,lease_until,payload,receipt FROM host_work WHERE domain_kind=? AND domain_id=? AND space_id=? AND memory_type=? ORDER BY available_at DESC LIMIT 100',[domain.kind,domain.id,spaceId,memoryType]);
-    return rows.map((r:any)=>({...r,payload:JSON.parse(r.payload),receipt:r.receipt ? {...JSON.parse(r.receipt),leaseToken:undefined} : null}));
+    const rows=await this.db!.all<{id:string;status:string;attempts:number;available_at:number;lease_until:number|null;payload:string;receipt:string|null}[]>('SELECT id,status,attempts,available_at,lease_until,payload,receipt FROM host_work WHERE domain_kind=? AND domain_id=? AND space_id=? AND memory_type=? ORDER BY available_at DESC LIMIT 100',[domain.kind,domain.id,spaceId,memoryType]);
+    return rows.map(r=>({...r,payload:JSON.parse(r.payload),receipt:r.receipt ? {...JSON.parse(r.receipt),leaseToken:undefined} : null}));
   }
   /** References belong to the private source. No mutation or backlink is made
    * in the team's knowledge, and a team search cannot traverse these backwards. */
@@ -1784,21 +1786,20 @@ export class GraphMemory {
       for (const d of readable) params.push(d.kind, d.id);
     }
     const limit = Math.min(200, Math.max(1, opts.limit ?? 50));
-    const rows = await this.db!.all<any>('SELECT * FROM memory_action_log ' + (where.length ? 'WHERE ' + where.join(' AND ') : '') + ' ORDER BY id DESC LIMIT ?', [...params, limit + 1]);
-    const hasMore = rows.length > limit;
-    const log = rows.slice(0, limit).map((r: any) => ({ id: r.id, ts: r.ts, action: r.action, nodeId: r.node_id, edgeId: r.edge_id, fromId: r.from_id, toId: r.to_id, weight: r.weight, reason: r.reason }));
-    const actions = opts.context ? [...new Set(log.map((r:any)=>r.action))].map(action=>({action})) : await this.db!.all<any>('SELECT DISTINCT action FROM memory_action_log ORDER BY action');
-    return { log, nextCursor: hasMore ? log.at(-1)?.id : null, actions: actions.map((r: any) => r.action) };
+    const log = await this.db!.all<LogEntry[]>(actionLogSelect + (where.length ? ' WHERE ' + where.join(' AND ') : '') + ' ORDER BY id DESC LIMIT ?', [...params, limit + 1]);
+    const hasMore = log.length > limit;
+    if (hasMore) log.pop();
+    const actions = opts.context ? [...new Set(log.map(r => r.action))]
+      : (await this.db!.all<{action:string}[]>('SELECT DISTINCT action FROM memory_action_log ORDER BY action')).map(r => r.action);
+    return { log, nextCursor: hasMore ? log.at(-1)?.id : null, actions };
   }
 
   /** Forward-only cursor for the operator activity stream. Rows are never replayed
    * after a reconnect that supplies the last delivered id. */
   async actionLogAfter(afterId: number, limit = 100) {
     if (!Number.isSafeInteger(afterId) || afterId < 0) throw new Error('Invalid action cursor');
-    const rows = await this.db!.all<any[]>(
-      'SELECT id,ts,action,node_id AS nodeId,edge_id AS edgeId,from_id AS fromId,to_id AS toId,weight,reason FROM memory_action_log WHERE id > ? ORDER BY id ASC LIMIT ?',
+    return this.db!.all<LogEntry[]>(actionLogSelect + ' WHERE id > ? ORDER BY id ASC LIMIT ?',
       [afterId, Math.min(200, Math.max(1, limit))]);
-    return rows;
   }
 
   async memoryEditHistory(nodeId:string,context?:DomainReadContext,limit=50) {

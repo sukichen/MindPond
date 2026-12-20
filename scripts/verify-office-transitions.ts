@@ -1,3 +1,4 @@
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Role location, attention and knowledge authority are distinct. Exercise the
@@ -27,8 +28,8 @@ try{
  async function connect(endpoint:string){const client=new Client({name:'synthetic-transition',version:'1'});clients.push(client);await client.connect(new StreamableHTTPClientTransport(new URL(base+endpoint),{requestInit:{headers:{Authorization:'Bearer '+token}}}));return client;}
  const office=await connect('/mcp'),memory=await connect('/memory/mcp');
  const raw=(client:Client,name:string,args:any={},chat='worker')=>client.callTool({name,arguments:args,_meta:{threadId:chat}});
- async function call(client:Client,name:string,args:any={},chat='worker'){const result:any=await raw(client,name,args,chat);assert(!result.isError,JSON.stringify(result));return JSON.parse(result.content[0].text);}
- async function deny(client:Client,name:string,args:any,chat='worker'){const result:any=await raw(client,name,args,chat);assert(result.isError,'Expected denial: '+name);const error=JSON.parse(result.content[0].text).error;assert(['scope_denied','not_found','invalid_input'].includes(error.code),JSON.stringify(result));return error;}
+ async function call(client:Client,name:string,args:any={},chat='worker'){return toolJson(await raw(client,name,args,chat),'ok');}
+ async function deny(client:Client,name:string,args:any,chat='worker'){const result:any=await raw(client,name,args,chat);assert(result.isError,'Expected denial: '+name);const error=toolJson(result).error;assert(['scope_denied','not_found','invalid_input'].includes(error.code),JSON.stringify(result));return error;}
  const roles:any[]=[];
  for(const chat of ['worker','peer','outside']){const app=await call(office,'role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Transition fixture',reason:'User authorized test',key:'apply'},chat);roles.push(await approveRole(graph, app, admin));}
  const seats=(prefix:string)=>roles.slice(0,2).map((r,n)=>({id:prefix+'-'+n,roleId:r.roleId,label:'Duty '+n,role:'member'}));

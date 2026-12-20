@@ -1,3 +1,4 @@
+import {toolJson} from './helpers/tool-json.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Transport, identity, task state, and the temporary-to-durable discussion boundary. */
 import assert from 'node:assert/strict';
@@ -36,7 +37,7 @@ try{
   async function call(chat:string,name:string,args:Record<string,unknown>,errorCode?:string) {
     const envelope=['office_guided_task','office_artifact'].includes(name)?{responseBudgetBytes:65536}:{};
     const result:any=await client!.callTool({name,arguments:{...args,...envelope},_meta:{threadId:chat}});
-    const payload=JSON.parse(result.content[0].text);
+    const payload=toolJson(result);
     if(errorCode){
       assert(result.isError,JSON.stringify(result));
       assert.equal(payload.error.code,errorCode,JSON.stringify(payload));
@@ -55,7 +56,7 @@ try{
     assert.deepEqual(application.statusCall,{tool:'role_application',arguments:{action:'status'}});
     assert.equal((await call(chat,application.statusCall.tool,application.statusCall.arguments)).application.id,application.applicationId);
     const approved=await graph.roles.review({applicationId:application.applicationId,expectedRevision:application.revision,action:'approve'},human);
-    role[chat]=approved.roleId;
+    assert(approved.roleId);role[chat]=approved.roleId;
   }
   for(const officeId of ['studio','other'])await seedHistoricalOffice(graph,{
     id:officeId,title:officeId,state:'active',expectedRevision:0,
@@ -92,7 +93,7 @@ try{
   const durable=await store.createTask({},1,{method:'tools/call',params:{
     name:'office_wait_task',arguments:{afterTaskChange:0,waitMs:4000}
   }});
-  const payload=JSON.parse(((await store.getTaskResult(durable.taskId)).content as Array<{text:string}>)[0].text);
+  const payload=toolJson(await store.getTaskResult(durable.taskId));
   assert.equal(payload.status,'task_update');
   assert.deepEqual(payload.nextCall,wake.nextCall);
   assert.deepEqual(payload.resume,wake.resume);
@@ -114,12 +115,17 @@ try{
     client.callTool({name:'role_sync',arguments:{responseBudgetBytes:2048},_meta:{threadId:'worker'}}),
     memory.callTool({name:'memory_identity',arguments:{},_meta:{threadId:'worker'}})
   ]);
-  assert.equal(officeIdentity.isError??false,false);
-  assert.deepEqual(officeIdentity.structuredContent?.identity,memoryIdentity.structuredContent?.identity);
-  assert.equal(officeIdentity.structuredContent?.pondId,memoryIdentity.structuredContent?.pondId);
-  assert.deepEqual(officeIdentity.structuredContent?.identity,{
+  assert(!officeIdentity.isError && !memoryIdentity.isError);
+  const receipt=(data:unknown)=>{
+    assert(data && typeof data==='object' && 'identity' in data && 'pondId' in data);
+    assert(data.identity && typeof data.identity==='object' && 'bindingId' in data.identity);
+    return {identity:data.identity,pondId:data.pondId};
+  };
+  const officeBadge=receipt(officeIdentity.structuredContent);
+  assert.deepEqual(officeBadge,receipt(memoryIdentity.structuredContent));
+  assert.deepEqual(officeBadge.identity,{
     protocol:'mindpond.chat-identity.v1',mode:'role',roleId:role.worker,
-    bindingId:(memoryIdentity.structuredContent!.identity as any).bindingId,bindingEpoch:1,hostId:'fixture',chat:{source:'codex',id:'worker'}
+    bindingId:officeBadge.identity.bindingId,bindingEpoch:1,hostId:'fixture',chat:{source:'codex',id:'worker'}
   });
   const sync=await call('worker','role_sync',{});
   assert.equal(sync.guidedTaskAttention.kind,'assignment');
@@ -242,8 +248,9 @@ try{
   };
   const artifactId=await upload('office');
   const privateArtifact=await upload('role');
+  const fullEvidence='Detailed reproducibility transcript retained only on the task';
   const delivery={summary:'ABI and command verified',checks:[
-    {criterion:'Reproduction command',status:'verified',materialId,artifactId},
+    {criterion:'Reproduction command',status:'verified',materialId,artifactId,evidence:fullEvidence},
     {criterion:'Second architecture',status:'not_verified',observed:'Skipped: runner unavailable'},
     {criterion:'Offline dependency version',status:'verified',conclusion:'fail',evidence:'Cache contains 1.3; expected 1.4',evidenceVersion:'candidate-1'},
     {criterion:'Restore on secondary node',status:'not_verified'},
@@ -277,7 +284,7 @@ try{
   const preview=overview.tasks.find((t:any)=>t.id===taskId);
   assert(preview.needsAttention && preview.reviewSuggested);
   assert.equal(preview.checks[0].artifactId,artifactId);
-  assert(!JSON.stringify(preview).includes(delivery.checks[0].evidence));
+  assert(!JSON.stringify(preview).includes(fullEvidence));
   assert.deepEqual((await task('lead',preview.nextCall.arguments)).task.delivery,delivery);
   await task('guest',{action:'review_queue'},'scope_denied');
   const review={action:'review',taskId,expectedRevision:submitted.revision,verdict:'revise',note:'Attach the exact command',key:'return'};
@@ -837,12 +844,12 @@ try{
       note:'New owner delivery',key:'submit'})).task;
     await graph.guidedTasks.run({action:'review',officeId:transferOffice,taskId:original.id,expectedRevision:fresh.revision,
       verdict:'accept',note:'Verified the new delivery',key:'accept'},human);
-    const timeline=(await graph.building.replay({action:'page',officeId:transferOffice},human)).events.filter((e:any)=>e.kind==='guided_task');
+    const timeline=(await graph.building.replay({action:'page',officeId:transferOffice},human)).events?.filter(e=>e.kind==='guided_task');assert(timeline);
     assert.deepEqual(timeline.map((e:any)=>e.body.action),['created','claim','progress','submit','reassign','claim','submit','accepted']);
     assert.equal(timeline[4].body.previousAttempt.result,'Preserve this delivery');
     for(const roleId of [role.guest,role.worker]){
       const replay=await graph.building.replay({action:'page',officeId:transferOffice,roleId,keyOnly:true},human);
-      assert(replay.events.some((e:any)=>e.body.action==='reassign'));
+      assert(replay.events?.some(e=>e.body.action==='reassign'));
     }
     const currentActivity=await graph.guidedTasks.console({officeId:transferOffice,activity:'task'},human);
     assert.equal(currentActivity.activity.length,timeline.length,'console and replay share durable task events');
@@ -996,7 +1003,8 @@ try{
     const afterDisconnect=await issue();
     const consoleReport=(await graph.guidedTasks.console({officeId},human)).tasks.find(task=>task.id===fencedTask.id);
     assert.equal(consoleReport?.handoffOutcome,'writer_busy');
-    const profile=(await graph.roles.state(human)).roles!.find((item:any)=>item.id===role.worker)!;
+    const state=await graph.roles.state(human);assert('roles' in state);
+    const profile=state.roles.find(item=>item.id===role.worker);assert(profile);
     await graph.roles.disconnect({roleId:role.worker,expectedRevision:profile.revision,bindingId:fenced!.bindingId},human);
     assert.equal((await graph.officeExecutions.receipt(officeId,fencedTask.id))?.state,'superseded');
     assert(!(await graph.officeModelChecks.list(['fixture'],human)).some(check=>check.diagnosticId===diagnostic.diagnosticId));

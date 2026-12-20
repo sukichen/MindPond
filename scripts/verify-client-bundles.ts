@@ -1,4 +1,5 @@
 /** Generated configurations cannot select human domains or administrative catalogs. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -39,7 +40,7 @@ try{
  const merged=await clientLaunch(bundles[2].directory,[],{OPENCODE_CONFIG_CONTENT:JSON.stringify({mcp:{other:{type:'local',command:['other']}},instructions:['existing.md']})});
  assert(JSON.parse(merged.env.OPENCODE_CONFIG_CONTENT!).mcp.other);
  await assert.rejects(clientLaunch(bundles[2].directory,[],{OPENCODE_CONFIG_CONTENT:JSON.stringify({mcp:{mindpond:{}}})}),/already declares/);
- const call=async(c:Client,name:string,args:any={},threadId?:string)=>{const r:any=await c.callTool({name,arguments:args,...(threadId?{_meta:{threadId}}:{})});return {r,data:JSON.parse(r.content[0].text)};};
+ const call=async(c:Client,name:string,args:any={},threadId?:string)=>{const r:any=await c.callTool({name,arguments:args,...(threadId?{_meta:{threadId}}:{})});return {r,data:toolJson(r)};};
  for(let i=0;i<3;i++){
   const env=i===0?parsed.transport.env:i===1?claude.mcpServers.mindpond.env:open.mcp.mindpond.environment;
   const client=new Client({name:'bundle-test',version:'1'});clients.push(client);

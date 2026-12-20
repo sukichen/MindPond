@@ -1,4 +1,5 @@
 /** Real MCP + raw HTTP + isolated SQLite/disk; all credentials/files are synthetic. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -49,8 +50,8 @@ try{
  const {base} = network;
  const transport=new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}});const client=new Client({name:'synthetic-artifacts',version:'1'});clients.push(client);await client.connect(transport);
  const raw=(name:string,args:any={},chat='a')=>client.callTool({name,arguments:args,_meta:{threadId:chat}});
- const call=async(name:string,args:any={},chat='a')=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
- const denied=async(args:any,code:string,chat='a',name='office_artifact')=>{const r:any=await raw(name,args,chat);assert(r.isError,JSON.stringify(r));let parsed;try{parsed=JSON.parse(r.content[0].text);}catch{assert.equal(code,'invalid_input');assert.match(r.content[0].text,/validat|invalid|argument/i);return;}assert.equal(parsed.error.code,code,JSON.stringify(r));};
+ const call=async(name:string,args:any={},chat='a')=>toolJson(await raw(name,args,chat),'ok');
+ const denied=async(args:any,code:string,chat='a',name='office_artifact')=>{const r:any=await raw(name,args,chat);assert(r.isError,JSON.stringify(r));let parsed;try{parsed=toolJson(r);}catch{assert.equal(code,'invalid_input');assert.match(r.content[0].text,/validat|invalid|argument/i);return;}assert.equal(parsed.error.code,code,JSON.stringify(r));};
  const roles:any[]=[];
  for(const chat of ['a','b','c']){const application=await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Generic files only',reason:'Artifact regression',key:'apply'},chat);roles.push(await approveRole(graph, application, admin));}
  const seats=roles.slice(0,2).map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Synthetic duty',role:'member'}));await graph.roles.configureOffice({id:'room',title:'Synthetic office',state:'active',expectedRevision:0,seats},admin);await graph.roles.configureOffice({id:'outside',title:'Synthetic other office',state:'active',expectedRevision:0,seats:[{id:'outside-seat',roleId:roles[2].roleId,label:'Other',role:'member'}]},admin);
@@ -58,7 +59,7 @@ try{
  const headers=(chat='a',extra:Record<string,string>={})=>({Authorization:'Bearer '+token,'X-MindPond-Meta':JSON.stringify({threadId:chat}),...extra});
  const bytes=Buffer.concat([Buffer.from([0,255,1,128]),Buffer.from('任意原始字节🙂\n'),randomBytes(768*1024)]);
  const prepare=(data=bytes,extra:any={},chat='a')=>call('office_artifact',{action:'prepare',filename:'证据.bin',mime:'application/octet-stream',size:data.length,sha256:sha(data),key:randomUUID(),...extra},chat);
- const put=(id:string,data:Buffer,chat='a',extra:Record<string,string>={})=>fetch(base+'/artifacts/'+id+'/content',{method:'PUT',headers:headers(chat,extra),body:data});
+ const put=(id:string,data:Buffer<ArrayBuffer>,chat='a',extra:Record<string,string>={})=>fetch(base+'/artifacts/'+id+'/content',{method:'PUT',headers:headers(chat,extra),body:data});
  const get=(id:string,chat='a',extra:Record<string,string>={})=>fetch(base+'/artifacts/'+id+'/content',{headers:headers(chat,extra)});
  const privateFile=await prepare();const id=privateFile.artifact.artifactId;
  assert(!JSON.stringify(privateFile).includes(bytes.subarray(0,16).toString('base64')));assert.equal(privateFile.artifact.state,'pending');
@@ -126,7 +127,7 @@ try{
 
  // Existing generic connection identity and pinned-role credentials use the same byte plane.
  const genericTransport=new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+otherToken,'X-MindPond-Identity':'connection'}}});const generic=new Client({name:'synthetic-generic',version:'1'});clients.push(generic);await generic.connect(genericTransport);
- const genericCall=async(name:string,arguments_:any)=>{const r:any=await generic.callTool({name,arguments:arguments_});assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
+ const genericCall=async(name:string,arguments_:any)=>{return toolJson(await generic.callTool({name,arguments:arguments_}),'ok');};
  const application=await genericCall('role_application',{action:'submit',name:'Generic file role',introduction:'Files',reason:'Synthetic',key:'apply'});await approveRole(graph, application, admin);
  const genericMeta=await genericCall('office_artifact',{action:'prepare',filename:'generic.txt',mime:'text/plain',size:4,sha256:sha(Buffer.from('file')),key:'file'});
  const genericHeaders={Authorization:'Bearer '+otherToken,'X-MindPond-Identity':'connection'};
@@ -185,7 +186,7 @@ try{
  if(process.platform!=='win32'){assert.equal((await fs.stat(graph.artifacts.directory)).mode&0o777,0o700);const blob=(await db.get('SELECT storage_key FROM office_artifacts WHERE id=?',[id])).storage_key;assert.equal((await fs.stat(path.join(graph.artifacts.directory,blob))).mode&0o777,0o600);}
  const badSymlink=await prepare(Buffer.from('safe'));await put(badSymlink.artifact.artifactId,Buffer.from('safe'));const symlinkKey=(await db.get('SELECT storage_key FROM office_artifacts WHERE id=?',[badSymlink.artifact.artifactId])).storage_key;const outside=path.join(dir,'outside.txt');await fs.writeFile(outside,'private');await fs.unlink(path.join(graph.artifacts.directory,symlinkKey));if(process.platform!=='win32'){await fs.symlink(outside,path.join(graph.artifacts.directory,symlinkKey));const response=await get(badSymlink.artifact.artifactId);assert.equal(response.status,500);assert(!(await response.text()).includes(outside));}
  const reservations:string[]=[];let quotaDenied=false;
- for(let n=0;n<12;n++){const reply:any=await raw('office_artifact',{action:'prepare',filename:'quota.bin',mime:'application/octet-stream',size:1024*1024,sha256:sha(Buffer.from('synthetic placeholder')),key:'quota-'+n});if(reply.isError){assert.equal(JSON.parse(reply.content[0].text).error.code,'payload_too_large');quotaDenied=true;break;}reservations.push(JSON.parse(reply.content[0].text).artifact.artifactId);}
+ for(let n=0;n<12;n++){const reply:any=await raw('office_artifact',{action:'prepare',filename:'quota.bin',mime:'application/octet-stream',size:1024*1024,sha256:sha(Buffer.from('synthetic placeholder')),key:'quota-'+n});if(reply.isError){assert.equal(toolJson(reply).error.code,'payload_too_large');quotaDenied=true;break;}reservations.push(toolJson(reply).artifact.artifactId);}
  assert(quotaDenied,'global quota includes reservations, not only finished files');for(const artifactId of reservations)await call('office_artifact',{action:'delete',artifactId});
  const abandoned=await prepare(Buffer.from('pending'));now+=3600001;assert.equal((await call('office_artifact',{action:'get',artifactId:abandoned.artifact.artifactId})).artifact.state,'expired');assert.equal((await put(abandoned.artifact.artifactId,Buffer.from('pending'))).status,410);await graph.artifacts.sweep();
  console.log('PASS lifecycle: expiry/deletion revokes bytes, metadata-only tombstones fence retries, archived correspondence survives, private modes, symlink refusal and bounded owned-attempt cleanup');

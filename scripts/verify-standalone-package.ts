@@ -1,4 +1,5 @@
 /** Real tarball install in a clean directory; no parent node_modules symlinks. */
+import {toolJson} from './helpers/tool-json.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -85,7 +86,7 @@ try {
   try {
     await remoteClient.connect(new StdioClientTransport({command:path.join(temp,'node_modules/.bin/mindpond-mcp-remote'),args:['--url',`http://127.0.0.1:${networkPort}/memory/mcp`,'--token-file',networkToken],env,stderr:'pipe'}));
     const denied=await remoteClient.callTool({name:'memory_identity',arguments:{}});assert(denied.isError);
-    const identity:any=await remoteClient.callTool({name:'memory_identity',arguments:{},_meta:{threadId:'package-thread'}});assert(!identity.isError);assert.equal(JSON.parse(identity.content[0].text).identity.protocol,'mindpond.layered-memory.v2');
+    const identity:any=await remoteClient.callTool({name:'memory_identity',arguments:{},_meta:{threadId:'package-thread'}});assert(!identity.isError);assert.equal(toolJson(identity).identity.protocol,'mindpond.layered-memory.v2');
     const remoteSave=await remoteClient.callTool({name:'memory_save',arguments:{content:'Installed network entry writes to the approved role.',idempotencyKey:'package-network'},_meta:{threadId:'package-thread'}});
     assert(!remoteSave.isError);assert((await fs.stat(path.join(temp,'network.db'))).isFile());
   }finally{await remoteClient.close();}
@@ -139,7 +140,7 @@ try {
   assert.deepEqual(configuration.definitions.slice(0,5).map((d:any)=>d.id),['profile','commitment','environment','work','practice']);
   assert(configuration.definitions.every((d:any)=>!d.label.includes('兼容')));
   for (const route of ['/', '/health', '/assets/graph-renderer.js', '/assets/marked.js', '/licenses/third-party.txt']) {
-    const response = await fetch(`http://127.0.0.1:${port}${route}`, { signal: AbortSignal.timeout(5000) });
+    const response: Response = await fetch(`http://127.0.0.1:${port}${route}`, { signal: AbortSignal.timeout(5000) });
     assert.equal(response.status, 200, route);
     if (route.endsWith('.js')) assert.match(response.headers.get('content-type')!, /javascript/);
     await response.arrayBuffer();

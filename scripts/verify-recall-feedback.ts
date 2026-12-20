@@ -20,13 +20,13 @@ async function main() {
     if (recall.results.length !== 1 || recall.results[0].node.id !== node.id) throw new Error('recall did not return its seed');
     const readEvents = await first.actionLogPage({action:'memory_read',limit:10});
     if (readEvents.log.length !== 1 || readEvents.log[0].nodeId !== node.id) throw new Error('delivered recall result did not produce a node-local read event');
-    if (readEvents.log[0].reason.includes(node.content)) throw new Error('read event duplicated private content');
+    if (!readEvents.log[0].reason || readEvents.log[0].reason.includes(node.content)) throw new Error('read event duplicated private content');
     if (JSON.parse(readEvents.log[0].reason).path?.[0] !== node.id) throw new Error('read event did not preserve the actual recall path');
     const cursor = readEvents.log[0].id;
     if ((await first.actionLogAfter(cursor)).length !== 0) throw new Error('forward cursor replayed old actions');
     await first.getNodeById(node.id,{trackAccess:true});
     const expanded = await first.actionLogAfter(cursor);
-    if (expanded.length !== 1 || expanded[0].action !== 'memory_read' || !expanded[0].reason.includes('expand')) throw new Error('tracked direct read did not enter the live stream');
+    if (expanded.length !== 1 || expanded[0].action !== 'memory_read' || !expanded[0].reason?.includes('expand')) throw new Error('tracked direct read did not enter the live stream');
     for(const identity of [{runId:'wrong',hostId:'host-1'},{runId:'run-1',hostId:'wrong'}]){
       await assert.rejects(first.reportRecallFeedback({recallId:recall.recallId,...identity,decisions:[{memoryId:node.id,disposition:'used'}]}),error=>{
         const shape=toStructuredError(error);return shape.code==='scope_denied'&&!!shape.nextAction;

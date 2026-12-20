@@ -39,7 +39,7 @@ export class RoleReorganization{
    case 'offices':sql='SELECT DISTINCT o.id,o.title label,s.role detail FROM role_seats rs JOIN office_seats s ON s.id=rs.seat_id JOIN offices o ON o.id=s.office_id WHERE rs.role_id=? AND s.enabled=1';args=[r.id];break;
    case 'checkpoints':sql="SELECT scope id,json_extract(payload,'$.goal') label,CASE WHEN scope='' THEN '角色进度' ELSE '办公室进度' END detail FROM role_continuity_checkpoints WHERE role_id=?";args=[r.id];break;
   }
-  const rows=await this.db.all<Row[]>('SELECT * FROM ('+sql+") WHERE (? IS NULL OR id>?) AND instr(lower(label),lower(?))>0 ORDER BY id LIMIT 31",[...args,i.after??null,i.after??null,i.query]);
+  const rows=await this.db.all<{id:string;label:string;detail:string}[]>('SELECT * FROM ('+sql+") WHERE (? IS NULL OR id>?) AND instr(lower(label),lower(?))>0 ORDER BY id LIMIT 31",[...args,i.after??null,i.after??null,i.query]);
   return {records:rows.slice(0,30).map(r=>({...r,label:r.label.slice(0,i.kind==='memories'?150:200)})),hasMore:rows.length>30,nextAfter:rows.length>30?rows[29].id:null};
  }
  private async snapshot(i:Input){

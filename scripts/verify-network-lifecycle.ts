@@ -1,3 +1,4 @@
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole,type ApprovedRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 import {memoryAccess} from '../src/core/memory-access.js';
@@ -25,8 +26,8 @@ try{
  network = await testGateway(graph,{configuration:async()=>({version:2,grants:tokens.map((token,i)=>({principal:'human',agentId:'host',credentialId:'credential-'+i,tokenHash:tokenDigest(token),domains:[],toolProfile:'office' as const,...(i?{assignmentIds:['seat-a']}:{})}))})});
  const {base} = network;
  async function connect(endpoint:string,index=0){const client=new Client({name:'synthetic-client',version:'1'}),transport=new StreamableHTTPClientTransport(new URL(base+endpoint),{requestInit:{headers:{Authorization:'Bearer '+tokens[index]}}});clients.push(client);await client.connect(transport);return {client,transport};}
- async function call(client:Client,name:string,args:any={},chat='worker'){const result:any=await client.callTool({name,arguments:args,_meta:{threadId:chat}});assert(!result.isError,JSON.stringify(result));return JSON.parse(result.content[0].text);}
- async function denied(client:Client,name:string,args:any={}){const result:any=await client.callTool({name,arguments:args,_meta:{threadId:'worker'}});assert(result.isError,'Expected restricted credential denial: '+name);const data=JSON.parse(result.content[0].text);assert(['scope_denied','not_found'].includes(data.error?.code),'Must deny access rather than fail schema validation: '+JSON.stringify(data));return data;}
+ async function call(client:Client,name:string,args:any={},chat='worker'){const result:any=await client.callTool({name,arguments:args,_meta:{threadId:chat}});assert(!result.isError,JSON.stringify(result));return toolJson(result);}
+ async function denied(client:Client,name:string,args:any={}){const result:any=await client.callTool({name,arguments:args,_meta:{threadId:'worker'}});assert(result.isError,'Expected restricted credential denial: '+name);const data=toolJson(result);assert(['scope_denied','not_found'].includes(data.error?.code),'Must deny access rather than fail schema validation: '+JSON.stringify(data));return data;}
  const office=await connect('/mcp'),restrictedOffice=await connect('/mcp',1),memory=await connect('/memory/mcp'),restricted=await connect('/memory/mcp',1);
  const roles: ApprovedRole[]=[];
  for(const chat of ['worker','peer']){const application=await call(office.client,'role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Fixture',reason:'User authorized regression',key:'apply'},chat);roles.push(await approveRole(graph, application, admin));}
@@ -56,7 +57,7 @@ try{
  assert.equal((await (graph as any).db.get('SELECT state FROM office_discussion_members WHERE room_id=? AND role_id=?',[protectedMeeting.room.id,roles[0].roleId])).state,'joined','narrow grants must never eject the role from a valid active discussion');
  assert.equal(narrowSync.discussions.activeUnavailable,true);assert(!JSON.stringify(narrowSync.discussions).includes('Restricted meeting sentinel'));
  assert.equal((await call(restrictedOffice.client,'office_wait',{waitMs:100})).status,'discussion');
- const blockedTake:any=await restrictedOffice.client.callTool({name:'office_receive',arguments:{action:'take',key:'narrow-focus'},_meta:{threadId:'worker'}});assert(blockedTake.isError);assert.equal(JSON.parse(blockedTake.content[0].text).error.code,'invalid_input');
+ const blockedTake:any=await restrictedOffice.client.callTool({name:'office_receive',arguments:{action:'take',key:'narrow-focus'},_meta:{threadId:'worker'}});assert(blockedTake.isError);assert.equal(toolJson(blockedTake).error.code,'invalid_input');
  await call(office.client,'office_discussion',{action:'leave',summary:'Regression summary: checked the current state; no additional notification.',key:randomUUID(),id:protectedMeeting.room.id});
  // Exercise the extended send window on the real Streamable HTTP transport.
  const send=call(office.client,'office_message',{action:'send',officeId:'allowed',recipient:roles[1].roleId,body:'Synthetic extended wait',key:'extended-wait',waitForReply:true,waitSeconds:1800});
@@ -96,6 +97,7 @@ try{
  assert.deepEqual((await requestAccess.offices()).map(o=>o.id),[],'cached request access must recheck current office membership');
  assert.deepEqual((await call(restricted.client,'memory_identity')).offices,[]);assert.equal((await call(restricted.client,'memory_get',{nodeId:own.id})).owner.id,roles[0].roleId);
  const registry=await graph.roles.registry(admin),role=registry.roles.find((r:any)=>r.id===roles[0].roleId);
+ assert(role?.binding_id);
  await graph.roles.disconnect({roleId:role.id,expectedRevision:role.revision,bindingId:role.binding_id},admin);
  assert.equal((await call(restricted.client,'memory_identity')).owner.kind,'user','an explicitly disconnected chat retains ordinary human access as designed');
  assert.equal((await call(restricted.client,'memory_get',{nodeId:hidden.id})).owner.kind,'office');

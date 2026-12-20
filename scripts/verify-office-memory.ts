@@ -1,4 +1,5 @@
 /** Exercise real MCP handlers and writer-time authorization, without model calls. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -30,8 +31,8 @@ try{
  async function connect(options:Parameters<typeof createOwnerMemoryServer>[1]={}){const service=createOwnerMemoryServer(graph,options),client=new Client({name:'fixture',version:'1'}),[a,b]=InMemoryTransport.createLinkedPair();services.push(service);clients.push(client);await Promise.all([service.server.connect(a),client.connect(b)]);return client;}
  const local=await connect(),remote=await connect({trusted:roles[0].actor});
  const raw=async(c:Client,name:string,args:any={},chat?:string)=>c.callTool({name,arguments:args,...(chat?{_meta:{threadId:chat}}:{})});
- const call=async(c:Client,name:string,args:any={},chat?:string)=>{const r:any=await raw(c,name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
- const denied=async(c:Client,name:string,args:any={},chat?:string)=>{const r:any=await raw(c,name,args,chat);assert(r.isError,'Expected denial: '+name);return JSON.parse(r.content[0].text);};
+ const call=async(c:Client,name:string,args:any={},chat?:string)=>toolJson(await raw(c,name,args,chat),'ok');
+ const denied=async(c:Client,name:string,args:any={},chat?:string)=>{const r:any=await raw(c,name,args,chat);assert(r.isError,'Expected denial: '+name);return toolJson(r);};
  assert.equal((await call(local,'memory_identity',{},'worker')).owner.id,roles[0].roleId,'stdio native metadata resolves role, never human fallback');
  assert.equal((await denied(local,'memory_identity')).error.code,'identity_required','unidentified local calls must never become human');
  assert.equal((await call(local,'memory_save',{content:'Unbound human lesson',idempotencyKey:'human'},'unapproved')).owner.kind,'user');

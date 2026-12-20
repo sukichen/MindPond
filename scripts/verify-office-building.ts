@@ -1,4 +1,5 @@
 /** Real HTTP MCP, clean initialization, neutral messages and arbitrary containers. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import { COLLABORATION_LEARNING } from '../src/core/collaboration-learning.js';
@@ -59,10 +60,10 @@ try {
     assert(Buffer.byteLength(COLLABORATION_LEARNING)<512,'the collaboration reminder stays bounded');
     const raw = (client: Client, name: string, input: any = {}) => client.callTool({ name, arguments: name==='office_receive'?{action:'list',...input}:input },undefined,{timeout:name==='office_wait'?360000:60000});
     const call = async (client: Client, name: string, input: any = {}) => {
-      let result=await raw(client,name,input),payload=JSON.parse((result.content[0] as any).text);
+      let result=await raw(client,name,input),payload=toolJson(result);
       if(payload.paged){let full='',offset=0;
-        for(let n=0;n<1000;n++){const page=await raw(client,'office_context',{action:'page',id:payload.id,offset});assert(!page.isError);const p=JSON.parse((page.content[0] as any).text);full+=p.text;if(p.nextOffset===null)break;assert(p.nextOffset>offset);offset=p.nextOffset;}
-        result=JSON.parse(full);payload=JSON.parse((result.content[0] as any).text);
+        for(let n=0;n<1000;n++){const page=await raw(client,'office_context',{action:'page',id:payload.id,offset});assert(!page.isError);const p=toolJson(page);full+=p.text;if(p.nextOffset===null)break;assert(p.nextOffset>offset);offset=p.nextOffset;}
+        result=JSON.parse(full);payload=toolJson(result);
       }
       assert(!result.isError,JSON.stringify(result));return payload;
     };

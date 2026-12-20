@@ -1,4 +1,5 @@
 /** Public HTTP and stdio bridge enforce the same role identity and distinct catalogs. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -24,7 +25,7 @@ try{
  const {base} = network;
  const connect=async(id:string,endpoint='/mcp',credential=tokens.get(id)!)=>{const c=new Client({name:'fixture',version:'1'});clients.push(c);await c.connect(new StreamableHTTPClientTransport(new URL(base+endpoint),{requestInit:{headers:{Authorization:'Bearer '+credential,'X-MindPond-Session':'same-installation'}}}));return c;};
  for(const endpoint of ['/mcp','/memory/mcp'])await assert.rejects(connect('unbound-account',endpoint),(e:any)=>e.code===403,'account-domain credentials cannot enter either role MCP endpoint');
- const call=async(c:Client,name:string,args:any={},threadId?:string)=>{const r:any=await c.callTool({name,arguments:args,...(threadId?{_meta:{threadId}}:{})});let data;try{data=JSON.parse(r.content[0].text);}catch{data={message:r.content[0].text};}return {r,data};};
+ const call=async(c:Client,name:string,args:any={},threadId?:string)=>{const r:any=await c.callTool({name,arguments:args,...(threadId?{_meta:{threadId}}:{})});let data;try{data=toolJson(r);}catch{data={message:r.content[0].text};}return {r,data};};
  const office=await connect('one'),office2=await connect('two'),memory=await connect('one','/memory/mcp'),memory2=await connect('two','/memory/mcp');
  assert((await office.listTools()).tools.every(t=>!t.name.startsWith('memory_')));assert((await memory.listTools()).tools.every(t=>t.name.startsWith('memory_')));
  const roles=[];

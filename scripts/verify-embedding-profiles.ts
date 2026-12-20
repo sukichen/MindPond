@@ -67,14 +67,14 @@ try{
  release();const raced=await build as any;assert.equal(raced.skipped,1);
  assert.equal((await db.get("SELECT COUNT(*) n FROM memory_profile_vectors WHERE memory_id=?",[slow.id])).n,0);
  await graph.buildRetrievalProfile('fixture',64);
- assert.equal((await graph.retrievalProfiles()).profiles.find((p:any)=>p.id==='fixture')?.coverage.complete,true);
+ assert.equal((await graph.retrievalProfiles()).profiles.find((p:any)=>p.id==='fixture')?.coverage?.complete,true);
  await graph.activateRetrievalProfile('same-model-gpu');assert.equal((await graph.retrievalProfiles()).activeProfile,'same-model-gpu');
  const peer=new GraphMemory('.',{dbPath:path.join(dir,'fixture.db'),retrieval:{profiles:[{profile},{profile:{...profile,id:'same-model-gpu',label:'GPU alias'},runtime:{device:'auto'}}]},retrievalDependencies:{artifactDigest:async()=> 'public-fixture-digest',encoder}});
  await peer.init();try{assert.equal((await peer.retrievalProfiles()).activeProfile,'same-model-gpu');assert.deepEqual(await (peer as any).profileRetrieval.startupProfiles(),['same-model-gpu']);const shared=await peer.search({query:'Public',sessionId:'scope-a'});assert.equal(shared.retrieval?.profile?.selected,'same-model-gpu');assert(shared.every(hit=>hit.node.id!==foreign.id));
  const later=await graph.saveMemory('Public durable finding after profile activation',{domain:{kind:'personal',id:'default'}});
  await assert.rejects(peer.search({query:'Public',retrievalProfile:'same-model-gpu'}),/pending vectors/);
  const deadline=Date.now()+12000;let complete=false;
- while(Date.now()<deadline){complete=!!(await peer.retrievalProfiles()).profiles.find((p:any)=>p.id==='same-model-gpu')?.coverage.complete;if(complete)break;await new Promise(r=>setTimeout(r,100));}
+ while(Date.now()<deadline){complete=!!(await peer.retrievalProfiles()).profiles.find((p:any)=>p.id==='same-model-gpu')?.coverage?.complete;if(complete)break;await new Promise(r=>setTimeout(r,100));}
  assert(complete,'Persisted activated profile must resume background indexing on another host');
  assert((await peer.search({query:'durable finding',retrievalProfile:'same-model-gpu'})).some(hit=>hit.node.id===later.id));
  assert((await (graph as any).db.get("SELECT COUNT(*) n FROM memory_action_log WHERE action='embedding_profile_build'")).n>0);}finally{await peer.close();}

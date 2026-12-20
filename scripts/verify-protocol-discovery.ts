@@ -1,3 +1,4 @@
+import {toolJson} from './helpers/tool-json.js';
 import { testWeb, jsonClient } from './helpers/web-fixture.js';
 import {ROLE_MEMORY_INSTRUCTIONS} from '../src/role-memory-service.js';
 /** A01/A02 gate: progressive protocol rule discovery. Covers acceptance
@@ -245,7 +246,7 @@ try {
     assert.ok(names.includes('memory_protocol_rules'), 'a fresh MCP host discovers the rules tool from tools/list alone');
     const viaTool = await rpc('tools/call', { name: 'memory_protocol_rules', arguments: {} });
     assert.ok(!viaTool.isError, `tools/call must succeed: ${JSON.stringify(viaTool).slice(0, 200)}`);
-    const toolPayload = JSON.parse(viaTool.content[0].text);
+    const toolPayload = toolJson(viaTool);
     assert.equal(toolPayload.version, PROTOCOL_VERSION);
     assert.ok(toolPayload.sections.length >= 10);
     const resList = await rpc('resources/list');

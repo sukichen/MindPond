@@ -60,7 +60,7 @@ try {
   assert.equal(legacy, null, 'context never relaxes type boundaries');
   const d = await make('独立历史记录'), md = (await g.getMemberships(d.id))[0];
   assert.equal((await g.upsertAssociation(mc.id, md.id, spaceId, memoryType, .4)).evidenceStatus, 'missing');
-  const logs = await g.actionLogPage({ action: 'association_carried' }); assert(logs.log.some(l => l.reason.includes(basis.context)));
+  const logs = await g.actionLogPage({ action: 'association_carried' }); assert(logs.log.some(l => l.reason?.includes(basis.context)));
   console.log('PASS contextual basis required, multiple contexts retained, duplicate evidence idempotent');
   console.log('PASS reverse ripple explains original context, immutable snapshots detect association changes');
   console.log('PASS edits mark evidence for review; consolidation carries external evidence across restart');

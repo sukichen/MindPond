@@ -1,3 +1,4 @@
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole,type ApprovedRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Cross-feature lifecycle regressions. Synthetic SQLite; no host/model automation. */
@@ -29,28 +30,28 @@ try{
  await test('human pause interrupts discussion wait and preserves unprocessed work',async()=>{
   const waiting=graph.discussions.wait({action:'wait',id:room.room.id,waitMs:2000},b);await new Promise(r=>setTimeout(r,60));
   const request=await peer.officeCollaboration.requestControl({roleId:roles[1].roleId,action:'pause',reason:'Synthetic human pause'},admin);
-  try{const result=await waiting;assert.equal(result.status,'control');assert.equal(result.controlRequests[0].id,request.id);assert.equal(result.discussionId,room.room.id);}
+  try{const result=await waiting;assert('status' in result && result.status==='control');assert('controlRequests' in result && Array.isArray(result.controlRequests));assert.equal(result.controlRequests[0].id,request.id);assert('discussionId' in result && result.discussionId===room.room.id);}
   finally{await graph.officeCollaboration.host({action:'ack',requestId:request.id,outcome:'acknowledged',evidence:'Synthetic pause applied'},b);}
  });
  await test('experimental Tasks use the same discussion priority as office_wait',async()=>{
   const store=graph.officeTaskStore(b),task=await store.createTask({},1,{method:'tools/call',params:{name:'office_wait_task',arguments:{waitMs:2000}}});
-  assert.equal((await store.getTask(task.taskId))?.status,'completed');const payload=JSON.parse((await store.getTaskResult(task.taskId)).content[0].text as string);
+  assert.equal((await store.getTask(task.taskId))?.status,'completed');const payload=toolJson(await store.getTaskResult(task.taskId));
   assert.equal(payload.status,'discussion');assert.equal(payload.wakeReason,'active_discussion');assert.equal(payload.message,undefined);assert.equal(payload.nextCall.tool,'office_discussion');
  });
  await test('another role control cannot wake or disclose through this discussion wait',async()=>{
   const request=await graph.officeCollaboration.requestControl({roleId:roles[0].roleId,action:'pause',reason:'A-only instruction'},admin);
-  try{const direct=await graph.building.wait({waitMs:200},b);assert.equal(direct.status,'discussion');assert.equal(direct.controlRequests,undefined);const start=performance.now(),wait=await graph.discussions.wait({action:'wait',id:room.room.id,waitMs:200},b);assert.equal(wait.status,'timeout');assert(performance.now()-start>=190);assert.equal(wait.controlRequests,undefined);}
+  try{const direct=await graph.building.wait({waitMs:200},b);assert.equal(direct.status,'discussion');assert.equal(direct.controlRequests,undefined);const start=performance.now(),wait=await graph.discussions.wait({action:'wait',id:room.room.id,waitMs:200},b);assert('status' in wait && wait.status==='timeout');assert(performance.now()-start>=190);assert(!('controlRequests' in wait));}
   finally{await graph.officeCollaboration.host({action:'ack',requestId:request.id,outcome:'acknowledged',evidence:'A paused'},a);}
  });
  const latest=await graph.discussions.run({action:'get',id:room.room.id},admin);await graph.discussions.run({action:'close',id:room.room.id,expectedRevision:latest.room.revision},admin);
  await test('experimental Tasks prioritize user control over available mail and return public continuation',async()=>{
   const request=await graph.officeCollaboration.requestControl({roleId:roles[1].roleId,action:'stop',reason:'Do not consume the queued work'},admin);
-  try{const store=graph.officeTaskStore(b),task=await store.createTask({},2,{method:'tools/call',params:{name:'office_wait_task',arguments:{waitMs:100}}});await store.getTask(task.taskId);const payload=JSON.parse((await store.getTaskResult(task.taskId)).content[0].text as string);assert.equal(payload.status,'control');assert.equal(payload.controlRequests[0].id,request.id);}
+  try{const store=graph.officeTaskStore(b),task=await store.createTask({},2,{method:'tools/call',params:{name:'office_wait_task',arguments:{waitMs:100}}});await store.getTask(task.taskId);const payload=toolJson(await store.getTaskResult(task.taskId));assert.equal(payload.status,'control');assert.equal(payload.controlRequests[0].id,request.id);}
   finally{await graph.officeCollaboration.host({action:'ack',requestId:request.id,outcome:'acknowledged',evidence:'Synthetic stop applied'},b);}
  });
  await test('experimental task timeout preserves the exact public reply filter without taking mail',async()=>{
   const store=graph.officeTaskStore(b),task=await store.createTask({},3,{method:'tools/call',params:{name:'office_wait_task',arguments:{replyTo:mail.messageId,waitMs:100}}});await new Promise(r=>setTimeout(r,120));
-  const payload=JSON.parse((await store.getTaskResult(task.taskId)).content[0].text as string);assert.equal(payload.status,'timeout');assert.equal(payload.wakeReason,'deadline_reached');assert.equal(payload.resume.replyTo,mail.messageId);assert.equal(payload.resume.waitMs,100);assert.equal(payload.resume.requestId,undefined);assert(payload.elapsedMs>=100);assert.equal((await graph.building.message({action:'get',messageId:mail.messageId},b)).message.state,'pending');
+  const payload=toolJson(await store.getTaskResult(task.taskId));assert.equal(payload.status,'timeout');assert.equal(payload.wakeReason,'deadline_reached');assert.equal(payload.resume.replyTo,mail.messageId);assert.equal(payload.resume.waitMs,100);assert.equal(payload.resume.requestId,undefined);assert(payload.elapsedMs>=100);assert.equal((await graph.building.message({action:'get',messageId:mail.messageId},b)).message.state,'pending');
  });
  await graph.roles.configureOffice({id:'room',title:'Synthetic office',state:'active',expectedRevision:1,seats:[seats[0]]},admin);
  await test('role resume attention agrees with its addressed inbox after leaving an office',async()=>{

@@ -1,4 +1,5 @@
 /** Real HTTP MCP: server-owned progress and ready-to-use continuations. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -24,16 +25,16 @@ try{
  const raw=(name:string,args:any={},chat=author)=>client!.callTool({name,arguments:args,_meta:{threadId:chat}});
  let responseSnapshots=0;
  const call=async(name:string,args:any={},chat=author)=>{
-  const result:any=await raw(name,args,chat);assert(!result.isError,JSON.stringify(result));let data=JSON.parse(result.content[0].text);
+  const result:any=await raw(name,args,chat);assert(!result.isError,JSON.stringify(result));let data=toolJson(result);
   if(data.paged){
    responseSnapshots++;assert(data.characters<=1024,'suggested page size must satisfy the public schema');
    let command=data.nextCall,text='';
-   while(command){const result:any=await raw(command.tool,command.arguments,chat);assert(!result.isError,JSON.stringify(result));const page=JSON.parse(result.content[0].text);assert(!page.paged,'continuations must not recursively page themselves');text+=page.text;command=page.nextPage?{tool:'office_context',arguments:page.nextPage}:null;}
+   while(command){const result:any=await raw(command.tool,command.arguments,chat);assert(!result.isError,JSON.stringify(result));const page=toolJson(result);assert(!page.paged,'continuations must not recursively page themselves');text+=page.text;command=page.nextPage?{tool:'office_context',arguments:page.nextPage}:null;}
    data=JSON.parse(JSON.parse(text).content[0].text);
   }
   return data;
  };
- const denied=async(name:string,args:any,code:string,chat=author)=>{const result:any=await raw(name,args,chat);assert(result.isError,JSON.stringify(result));const e=JSON.parse(result.content[0].text).error;assert.equal(e.code,code);assert(e.nextAction);return e;};
+ const denied=async(name:string,args:any,code:string,chat=author)=>{const result:any=await raw(name,args,chat);assert(result.isError,JSON.stringify(result));const e=toolJson(result).error;assert.equal(e.code,code);assert(e.nextAction);return e;};
  const roles:any[]=[];
  for(const chat of ['a','b','c']){const app=await call('role_application',{action:'submit',name:'Synthetic '+chat,introduction:'Regression role',reason:'Verify progress',key:'apply'},chat);roles.push(await approveRole(graph, app, admin));}
  const seats=roles.map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Seat '+i,role:'member'}));

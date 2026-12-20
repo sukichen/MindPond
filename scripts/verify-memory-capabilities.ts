@@ -1,5 +1,6 @@
 /** Actual HTTP Memory calls, complete capability accounting and runtime
  * semantics. A healthy library-only test is not a usable agent interface. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -39,8 +40,8 @@ try{
  const client=new Client({name:'capability-fixture',version:'1'});clients.push(client);
  await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:'+port+'/memory/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
  const raw=(name:string,args:any={},chat='worker')=>client.callTool({name,arguments:args,_meta:{threadId:chat}});
- const call=async(name:string,args:any={},chat='worker')=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
- const denied=async(name:string,args:any,code?:string,chat='worker')=>{const r:any=await raw(name,args,chat);assert(r.isError,'Expected denial for '+name);const d=JSON.parse(r.content[0].text);if(code)assert.equal(d.error.code,code,JSON.stringify(d));return d;};
+ const call=async(name:string,args:any={},chat='worker')=>toolJson(await raw(name,args,chat),'ok');
+ const denied=async(name:string,args:any,code?:string,chat='worker')=>{const r:any=await raw(name,args,chat);assert(r.isError,'Expected denial for '+name);const d=toolJson(r);if(code)assert.equal(d.error.code,code,JSON.stringify(d));return d;};
  const action=(tool:string,args:any={},chat='worker')=>call('memory_action',{tool,arguments:args},chat);
  const failAction=(tool:string,args:any,code?:string,chat='worker')=>denied('memory_action',{tool,arguments:args},code,chat);
  const catalog=await call('memory_capabilities');

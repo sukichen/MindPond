@@ -1,4 +1,5 @@
 /** Actual HTTP MCP and user control-plane regression: bounded meetings and exit delivery. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -32,8 +33,8 @@ try{
  await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
  let authorChat='a';
  const raw=(name:string,args:any={},chat=authorChat)=>client.callTool({name,arguments:args,_meta:{threadId:chat}});
- const call=async(name:string,args:any={},chat=authorChat)=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
- const denied=async(name:string,args:any,code:string,chat=authorChat)=>{const r:any=await raw(name,args,chat);assert(r.isError,JSON.stringify(r));const e=JSON.parse(r.content[0].text).error;assert.equal(e.code,code);assert(e.message&&e.nextAction);return e;};
+ const call=async(name:string,args:any={},chat=authorChat)=>toolJson(await raw(name,args,chat),'ok');
+ const denied=async(name:string,args:any,code:string,chat=authorChat)=>{const r:any=await raw(name,args,chat);assert(r.isError,JSON.stringify(r));const e=toolJson(r).error;assert.equal(e.code,code);assert(e.message&&e.nextAction);return e;};
  const login=await fetch(base+'/api/office-admin/login',{method:'POST',headers:{'Content-Type':'application/json',Origin:base},body:JSON.stringify({operatorKey:'synthetic-control'})});assert.equal(login.status,200);const cookie=login.headers.get('set-cookie')!.split(';')[0];
  const manage=async(args:any)=>{const response=await fetch(base+'/api/office-admin/discussions',{method:'POST',headers:{'Content-Type':'application/json',Origin:base,Cookie:cookie},body:JSON.stringify(args)});return {status:response.status,body:await response.json() as any};};
  const roles:any[]=[];
@@ -130,6 +131,7 @@ try{
  assert.equal((await call('office_discussion',{action:'request_get',id,requestId:cancelled.requestId})).request.state,'cancelled');
  assert.equal((await manage({action:'review_participants',id,requestId:cancelled.requestId,expectedRevision:1,decision:'approve'})).status,409);
  const specialist=(await graph.roles.registry(admin)).roles.find((r:any)=>r.id===roles[2].roleId)!;
+ assert(specialist.binding_id);
  await graph.roles.disconnect({roleId:specialist.id,expectedRevision:specialist.revision,bindingId:specialist.binding_id},admin);
  human=(await manage({action:'get',id})).body;assert.equal(human.members.find((m:any)=>m.roleId===specialist.id).hasBinding,false,'disconnected participants must be distinguishable from connected chats');
  console.log('PASS helper approvals: user-only review, no invitation before approval, explicit join, permission preservation and metadata wait wakeup');

@@ -47,7 +47,7 @@ try {
   assert.equal((await graph.listAssociations(a.id)).length, 0);
   assert((await graph.getNodeById(a.id, { trackAccess: false }))?.content.includes('7904'));
   const log = await graph.actionLogPage({ action: 'organization_consolidate' });
-  assert(log.log.some(e => e.reason.includes(fresh.id)));
+  assert(log.log.some(e => e.reason?.includes(fresh.id)));
   checks.push('atomic replacement preserves other spaces and sources; retries return same receipt; removal audited');
   await graph.close(); graph = new GraphMemory(); await graph.init();
   assert.deepEqual(await graph.commitOrganizationPlan(fresh.id, plan), receipt);

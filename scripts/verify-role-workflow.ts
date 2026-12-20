@@ -113,10 +113,14 @@ try {
   // Profile changes appear on ordinary calls without a model-maintained token/id.
   assert.equal((await req('role/configure', { roleId: roleA, expectedRevision: 1, name: '栗子', introduction: 'Maintainer. Reproduce a failure before reporting a fix.', state: 'active' })).status, 200);
   const ordinary = await raw(a, 'office_directory');
-  const badge = ordinary.content.map((x: any) => x.type === 'text' ? JSON.parse(x.text) : {}).find((x: any) => x.mindpondIdentity);
+  const identityBadge = (blocks:unknown) => {
+    assert(Array.isArray(blocks));
+    return blocks.map(x=>x.type==='text'?JSON.parse(x.text):{}).find(x=>x.mindpondIdentity);
+  };
+  const badge = identityBadge(ordinary.content);
   assert.equal(badge.mindpondIdentity.name, '栗子');assert.equal(badge.mindpondIdentity.profileRevision, 2);
   const repeated=await raw(a,'office_directory');
-  const repeatedBadge=repeated.content.map((x:any)=>x.type==='text'?JSON.parse(x.text):{}).find((x:any)=>x.mindpondIdentity);
+  const repeatedBadge=identityBadge(repeated.content);
   assert.equal(repeatedBadge.profileChanged,false);assert.equal(repeatedBadge.mindpondIdentity.introduction,undefined,'routine calls do not repeat long introductions');
   assert.match((await call(a,'role_sync')).identity.introduction,/Reproduce/,'explicit sync always restores full profile');
   const messageInput={action:'send',recipient:roleB,body:'Verify the synthetic change.',key:'request-one'};

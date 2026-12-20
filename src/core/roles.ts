@@ -533,7 +533,7 @@ export class RoleStore {
   async messagePreview(id:string|{messageId?:string;seq?:number},a?:TrustedCallContext){
     this.admin(a);
     const input=typeof id==='string'?{messageId:id}:id;
-    const row=await this.db.get<Row>('SELECT m.*,s.state,s.taken_at,s.completed_at,s.completion FROM role_messages m JOIN role_message_states s ON s.message_id=m.id WHERE ((? IS NOT NULL AND m.id=?) OR (? IS NOT NULL AND m.seq=?))',[input.messageId??null,input.messageId??null,input.seq??null,input.seq??null]);
+    const row=await this.db.get<Row & {id:string}>('SELECT m.*,s.state,s.taken_at,s.completed_at,s.completion FROM role_messages m JOIN role_message_states s ON s.message_id=m.id WHERE ((? IS NOT NULL AND m.id=?) OR (? IS NOT NULL AND m.seq=?))',[input.messageId??null,input.messageId??null,input.seq??null,input.seq??null]);
     if(!row)fail('Message not found','not_found');return {message:{...row!,state:messageState(row!.state)}};
   }
   private async directoryRevision(windows:DirectoryWindows){

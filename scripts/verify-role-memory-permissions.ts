@@ -1,4 +1,5 @@
 /** Real MCP handlers, HTTP human controls and two SQLite connections; fictional knowledge only. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -26,8 +27,8 @@ try{
  await graph.roles.configureOffice({id:'target-office',title:'Synthetic target office',state:'active',expectedRevision:0,seats:[{id:'b-seat',roleId:b.roleId,label:'B',role:'member'}]},admin);
  service=createOwnerMemoryServer(graph);client=new Client({name:'permission-fixture',version:'1'});const [serverTransport,clientTransport]=InMemoryTransport.createLinkedPair();await Promise.all([service.server.connect(serverTransport),client.connect(clientTransport)]);
  const raw=(name:string,args:any={},chat='curator')=>client!.callTool({name,arguments:args,_meta:{threadId:chat}});
- const call=async(name:string,args:any={},chat='curator')=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
- const denied=async(name:string,args:any={},chat='curator',code?:string)=>{const r:any=await raw(name,args,chat);assert(r.isError,'Expected denial: '+name);const e=JSON.parse(r.content[0].text).error;assert(e.message&&e.nextAction);if(code)assert.equal(e.code,code);return e;};
+ const call=async(name:string,args:any={},chat='curator')=>toolJson(await raw(name,args,chat),'ok');
+ const denied=async(name:string,args:any={},chat='curator',code?:string)=>{const r:any=await raw(name,args,chat);assert(r.isError,'Expected denial: '+name);const e=toolJson(r).error;assert(e.message&&e.nextAction);if(code)assert.equal(e.code,code);return e;};
  const target=(roleId:string,tool:string,args:any={},chat='curator')=>call('memory_role_action',{targetRoleId:roleId,tool,arguments:args},chat).then(r=>r.result);
  const rejectTarget=(roleId:string,tool:string,args:any={},code?:string)=>denied('memory_role_action',{targetRoleId:roleId,tool,arguments:args},'curator',code);
  const save=(chat:string,key:string,extra:any={})=>call('memory_save',{content:'Sharedtoken synthetic '+key,idempotencyKey:key,...extra},chat);
@@ -101,7 +102,7 @@ try{
  embedding.generateEmbedding=async text=>{if(text==='Revoke before commit sentinel'){started();await released;}return deterministic.call(embedding,text);};
  try{
   const pending=raw('memory_role_action',{targetRoleId:b.roleId,tool:'memory_save',arguments:{content:'Revoke before commit sentinel',idempotencyKey:'revoked-save'}});await began;
-  await peer.roleMemoryPermissions.manage({action:'set',roleId:curator.roleId,readOthers:false,organizeOthers:false,expectedRevision:organizeGrant.revision},admin);release();const result:any=await pending;assert(result.isError);assert.equal(JSON.parse(result.content[0].text).error.code,'scope_denied');
+  await peer.roleMemoryPermissions.manage({action:'set',roleId:curator.roleId,readOthers:false,organizeOthers:false,expectedRevision:organizeGrant.revision},admin);release();const result:any=await pending;assert(result.isError);assert.equal(toolJson(result).error.code,'scope_denied');
   assert.equal((await db.get('SELECT count(*) n FROM nodes WHERE content=?',['Revoke before commit sentinel'])).n,0);
  }finally{release();embedding.generateEmbedding=deterministic;}
  await rejectTarget(b.roleId,'memory_organization_commit',{jobId:job.job.id,plan},'scope_denied');assert.equal((await call('memory_roles')).roles.length,0);assert.equal((await call('memory_get',{nodeId:humanMemory.id},'unbound-human')).owner.kind,'user');

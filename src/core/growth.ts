@@ -253,7 +253,7 @@ export class GrowthStore {
     const old=await this.db.get('SELECT * FROM source_observations WHERE uri=? AND context=?',[ref.uri,storedContext]);
     const payload={...ref,status:input.status};
     // Identical retry returns the existing version, never overwrites a newer observation.
-    if(old && old.payload===stableJSON(payload)) return {version:old.version,changed:false,affectedProfileIds:[]};
+    if(old && old.payload===stableJSON(payload)) return {version:old.version,changed:false,affectedProfileIds:[] as string[]};
     if((old?.version ?? 0)!==input.expectedVersion) throw new Error('stale_observation: reload current source observation');
     const version=input.expectedVersion+1;
     await this.db.run('INSERT INTO source_observations(uri,context,version,payload) VALUES (?,?,?,?) ON CONFLICT(uri,context) DO UPDATE SET version=excluded.version,payload=excluded.payload',[ref.uri,storedContext,version,stableJSON(payload)]);

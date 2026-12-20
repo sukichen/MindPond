@@ -1,3 +1,4 @@
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 import express from 'express';
@@ -27,8 +28,8 @@ try{
  const {base} = network;
  const client=new Client({name:'fixture-office',version:'1'});clients.push(client);await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
  const raw=(name:string,args:any={},chat='a')=>client.callTool({name,arguments:args,_meta:{threadId:chat}});
- const call=async(name:string,args:any={},chat='a')=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
- const deny=async(name:string,args:any,code:string,chat='a')=>{const r:any=await raw(name,args,chat);assert(r.isError,JSON.stringify(r));let parsed;try{parsed=JSON.parse(r.content[0].text);}catch{assert.equal(code,'invalid_input');assert.match(r.content[0].text,/validat|unrecognized|unknown|argument/i);return;}assert.equal(parsed.error.code,code,JSON.stringify(r));};
+ const call=async(name:string,args:any={},chat='a')=>toolJson(await raw(name,args,chat),'ok');
+ const deny=async(name:string,args:any,code:string,chat='a')=>{const r:any=await raw(name,args,chat);assert(r.isError,JSON.stringify(r));let parsed;try{parsed=toolJson(r);}catch{assert.equal(code,'invalid_input');assert.match(r.content[0].text,/validat|unrecognized|unknown|argument/i);return;}assert.equal(parsed.error.code,code,JSON.stringify(r));};
  const roles:any[]=[];
  for(const chat of ['a','b','c','outside']){const app=await call('role_application',{action:'submit',name:'Fixture '+chat,introduction:'Reusable verified work only',reason:'Resources regression',key:'apply'},chat);roles.push(await approveRole(graph, app, admin));}
  const seats=roles.slice(0,3).map((r,i)=>({id:'seat-'+i,roleId:r.roleId,label:'Duty '+i,role:'member'}));
@@ -152,7 +153,7 @@ try{
  const bound=await db.get("SELECT * FROM role_bindings WHERE role_id=? AND state='active'",[roles[0].roleId]);
  const unfiltered=await db.all("SELECT r.id FROM office_discussion_members m JOIN office_discussions r ON r.id=m.room_id WHERE m.role_id=? AND m.state IN ('joined','invited') ORDER BY (m.state='joined') DESC,r.created_at,r.id LIMIT 66",[roles[0].roleId]);assert(!unfiltered.some((r:any)=>r.id===visibleInvite.room.id),'the original unfiltered window must actually exclude the permitted invitation in this fixture');
  const narrowAttention=await graph.discussions.attention({v:1,principal:bound.principal,agentId:bound.connector_id,runtimeId:bound.runtime_id,roleId:bound.role_id,roleBindingId:bound.id,roleBindingEpoch:bound.epoch,assignmentIds:['seat-0'],transport:'http-mcp',issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER});
- assert(narrowAttention.invitations.some((r:any)=>r.id===visibleInvite.room.id),'inaccessible invitations cannot fill the preview window and hide accessible invitations');
+ assert(narrowAttention.invitations?.some((r:any)=>r.id===visibleInvite.room.id),'inaccessible invitations cannot fill the preview window and hide accessible invitations');
  await call('office_discussion',{action:'close',summary:'Regression summary: checked the current state; no additional notification.',key:randomUUID(),id:visibleInvite.room.id,expectedRevision:visibleInvite.room.revision},'c');
  for(let n=0;n<5;n++)await graph.roles.deleteOffice({id:'busy-office-'+n,expectedRevision:1},admin);
  console.log('PASS high invitation volume: active focus remains visible and ordinary mail stays deferred');
@@ -164,11 +165,12 @@ try{
  const disconnect=await manage('role/disconnect',{roleId:roleNow.id,expectedRevision:roleNow.revision,bindingId:identity.bindingId});assert.equal(disconnect.status,200);assert.equal(await graph.memoryOwners.credential(credential.token),null);
  assert.equal((await call('role_sync')).identity,null);assert.equal((await call('role_sync')).activation.state,'disconnected');
  registry=await graph.roles.registry(admin);let detached=registry.roles.find((r:any)=>r.id===roleNow.id)!;assert.equal(detached.connection,null);
- const native=registry.chats.find((c:any)=>c.native_chat_id==='new-target');
+ const native=registry.chats.find(c=>c.native_chat_id==='new-target');assert(native);
  const linked=await manage('role/connect',{roleId:roleNow.id,expectedRevision:detached.revision,targetRuntimeId:native.runtime_id});assert.equal(linked.status,200,JSON.stringify(linked));
  assert.equal((await call('role_sync',{},'new-target')).identity.roleId,roleNow.id);assert.equal((await call('office_script',{action:'get',id:saved.id},'new-target')).script.role_id,roleNow.id);
  const regAfter=await graph.roles.registry(admin);detached=regAfter.roles.find((r:any)=>r.id===roleNow.id)!;assert(!regAfter.pending.some((p:any)=>p.native_chat_id==='new-target'));
- await assert.rejects(graph.roles.connect({roleId:roleNow.id,expectedRevision:detached.revision,targetRuntimeId:regAfter.chats.find((c:any)=>c.native_chat_id==='b').runtime_id},admin),(e:any)=>e.code==='invalid_input');
+ const occupied=regAfter.chats.find(c=>c.native_chat_id==='b');assert(occupied);
+ await assert.rejects(graph.roles.connect({roleId:roleNow.id,expectedRevision:detached.revision,targetRuntimeId:occupied.runtime_id},admin),(e:any)=>e.code==='invalid_input');
  console.log('PASS connections: native sessions visible including occupied/pending chats, explicit disconnect/CAS, credential revocation, no automatic reapplication, and identity/script continuity on a different observed chat');
 
  await graph.roles.configureOffice({id:'room',title:'Fixture office',state:'active',expectedRevision:1,seats:[seats[2]]},admin);

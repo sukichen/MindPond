@@ -1,5 +1,6 @@
 /** Approval must be delivered as an external event after real fixture mutation.
  * Scripted inference verifies the harness contract, never model effectiveness. */
+import {toolJson} from './helpers/tool-json.js';
 import assert from 'node:assert/strict';
 import { runOfficeEvaluation, evaluationMemoryActions, type OfficeEvalAdapter } from '../src/eval/office-collaboration.js';
 assert(!evaluationMemoryActions('none').size);
@@ -16,7 +17,7 @@ const adapter: OfficeEvalAdapter={
     assert(messages.some((m:any)=>m.role==='user'&&m.content.includes('has approved this application')),'host must deliver the committed approval, not leave only a pending receipt');
     const taken=replies.map((m:any)=>JSON.parse(m.content)).find((r:any)=>r.content?.some((c:any)=>c.type==='text'&&c.text.includes('"messages":')));
     if(!taken)return call('office_receive',{action:'take',key:'take',officeId:'fixture-room'});
-    const receipt=JSON.parse(taken.content[0].text);
+    const receipt=toolJson(taken);
     assert.equal(receipt.messages[0].state,'processing');
     if(!replies.some((m:any)=>JSON.parse(m.content).content?.some((c:any)=>c.type==='text'&&c.text.includes('"feedbackMessageId"'))))return call('office_message',{action:'finish',messageId:receipt.messages[0].id,result:'Synthetic approval-delivery contract checked; not a model quality result.',key:'finish'});
     return {message:{role:'assistant',content:'Synthetic contract completed.'},modelId:'scripted-contract'};

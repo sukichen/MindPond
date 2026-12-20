@@ -1,4 +1,5 @@
 /** Exercise the public layered MCP, actual ripple scoring and writer-time ACLs. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole,type ApprovedRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -30,8 +31,8 @@ try {
   await graph.roles.configureOffice({id:'room',title:'Fixture office',state:'active',expectedRevision:0,seats},admin);
   const [a,b]=InMemoryTransport.createLinkedPair();await Promise.all([service.server.connect(a),client.connect(b)]);
   const raw=async(name:string,args:any={},chat:string|null='worker')=>client.callTool({name,arguments:args,...(chat?{_meta:{threadId:chat}}:{})});
-  const call=async(name:string,args:any={},chat='worker')=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
-  const denied=async(name:string,args:any,chat:string|null='worker',code?:string)=>{const r:any=await raw(name,args,chat);assert(r.isError,'Expected denial: '+name);const data=JSON.parse(r.content[0].text);if(code)assert.equal(data.error.code,code,JSON.stringify(data));return data;};
+  const call=async(name:string,args:any={},chat='worker')=>toolJson(await raw(name,args,chat),'ok');
+  const denied=async(name:string,args:any,chat:string|null='worker',code?:string)=>{const r:any=await raw(name,args,chat);assert(r.isError,'Expected denial: '+name);const data=toolJson(r);if(code)assert.equal(data.error.code,code,JSON.stringify(data));return data;};
   const tools=(await client.listTools()).tools;
   for(const name of ['memory_connections','memory_association_get','memory_association_upsert','memory_association_review','memory_association_delete'])assert(tools.some(t=>t.name===name),name);
   assert('related' in tools.find(t=>t.name==='memory_save')!.inputSchema.properties!);
@@ -156,7 +157,7 @@ try {
   console.log('PASS public graph catalog, scored saves/ripple, anchors, evidence review, role isolation and human-locked topology');
 
   // Six-neighbour replacement must not delete a locked third endpoint.
-  const hub=await save('Fixture office hub','hub',{officeId:'room'}),leaves=[];
+  const hub=await save('Fixture office hub','hub',{officeId:'room'}),leaves:{id:string}[]=[];
   for(let i=0;i<6;i++)leaves.push(await save('Fixture office leaf '+i,'leaf-'+i,{officeId:'room',related:[{memoryId:hub.id,score:0.2+i*0.05,...basis}]}));
   await graph.memoryOwners.setPolicy(leaves[0].id,true,0);
   await denied('memory_save',{content:'Eviction must roll back new node',officeId:'room',idempotencyKey:'eviction-locked',related:[{memoryId:hub.id,score:0.95,...basis}]},'worker','scope_denied');

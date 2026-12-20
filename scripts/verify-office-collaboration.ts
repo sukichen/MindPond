@@ -1,4 +1,5 @@
 /** Cross-process records, authorization, protocol handles and complete-context recovery. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -63,8 +64,8 @@ try {
     const finish=await graph.building.message({action:'finish',seq:sequence,key:'seq-finish',result:'Verified reference resolution'},b);
     assert.equal(finish.state,'archived');
     const counts=await graph.building.snapshot('room',admin);
-    assert.equal(counts.counts.archived,1);assert.equal(counts.counts.processing,0);
-    assert.equal((await other.building.snapshot('room',admin,counts.revision)).counts.total,counts.counts.total,'unchanged document snapshots still carry exact live totals');
+    assert(counts.counts);assert.equal(counts.counts.archived,1);assert.equal(counts.counts.processing,0);
+    assert.equal((await other.building.snapshot('room',admin,counts.revision)).counts?.total,counts.counts.total,'unchanged document snapshots still carry exact live totals');
     const pendingWindow=await graph.building.history({officeId:'room',state:'pending',knownIds:[first]},admin);
     assert.equal(pendingWindow.knownMessages[0].state,'archived');assert.equal(pendingWindow.knownMessages[0].matches,0,'a completed message leaves an applied pending filter');
     assert.equal(pendingWindow.knownMessages[0].result,'Verified reference resolution','already loaded messages must refresh their completion feedback, including outside the newest page');
@@ -84,7 +85,7 @@ try {
     assert(handoff.digest);
     assert.equal((await graph.officeCollaboration.handoffContext({ officeId: 'room' }, b)).records.records.length, 1);
     const control = await graph.officeCollaboration.requestControl({ roleId: b.roleId, action: 'pause', reason: 'Explicit user pause' }, admin);
-    assert.equal((await other.roles.sync(b)).controlRequests[0].id, control.id);
+    assert.equal((await other.roles.sync(b)).controlRequests?.[0].id, control.id);
     await assert.rejects(graph.officeCollaboration.host({ action: 'ack', requestId: control.id, outcome: 'acknowledged', evidence: 'Wrong role' }, a));
     const ack = await graph.officeCollaboration.host({ action: 'ack', requestId: control.id, outcome: 'acknowledged', evidence: 'Stopped work before further side effects' }, b);
     assert.equal(ack.request.state, 'acknowledged');
@@ -96,7 +97,7 @@ try {
     assert.equal(await other.officeTaskStore(a).getTask(task.taskId), null);
     await new Promise(r => setTimeout(r, 120));
     assert.equal((await other.officeTaskStore(b).getTask(task.taskId))?.status, 'completed', 'task timeout can be evaluated after reconnect');
-    assert.equal(JSON.parse((await other.officeTaskStore(b).getTaskResult(task.taskId)).content[0].text).pending, true);
+    assert.equal(toolJson(await other.officeTaskStore(b).getTaskResult(task.taskId)).pending, true);
     const cancel = await taskStore.createTask({}, 2, { method: 'tools/call', params: { name: 'office_wait_task', arguments: { afterSeq: 999999 } } });
     await taskStore.updateTaskStatus(cancel.taskId, 'cancelled');
     assert.equal((await taskStore.getTask(cancel.taskId))?.status, 'cancelled');
@@ -109,13 +110,13 @@ try {
     await Promise.all([memoryServer.server.connect(left), client.connect(right)]);
     const result: any = await client.callTool({ name: 'role_sync', arguments: { responseBudgetBytes: 2048 } });
     assert(Buffer.byteLength(JSON.stringify(result)) <= 2048, 'complete MCP envelope meets the requested budget');
-    const pointer = JSON.parse(result.content[0].text);
+    const pointer = toolJson(result);
     assert(pointer.paged);
     let text = '', offset = 0;
     for (let n = 0; n < 400; n++) {
         const page: any = await client.callTool({ name: 'office_context', arguments: { action: 'page', id: pointer.id, offset, characters: 1024, responseBudgetBytes: 2048 } });
         assert(Buffer.byteLength(JSON.stringify(page)) <= 2048);
-        const data = JSON.parse(page.content[0].text);
+        const data = toolJson(page);
         assert(!data.paged, 'page reads do not recursively page themselves');
         text += data.text;
         if (data.nextOffset === null)
@@ -125,11 +126,11 @@ try {
     }
     assert.equal(JSON.parse(JSON.parse(text).content[0].text).identity.introduction, 'Long capability description '.repeat(140));
     const bySequence:any=await client.callTool({name:'office_message',arguments:{action:'get',seq:sequence}});
-    assert.equal(JSON.parse(bySequence.content[0].text).message.id,first);
+    assert.equal(toolJson(bySequence).message.id,first);
     const wrongType:any=await client.callTool({name:'office_message',arguments:{action:'get',seq:String(sequence)}});
     assert(wrongType.isError,'schema rejects text in numeric seq');
     const missingMessage:any=await client.callTool({name:'office_message',arguments:{action:'get',seq:9999999}});
-    assert.equal(JSON.parse(missingMessage.content[0].text).error.code,'not_found');
+    assert.equal(toolJson(missingMessage).error.code,'not_found');
     const memoryRead:any=await client.callTool({name:'memory_get',arguments:{nodeId:privateMemory.id}});
     assert(memoryRead.isError,'Office never exposes personal-domain Memory tools, including when an embedding caller requests the work catalog');
     assert((await client.listTools()).tools.every(t=>!t.name.startsWith('memory_')));
@@ -195,15 +196,15 @@ try {
     }
     const frame = await graph.officeCollaboration.captureLayout({ officeId: 'room', width: 1000, height: 900, seats: actors.map((p, n) => ({ id: 'seat-' + n, roleId: p.roleId, x: n * 300, y: 0 })) }, admin);
     const history = await graph.building.replay({ action: 'index', officeId: 'room' }, admin);
-    assert(history.layouts.some((l: any) => l.id === frame.id));
+    assert('layouts' in history && history.layouts.some((l: any) => l.id === frame.id));
     const captureEvent = await (graph as any).db.get("SELECT seq,ts FROM office_events WHERE kind='layout_saved' ORDER BY seq DESC LIMIT 1");
     await graph.officeCollaboration.publish({ kind: 'marker', officeId: 'room', title: 'After capture', key: 'same-ms-marker' }, a);
     await (graph as any).db.run('UPDATE office_events SET ts=? WHERE office_id=?', [captureEvent.ts, 'room']);
     const layoutPage = await graph.building.replay({ action: 'page', officeId: 'room' }, admin);
-    assert(layoutPage.events.filter((e: any) => e.seq < captureEvent.seq).every((e: any) => e.layoutId === null), 'equal timestamps never apply a future layout');
+    assert(layoutPage.events);assert(layoutPage.events.filter((e: any) => e.seq < captureEvent.seq).every((e: any) => e.layoutId === null), 'equal timestamps never apply a future layout');
     assert(layoutPage.events.some((e: any) => e.seq > captureEvent.seq && e.layoutId === frame.id));
     const scoped = await graph.building.replay({ action: 'page', officeId: 'room', topic: 'evidence' }, admin);
-    assert(scoped.events.length >= 2);
+    assert(scoped.events && scoped.events.length >= 2);
     assert((await graph.officeCollaboration.impact({ kind: 'office', id: 'room' }, admin)).counts.messages >= 3);
     const exported = await graph.officeCollaboration.exportPage({ officeId: 'room', section: 'handoffs' }, admin);
     assert.equal(exported.rows.length, 2);

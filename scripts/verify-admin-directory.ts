@@ -52,7 +52,7 @@ try{
  const updated=await graph.roles.registry(admin,windows);assert(updated.roles.some(r=>r.id==='role-0001a'));assert(!updated.roles.some(r=>r.id==='role-0001'));assert.equal(new Set(updated.roles.map(r=>r.id)).size,525);
  await assert.rejects(graph.offices.registry({...admin,operator:false}),/operator/);
  await assert.rejects(graph.offices.registry(admin,{agents:42 as any}),/cursor/);
- const app=express();app.use(express.json());app.use('/api/office-admin',officeWorkbench(graph,{operatorKey:'synthetic-operator',configFile:path.join(dir,'accounts.json')}));server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server!.once('listening',resolve));
+ const app=express();app.use(express.json());app.use('/api/office-admin',officeWorkbench(graph,{apiKey:'',contextSecret:'',operatorKey:'synthetic-operator',configFile:path.join(dir,'accounts.json')}));server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server!.once('listening',resolve));
  const base='http://127.0.0.1:'+(server.address() as any).port+'/api/office-admin/';let cookie='';
  const req=async(route:string,body:any={})=>fetch(base+route,{method:'POST',headers:{'Content-Type':'application/json',Cookie:cookie},body:JSON.stringify(body)});
  assert.equal((await req('state')).status,401);

@@ -1,4 +1,5 @@
 /** Human REST / trusted SDK parity through a test-only stdio fixture with a disposable pond. Requires npm run build. */
+import {toolJson} from './helpers/tool-json.js';
 import { testWeb } from './helpers/web-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -37,7 +38,7 @@ try {
   await client.connect(new StdioClientTransport({ command: process.execPath, args: ['scripts/helpers/library-mcp-entry.mjs'], env:{...env,MINDPOND_TOOL_PROFILE:'full',MINDPOND_LIBRARY_TEST_UNBOUND:'1'}, stderr: 'pipe' }));
   const tool = async (name: string, args: Record<string, unknown>) => {
     const result: any = await client.callTool({ name, arguments: args });
-    assert(!result.isError, JSON.stringify(result)); return JSON.parse(result.content[0].text);
+    assert(!result.isError, JSON.stringify(result)); return toolJson(result);
   };
   const hp=await api('/api/memory/retrieval/profiles'),mp=await tool('memory_retrieval_profiles',{});const {ok:_httpEnvelope,...portableProfiles}=hp;assert.deepEqual(mp,portableProfiles);
   const profiled=await tool('memory_search',{query:'7903',retrievalProfile:'legacy',vectorAlgorithm:'hnsw',spaceId:'P'});

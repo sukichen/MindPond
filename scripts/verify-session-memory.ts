@@ -1,4 +1,5 @@
 /** Actual HTTP/stdio identity transitions, office moves and activation management. Disposable data only. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -16,7 +17,7 @@ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-session-memory-')),gr
 const admin={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const clients:Client[]=[],local=createOwnerMemoryServer(graph),embedding=getEmbeddingService(),original=embedding.generateEmbedding;
 embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];let network: TestGateway | undefined;
-const call=async(c:Client,name:string,args:any={},chat='chat-a',source='codex')=>{const r:any=await c.callTool({name,arguments:args,_meta:{[source==='codex'?'threadId':'ai.opencode/sessionID']:chat}});return {r,data:JSON.parse(r.content[0].text)};};
+const call=async(c:Client,name:string,args:any={},chat='chat-a',source='codex')=>{const r:any=await c.callTool({name,arguments:args,_meta:{[source==='codex'?'threadId':'ai.opencode/sessionID']:chat}});return {r,data:toolJson(r)};};
 const ok=async(c:Client,name:string,args:any={},chat='chat-a',source='codex')=>{const {r,data}=await call(c,name,args,chat,source);assert(!r.isError,JSON.stringify(data));return data;};
 try{
  await graph.init();const db=(graph as any).db;
@@ -66,7 +67,7 @@ try{
  await graph.memoryOwners.setPolicy(b.id,true,0);const detail=await ok(memory,'memory_get',{nodeId:b.id},'human-chat');await ok(memory,'memory_update',{nodeId:b.id,expectedUpdatedAt:detail.updatedAt,content:'Shared keyword human corrected office B',reason:'Human management'},'human-chat');assert((await call(memory,'memory_update',{nodeId:b.id,expectedUpdatedAt:detail.updatedAt,content:'Disallowed',reason:'Role cannot edit lock'})).r.isError);
  // The actual native IDs must be available to humans and the calling chat.
  const sync=await ok(office,'role_sync',{},'ses_open_code_123','opencode');assert.equal(sync.activation.chat.id,'ses_open_code_123');assert.equal(sync.pondId,(await ok(memory,'memory_identity')).pondId);
- let registry=await graph.roles.registry(admin);const request=registry.connections.find((r:any)=>r.id===sync.activation.id);assert.equal(request.native_chat_id,'ses_open_code_123');assert.equal(request.chat_source,'opencode');assert.equal(registry.roles.find((r:any)=>r.id===approved.roleId).connection.chat.id,'chat-a');
+ let registry=await graph.roles.registry(admin);const request=registry.connections.find(r=>r.id===sync.activation.id);assert(request);assert.equal(request.native_chat_id,'ses_open_code_123');assert.equal(request.chat_source,'opencode');assert.equal(registry.roles.find(r=>r.id===approved.roleId)?.connection?.chat?.id,'chat-a');
  await assert.rejects(graph.roles.resolveConnection({requestId:request.id,expectedRevision:1,action:'delete'}),/management approval/);
  await graph.roles.resolveConnection({requestId:request.id,expectedRevision:1,action:'delete'},admin);assert(!await db.get('SELECT 1 FROM role_connection_requests WHERE id=?',[request.id]));
  const after=await ok(office,'role_sync',{},'ses_open_code_123','opencode');assert.equal(after.activation.state,'deleted');assert.match(after.activation.notice,/Automatic sync will not create/);assert(!(await graph.roles.registry(admin)).connections.some((r:any)=>r.runtime_id===request.runtime_id));

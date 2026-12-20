@@ -1,3 +1,4 @@
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
 /** Independent clone lifecycle: real Memory MCP and isolated SQLite fixtures, no host automation. */
@@ -73,7 +74,7 @@ try{
  const childFirst=childAssets.find((a:any)=>a.source_id===first.id).copy_id,childSecond=childAssets.find((a:any)=>a.source_id===second.id).copy_id,childScript=childAssets.find((a:any)=>a.kind==='script').copy_id;
  await test('private copies retain internal ripple graph, original score/evidence, anchors and script locks without cross-owner edges',async()=>{
   assert.notEqual(childFirst,first.id);assert.notEqual(childScript,script.id);
-  const edge=(await graph.listAssociations(childFirst))[0];assert.equal(edge.weight,.8);assert.equal(edge.evidenceStatus,'supported','copied evidence must refer to copied membership IDs and versions');assert.equal(edge.memoryB?.id===childSecond||edge.memoryA?.id===childSecond,true);assert.equal(edge.evidence[0].reason,'Both solve the synthetic environment');
+  const edge=(await graph.listAssociations(childFirst))[0];assert.equal(edge.weight,.8);assert.equal(edge.evidenceStatus,'supported','copied evidence must refer to copied membership IDs and versions');assert.equal(edge.memoryB?.id===childSecond||edge.memoryA?.id===childSecond,true);assert.equal(edge.evidence?.[0].reason,'Both solve the synthetic environment');
   const node=await graph.getNodeById(childFirst,{trackAccess:false});assert.equal(node!.anchors!.length,1);assert.equal(node!.anchors![0].summary,'Verified environment for A.');assert.equal(node!.anchors![0].details?.[0].basis,'Synthetic skill A');assert(node!.sourceRefs!.some(s=>s.uri==='mindpond:memory/'+first.id));assert.equal((await db.get('SELECT locked FROM office_scripts WHERE id=?',[childScript])).locked,1);assert.equal((await db.get("SELECT version FROM memory_profile_vectors WHERE space_key='fixture-space' AND memory_id=?",[childFirst])).version,'4');assert.equal((await db.get('SELECT version FROM memory_profile_body_versions WHERE memory_id=?',[childFirst])).version,4);
   const parentText=(await graph.getNodeById(first.id,{trackAccess:false}))!.content;await graph.updateNodeContent(first.id,'Parent changed after dispatch');assert.equal((await graph.getNodeById(childFirst,{trackAccess:false}))!.content,parentText);
   assert.equal((await graph.listAssociations(first.id)).length,1);assert.equal((await db.get('SELECT count(*) n FROM role_memory_permissions WHERE role_id=?',[child.roleId])).n,0);
@@ -81,8 +82,8 @@ try{
  await graph.roles.observeChat(actor('clone',true));await graph.roles.connect({roleId:child.roleId,targetRuntimeId:actor('clone',true).runtimeId,expectedRevision:1},admin);
  service=createOwnerMemoryServer(graph);client=new Client({name:'clone-fixture',version:'1'});const [s,c]=InMemoryTransport.createLinkedPair();await Promise.all([service.server.connect(s),client.connect(c)]);
  const raw=(name:string,args:any={},chat='parent')=>client!.callTool({name,arguments:args,_meta:{threadId:chat}});
- const call=async(name:string,args:any={},chat='parent')=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
- const deny=async(name:string,args:any={},chat='parent',code='not_found')=>{const r:any=await raw(name,args,chat);assert(r.isError,JSON.stringify(r));assert.equal(JSON.parse(r.content[0].text).error.code,code);};
+ const call=async(name:string,args:any={},chat='parent')=>toolJson(await raw(name,args,chat),'ok');
+ const deny=async(name:string,args:any={},chat='parent',code='not_found')=>{const r:any=await raw(name,args,chat);assert(r.isError,JSON.stringify(r));assert.equal(toolJson(r).error.code,code);};
  await test('native chat binding yields clone memory identity across recipient accounts; parent cannot read live clone private knowledge',async()=>{
   const identity=await call('memory_identity',{},'clone');assert.equal(identity.owner.id,child.roleId);assert.equal(identity.clone.lineage.parentId,parent);assert.equal(identity.offices.length,0);
   await deny('memory_get',{nodeId:first.id},'clone','scope_denied');await deny('memory_get',{nodeId:childFirst},'parent','scope_denied');await deny('memory_get',{nodeId:human.id},'clone','scope_denied');
@@ -116,7 +117,7 @@ try{
   const before=(await db.get("SELECT count(*) n FROM nodes WHERE domain_id=?",[pDomain.id])).n;
   report=await graph.roleClones.office({action:'submit',summary:'Verified recipient experience, no auto-overwrite',key:'return'},actor('clone',true));assert.equal(report.memories,1);assert.equal(report.scripts,0);assert.equal((await db.get('SELECT count(*) n FROM nodes WHERE domain_id=?',[pDomain.id])).n,before);
   assert.equal((await graph.roleClones.office({action:'submit',summary:'Verified recipient experience, no auto-overwrite',key:'return'},actor('clone',true))).reportId,report.reportId);
-  await graph.updateNodeContent(lesson.id,'Clone edited live knowledge after submitting');const frozen=await call('memory_clone',{action:'get'});assert.equal(frozen.sourceId,lesson.id);assert.equal(frozen.content,'Synthetic new verified lesson from recipient work');assert.equal((await graph.roles.sync(actor('parent'))).clone.returns.pendingItems,1);
+  await graph.updateNodeContent(lesson.id,'Clone edited live knowledge after submitting');const frozen=await call('memory_clone',{action:'get'});assert.equal(frozen.sourceId,lesson.id);assert.equal(frozen.content,'Synthetic new verified lesson from recipient work');assert.equal((await graph.roles.sync(actor('parent'))).clone?.returns.pendingItems,1);
   await deny('memory_get',{nodeId:lesson.id},'parent','scope_denied');await deny('memory_clone',{action:'review',reportId:report.reportId,sourceId:lesson.id,decision:'skipped',note:'Not parent'},'clone','scope_denied');
   await deny('memory_clone',{action:'get',reportId:report.reportId,sourceId:first.id},'parent','not_found');
  });
@@ -237,7 +238,7 @@ try{
   }
   async function invoke(mcp:Client,name:string,args:Record<string,unknown>,threadId?:string){
    const result:any=await mcp.callTool({name,arguments:args,...(threadId?{_meta:{threadId}}:{})});
-   return {error:result.isError,data:JSON.parse(result.content[0].text)};
+   return {error:result.isError,data:toolJson(result)};
   }
   try{
    await rejects(()=>graph.offices.configureAgent({id:'account-collision',principal:'human',name:'Colleague',host:'generic',
@@ -268,7 +269,7 @@ try{
    assert.equal((await invoke(oldMemory,'memory_identity',{})).data.error.code,'identity_required',
     'an already-open connection on a second host inherits the account restriction immediately');
    assert.equal((await invoke(oldOffice,'role_sync',{})).data.error.code,'identity_required');
-   assert.equal((await graph.roles.registry(admin)).roles.find((entry:any)=>entry.id===migrated.roleId).connection,null);
+   assert.equal((await graph.roles.registry(admin)).roles.find((entry:any)=>entry.id===migrated.roleId)?.connection,null);
    const nativeOffice=await connect('/mcp',oldToken),nativeMemory=await connect('/memory/mcp',oldToken);
    const reopened=(await invoke(nativeOffice,'role_sync',{},'recovered-chat')).data;
    await graph.roles.activate({requestId:reopened.activation.id,roleId:migrated.roleId,expectedRevision:1},admin);
@@ -316,7 +317,7 @@ try{
    const siblingArgs={action:'submit',name:'Second colleague role',introduction:'Synthetic second chat',reason:'Concurrent chat test',key:'second-chat'};
    async function signed(mcp:Client,name:string,args:Record<string,unknown>){
     const result:any=await mcp.callTool({name,arguments:{...args,hostContext:signHostSession('second-colleague-chat',name,args,recipientToken)}});
-    return {error:result.isError,data:JSON.parse(result.content[0].text)};
+    return {error:result.isError,data:toolJson(result)};
    }
    const sibling=await signed(office,'role_application',siblingArgs);
    assert(!sibling.error,JSON.stringify(sibling));
@@ -354,7 +355,7 @@ try{
    const syncAfterRelease=(await invoke(office,'role_sync',{},'colleague-chat')).data;
    assert(syncAfterRelease.activation?.id,'colleague can request new role activation after returning');
    assert.equal(syncAfterRelease.lastReturn.reportId,released.data.reportId,'sync can confirm a lost release reply');
-   assert.equal((await graph.roles.registry(admin)).roles.find((r:any)=>r.id===transferable.roleId).cloneState,'returned');
+   assert.equal((await graph.roles.registry(admin)).roles.find((r:any)=>r.id===transferable.roleId)?.cloneState,'returned');
    await rejects(()=>graph.roleClones.office({action:'archive',cloneId:transferable.roleId},actor('parent')),'invalid_input');
    const next=await call('memory_clone',{action:'get',reportId:released.data.reportId});
    assert.equal(next.content,'Synthetic collaborator final instruction');

@@ -46,7 +46,7 @@ try{
  const target=(await call(b,'role_sync',{},'b','opencode')).activation;
  const foreignRequest=(await call(foreign,'role_sync',{},'foreign','opencode')).activation;
  let current=(await graph.roles.registry(admin)).roles.find((r:any)=>r.id===role.roleId)!;
- assert.equal(current.connection.connectorId,'codex');assert.equal(current.connection.host,'codex');assert(current.connection.chatRef);
+ assert(current.connection);assert.equal(current.connection.connectorId,'codex');assert.equal(current.connection.host,'codex');assert(current.connection.chatRef);
  await assert.rejects(graph.roles.activate({requestId:foreignRequest.id,roleId:role.roleId,expectedRevision:current.revision},admin),(e:any)=>e.code==='invalid_input');
  // Failed target authorization must leave every binding, lease and credential intact.
  await graph.offices.configureProject({id:'limited',title:'Restricted project',members:['codex'],enabled:true,expectedRevision:0},admin);
@@ -78,7 +78,7 @@ try{
  assert.equal((await db.get('SELECT state FROM office_sessions WHERE id=?',[opened.workSessionId])).state,'closed');
  assert.equal((await call(b,'office_material',{action:'get',officeId:'room',materialId:material.materialId,number:0},'b','opencode')).chunk.content,'Fictional handoff text');
  await call(b,'office_message',{action:'finish',messageId:message.messageId,result:'Continued from another harness',key:'finish'},'b','opencode');
- current=(await graph.roles.registry(admin)).roles.find((r:any)=>r.id===role.roleId)!;assert.equal(current.connection.connectorId,'opencode');
+ current=(await graph.roles.registry(admin)).roles.find((r:any)=>r.id===role.roleId)!;assert.equal(current.connection?.connectorId,'opencode');
  // Return to the exact original native chat and fence OpenCode in turn.
  const back=(await call(a,'role_sync')).activation;await graph.roles.activate({requestId:back.id,roleId:role.roleId,expectedRevision:current.revision},admin);
  assert.equal((await call(am,'memory_identity')).owner.id,role.roleId);assert.equal((await call(bm,'memory_identity',{},'b','opencode')).owner.kind,'user');
@@ -101,11 +101,11 @@ try{
  const destination=(await call(b,'role_sync',{},'independent-target','opencode')).activation;
  await graph.roles.activate({requestId:destination.id,roleId:independent.roleId,expectedRevision:1},admin);
  await graph.offices.deleteAgent({id:'disposable',expectedRevision:1},admin);
- assert.equal((await graph.roles.registry(admin)).roles.find((r:any)=>r.id===independent.roleId)!.connection.connectorId,'opencode');
+ assert.equal((await graph.roles.registry(admin)).roles.find((r:any)=>r.id===independent.roleId)!.connection?.connectorId,'opencode');
  // Simulate a pre-upgrade role schema, then verify one-time column removal.
  await db.exec('ALTER TABLE character_roles ADD COLUMN connector_id TEXT');await db.run("UPDATE character_roles SET connector_id='codex'");
  reopened=new GraphMemory('.',{dbPath:file});await reopened.init();assert(!(await (reopened as any).db.all('PRAGMA table_info(character_roles)')).some((c:any)=>c.name==='connector_id'));
- assert.equal((await reopened.roles.registry(admin)).roles.find((r:any)=>r.id===role.roleId)!.connection.connectorId,'codex');assert(await reopened.getNodeById(copy.copyId));
+ assert.equal((await reopened.roles.registry(admin)).roles.find((r:any)=>r.id===role.roleId)?.connection?.connectorId,'codex');assert(await reopened.getNodeById(copy.copyId));
  assert.equal((await db.all('PRAGMA foreign_key_check')).length,0);
  for(const host of ['codex','opencode','claude']){const config=roleConnectionDownload({host,connectorId:'fixture',roleId:role.roleId,url:'https://memory.example/mcp',token:'synthetic-'.repeat(4)});assert(config.text.includes('Bearer synthetic-'));if(host==='codex'){assert(config.filename.endsWith('.toml'));assert(!config.text.includes('bearer_token_env_var'));}else{const c=JSON.parse(config.text);assert.equal(Object.keys(c.mcp??c.mcpServers).length,2);}}
  console.log('PASS portable roles: real HTTP Codex↔OpenCode, current connection projection, same knowledge/copies/materials/processing mail/offices, project/account guards, rollback, fenced wait/leases/credentials, single active binding, schema migration and host-correct downloads');

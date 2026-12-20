@@ -23,7 +23,7 @@ try{
  }
  const human=await graph.createNode({content:'Human-only fixture',dimension:'fact',embedding:[1,...Array(383).fill(0)]});
  const plugin=await createOpenCodeMemoryPlugin(host,options);plugins.push(plugin);
- const call=async(name:string,args:any={},sessionID='a')=>JSON.parse(await plugin.tool[name].execute(args,{sessionID}));
+ const call=async(name:keyof typeof plugin.tool,args:any={},sessionID='a')=>JSON.parse(await plugin.tool[name].execute(args,{sessionID}));
  assert.equal((await call('memory_identity')).owner.id,roles[0].roleId);
  assert.equal((await call('memory_identity',{},'b')).owner.id,roles[1].roleId);
  assert.equal((await call('memory_identity',{},'unbound')).owner.kind,'user');

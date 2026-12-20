@@ -34,7 +34,7 @@ try{
  await graph.discussions.run(priorExit,actor('a'));await graph.discussions.run({action:'join',id:first},actor('a'));
  const lock=await graph.discussions.setLock({id:first,locked:true,expectedLockRevision:1},admin);
  await assert.rejects(graph.discussions.run(priorExit,actor('a')),(e:any)=>e.code==='scope_denied'&&e.details?.locked);
- assert.equal((await graph.discussions.attention(actor('a'))).active.id,first);
+ assert.equal((await graph.discussions.attention(actor('a'))).active?.id,first);
  await graph.discussions.setLock({id:first,locked:false,expectedLockRevision:lock.lockRevision},admin);
  assert.equal((await graph.discussions.run(priorExit,actor('a'))).left,false,'an old exit receipt must not claim a new attendance ended');
  await graph.discussions.run({action:'leave',id:first,summary:'Hand over to B',key:'new-exit'},actor('a'));
@@ -44,7 +44,7 @@ try{
  const closing=await graph.discussions.run({action:'get',id:first},actor('b'));
  await graph.discussions.run({action:'close',id:first,summary:'B records the verified result',key:'inside-close',expectedRevision:closing.room.revision},actor('b'));
  assert.deepEqual((await graph.building.snapshot('office',admin)).meetings.map((r:any)=>r.id),[second]);
- assert.equal((await graph.discussions.attention(actor('a'))).active.id,second);
+ assert.equal((await graph.discussions.attention(actor('a'))).active?.id,second);
  console.log('PASS core retry boundaries: locked exit replay refused, rejoined attendance retained, outside creator denied and concurrent rooms isolated');
  assert.equal((await db.get('PRAGMA quick_check')).quick_check,'ok');assert.deepEqual(await db.all('PRAGMA foreign_key_check'),[]);
  console.log('PASS duplicate declines preserve meeting revision/events and do not invalidate a verified participant close');

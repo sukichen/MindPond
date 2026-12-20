@@ -1,4 +1,5 @@
 /** Synthetic SQLite + actual MCP handlers. No real hosts, models or production data. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';import os from 'node:os';import path from 'node:path';import {performance} from 'node:perf_hooks';
@@ -21,10 +22,11 @@ try{
  await peer.init();const db=(graph as any).db;
  service=createMemoryMcpServer(graph,{trusted:actor('a'),authorizeWait:async()=>{if(!authorized)throw new MindPondError('scope_denied','Synthetic credential revoked');}});client=new Client({name:'send-wait-fixture',version:'1'});const [s,c]=InMemoryTransport.createLinkedPair();await Promise.all([service.server.connect(s),client.connect(c)]);
  const raw=(args:any)=>client!.callTool({name:'office_message',arguments:args,_meta:{threadId:'a'}},undefined,{timeout:10000});
- const call=async(args:any)=>{let r:any=await raw(args);assert(!r.isError,JSON.stringify(r));let value=JSON.parse(r.content[0].text);if(value.paged){let text='',offset=0;do{const page:any=await client!.callTool({name:'office_context',arguments:{action:'page',id:value.id,offset},_meta:{threadId:'a'}});assert(!page.isError);const part=JSON.parse(page.content[0].text);text+=part.text;if(part.nextOffset===null)break;offset=part.nextOffset;}while(true);r=JSON.parse(text);value=JSON.parse(r.content[0].text);}return value;};
+ const call=async(args:any)=>{let r:any=await raw(args);assert(!r.isError,JSON.stringify(r));let value=toolJson(r);if(value.paged){let text='',offset=0;do{const page:any=await client!.callTool({name:'office_context',arguments:{action:'page',id:value.id,offset},_meta:{threadId:'a'}});assert(!page.isError);const part=toolJson(page);text+=part.text;if(part.nextOffset===null)break;offset=part.nextOffset;}while(true);r=JSON.parse(text);value=toolJson(r);}return value;};
  drainInbox=async()=>{for(const state of ['pending','processing']){const page=await graph.building.receive({action:'list',state,limit:20},actor('a'));for(const m of page.messages){if(m.state==='pending')await graph.building.message({action:'take',messageId:m.id,key:'cleanup-take-'+m.id},actor('a'));await graph.building.message({action:'finish',messageId:m.id,result:'Fixture cleanup',key:'cleanup-finish-'+m.id},actor('a'));}}};
  const setMin=async(minimumSeconds:number)=>{const current=await graph.building.replyWaitPolicy.get();return graph.building.replyWaitPolicy.manage({action:'set',minimumSeconds,expectedRevision:current.revision},admin);};
  const send=(key:string,extra:any={})=>({action:'send',recipient:roles[1],body:'Synthetic '+key,key,...extra});
+ const recoveries=async()=>{const {waitRecovery}=await graph.roles.sync(actor('a'));assert(waitRecovery);return waitRecovery;};
  const originalFor=(key:string)=>db.get('SELECT * FROM role_messages WHERE sender=? AND body=?',[roles[0],'Synthetic '+key]);
  await test('schema/semantic errors send nothing; ordinary sends still return immediately',async()=>{
   const tools=(await client!.listTools()).tools.find(t=>t.name==='office_message')!;assert(tools.inputSchema.properties?.waitForReply);assert(tools.inputSchema.properties?.waitSeconds);
@@ -61,14 +63,14 @@ try{
   const unrelated=await graph.building.message({action:'send',recipient:roles[0],body:'Unrelated from the same recipient',key:'unrelated-from-recipient'},actor('b'));
   await sleep(300);assert(!settled);
   const incoming=await graph.building.message({action:'send',replyTo:original.id,body:text,metadata:{context:'Fictional complete message'},key:'full-inbox-message'},actor('b'));
-  const result:any=await pending;assert(!result.isError);const value=JSON.parse(result.content[0].text);assert(!value.paged);assert.equal(value.receivedMessageId,incoming.messageId);assert.equal(value.replyWait.message.body,text);assert.equal(value.replyWait.message.metadata.context,'Fictional complete message');assert.deepEqual(value.replyWait.message.sourceRef,(await graph.building.message({action:'get',messageId:incoming.messageId},actor('a'))).sourceRef);assert.equal(value.replyWait.message.state,'processing');assert.equal(value.replyWait.message.complete,true);assert.equal(value.replyWait.isReplyToSentMessage,true);assert.equal(value.replyWait.wakeReason,'reply_available');assert.equal(value.state,'pending');
+  const result:any=await pending;assert(!result.isError);const value=toolJson(result);assert(!value.paged);assert.equal(value.receivedMessageId,incoming.messageId);assert.equal(value.replyWait.message.body,text);assert.equal(value.replyWait.message.metadata.context,'Fictional complete message');assert.deepEqual(value.replyWait.message.sourceRef,(await graph.building.message({action:'get',messageId:incoming.messageId},actor('a'))).sourceRef);assert.equal(value.replyWait.message.state,'processing');assert.equal(value.replyWait.message.complete,true);assert.equal(value.replyWait.isReplyToSentMessage,true);assert.equal(value.replyWait.wakeReason,'reply_available');assert.equal(value.state,'pending');
   assert.equal((await graph.building.message({action:'get',messageId:unrelated.messageId},actor('a'))).message.state,'pending');
  });
  await test('lost-response retry recovers processing delivery; archived work is not redelivered and send never duplicates',async()=>{
   const original=await originalFor('floor'),reply=await graph.building.message({action:'send',replyTo:original.id,body:'Late feedback',key:'late'},actor('b'));
   const first=await call(send('floor',{waitForReply:true,waitSeconds:2}));assert.equal(first.receivedMessageId,reply.messageId);assert.equal(first.replyWait.message.state,'processing');
   const retried=await call(send('floor',{waitForReply:true,waitSeconds:1}));assert.equal(retried.receivedMessageId,reply.messageId);assert.equal(retried.replyWait.message.body,'Late feedback');
-  const recoveryForSend=async()=>(await graph.roles.sync(actor('a'))).waitRecovery.filter((w:any)=>w.sentMessageId===original.id);
+  const recoveryForSend=async()=>(await recoveries()).filter(w=>w.sentMessageId===original.id);
   const [processing]=await recoveryForSend();
   assert.equal((await recoveryForSend()).length,1,'one recovery hint per committed send');
   assert.equal(processing.state,'processing');
@@ -97,7 +99,7 @@ try{
  });
  await test('five-minute policy is used even for 10 seconds; cancellation preserves the committed send',async()=>{
   await setMin(300);const abort=new AbortController(),waiting=graph.building.messageWithReplyWait(send('five-minute',{waitForReply:true,waitSeconds:10}),actor('a'),{signal:abort.signal});
-  const original=await until(()=>originalFor('five-minute')),record=await until(()=>db.get("SELECT * FROM role_message_waits WHERE role_id=? AND state='waiting' ORDER BY started_at DESC LIMIT 1",[roles[0]]));assert(record.expires_at-record.started_at>=299000);assert.equal(JSON.parse(record.conditions).purpose,'sent_message_reply');const recovery=(await graph.roles.sync(actor('a'))).waitRecovery.find((w:any)=>w.id===record.id);assert.equal(recovery.sentMessageId,original.id);assert.equal(recovery.sendKey,'five-minute');assert.equal(recovery.resume,undefined,'recovery uses the original send key');
+  const original=await until(()=>originalFor('five-minute')),record=await until(()=>db.get("SELECT * FROM role_message_waits WHERE role_id=? AND state='waiting' ORDER BY started_at DESC LIMIT 1",[roles[0]]));assert(record.expires_at-record.started_at>=299000);assert.equal(JSON.parse(record.conditions).purpose,'sent_message_reply');const recovery=(await recoveries()).find(w=>w.id===record.id);assert(recovery);assert.equal(recovery.sentMessageId,original.id);assert.equal(recovery.sendKey,'five-minute');assert.equal(recovery.resume,undefined,'recovery uses the original send key');
   abort.abort();const result=await waiting;assert.equal(result.messageId,original.id);assert.equal(result.sent,true);assert.equal(result.replyWait.status,'cancelled');assert.equal(result.replyWait.effectiveSeconds,300);
  });
  await test('30-minute policy is persisted and an MCP send returns its linked reply early',async()=>{
@@ -137,12 +139,12 @@ try{
   const current=await graph.discussions.run({action:'get',id:room.room.id},admin);await graph.discussions.run({action:'close',id:room.room.id,expectedRevision:current.room.revision},admin);
  });
  await test('wait-time credential revocation returns an accurate sent receipt and no reply body',async()=>{
-  const pending=raw(send('revoked',{waitForReply:true,waitSeconds:1}));const original=await until(()=>originalFor('revoked'));authorized=false;const result:any=await pending;authorized=true;assert(result.isError);const error=JSON.parse(result.content[0].text).error;assert.equal(error.code,'scope_denied');assert.equal(error.details.sent,true);assert.equal(error.details.messageId,original.id);assert(error.nextAction.includes('key'));
+  const pending=raw(send('revoked',{waitForReply:true,waitSeconds:1}));const original=await until(()=>originalFor('revoked'));authorized=false;const result:any=await pending;authorized=true;assert(result.isError);const error=toolJson(result).error;assert.equal(error.code,'scope_denied');assert.equal(error.details.sent,true);assert.equal(error.details.messageId,original.id);assert(error.nextAction.includes('key'));
  });
  await test('a failure after handler completion also reports sent=true instead of an ambiguous send failure',async()=>{
   const message=await call(send('post-check')),reply=await graph.building.message({action:'send',replyTo:message.messageId,body:'Private post-check reply',key:'post-reply'},actor('b'));
   const original=graph.building.messageWithReplyWait.bind(graph.building);(graph.building as any).messageWithReplyWait=async(...args:any[])=>{const result=await (original as any)(...args);authorized=false;return result;};
-  try{const result:any=await raw(send('post-check',{waitForReply:true,waitSeconds:1}));assert(result.isError);const error=JSON.parse(result.content[0].text).error;assert.equal(error.details.sent,true);assert.equal(error.details.messageId,message.messageId);assert(!JSON.stringify(error).includes('Private post-check reply'));}finally{authorized=true;(graph.building as any).messageWithReplyWait=original;}
+  try{const result:any=await raw(send('post-check',{waitForReply:true,waitSeconds:1}));assert(result.isError);const error=toolJson(result).error;assert.equal(error.details.sent,true);assert.equal(error.details.messageId,message.messageId);assert(!JSON.stringify(error).includes('Private post-check reply'));}finally{authorized=true;(graph.building as any).messageWithReplyWait=original;}
   assert((await graph.building.message({action:'get',messageId:reply.messageId},actor('a'))).message);
  });
  await test('policy is human-only, CAS-protected, idempotent and visible across SQLite processes',async()=>{
@@ -150,7 +152,7 @@ try{
   const legacy=await graph.building.replyWaitPolicy.get();
   await db.run("UPDATE office_meta SET value=? WHERE key='sendReplyWaitPolicy'",[JSON.stringify({minimumSeconds:legacy.minimumSeconds,revision:legacy.revision})]);
   assert.equal((await peer.building.replyWaitPolicy.get()).enabled,true);
-  const old=await peer.building.replyWaitPolicy.get(),input={action:'set',minimumSeconds:4,expectedRevision:old.revision};const changed=await peer.building.replyWaitPolicy.manage(input,admin);assert.equal((await graph.building.replyWaitPolicy.get()).minimumSeconds,4);assert.equal((await peer.building.replyWaitPolicy.manage(input,admin)).replayed,true);await rejects(()=>graph.building.replyWaitPolicy.manage({...input,minimumSeconds:5},admin),'stale_version');assert.equal(changed.maximumSeconds,1800);assert.equal(changed.toolTimeoutSeconds,1860);
+  const old=await peer.building.replyWaitPolicy.get(),input={action:'set',minimumSeconds:4,expectedRevision:old.revision};const changed=await peer.building.replyWaitPolicy.manage(input,admin);assert.equal((await graph.building.replyWaitPolicy.get()).minimumSeconds,4);const retry=await peer.building.replyWaitPolicy.manage(input,admin);assert('replayed' in retry && retry.replayed===true);await rejects(()=>graph.building.replyWaitPolicy.manage({...input,minimumSeconds:5},admin),'stale_version');assert.equal(changed.maximumSeconds,1800);assert.equal(changed.toolTimeoutSeconds,1860);
  });
  await test('human can disable automatic waiting without preventing send, explicit waits or pending mail',async()=>{
   const old=await peer.building.replyWaitPolicy.get();
@@ -180,9 +182,9 @@ try{
   await until(()=>db.get("SELECT id FROM role_message_waits WHERE state='waiting'"));
   const disabled=await setEnabled(false);
   const replay=await peer.building.replyWaitPolicy.manage({action:'set',enabled:false,minimumSeconds:4,expectedRevision:enabled.revision},admin);
-  assert.equal(replay.replayed,true);
+  assert('replayed' in replay && replay.replayed===true);
   const result=await waiting;
-  const recovery=(await graph.roles.sync(actor('a'))).waitRecovery.find((w:any)=>w.sentMessageId===result.messageId);
+  const recovery=(await recoveries()).find(w=>w.sentMessageId===result.messageId);assert(recovery);
   assert.equal(recovery.resume,undefined);
   assert.equal(recovery.sendKey,undefined);
   assert.equal(result.sent,true);
@@ -223,7 +225,7 @@ try{
   await setRole('require_choice');
   const args=send('office-choice',{officeId:'room'});
   const missing:any=await raw(args);
-  assert(missing.isError);assert.equal(JSON.parse(missing.content[0].text).error.field,'waitForReply');
+  assert(missing.isError);assert.equal(toolJson(missing).error.field,'waitForReply');
   assert(!await originalFor('office-choice'));
   const immediate=await call({...args,waitForReply:false});
   assert(immediate.messageId);assert(!immediate.replyWait);

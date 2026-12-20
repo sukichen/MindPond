@@ -1,4 +1,5 @@
 /** Real MCP roles and human HTTP controls, isolated SQLite and deterministic expiry. */
+import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -25,8 +26,8 @@ try{
  const {base} = network;
  client=new Client({name:'synthetic-lock',version:'1'});await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
  const raw=(name:string,args:any={},chat='a')=>client!.callTool({name,arguments:args,_meta:{threadId:chat}});
- const call=async(name:string,args:any={},chat='a')=>{const r:any=await raw(name,args,chat);assert(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
- const blocked=async(args:any,chat='a')=>{const r:any=await raw('office_discussion',args,chat);assert(r.isError,JSON.stringify(r));const error=JSON.parse(r.content[0].text).error;assert.equal(error.code,'scope_denied');assert.match(error.message,/locked/i);assert.match(error.nextAction,/human/i);return error;};
+ const call=async(name:string,args:any={},chat='a')=>toolJson(await raw(name,args,chat),'ok');
+ const blocked=async(args:any,chat='a')=>{const r:any=await raw('office_discussion',args,chat);assert(r.isError,JSON.stringify(r));const error=toolJson(r).error;assert.equal(error.code,'scope_denied');assert.match(error.message,/locked/i);assert.match(error.nextAction,/human/i);return error;};
  const post=(route:string,body:any,cookie='',origin=base)=>fetch(base+'/api/office-admin/'+route,{method:'POST',headers:{'Content-Type':'application/json',Origin:origin,Cookie:cookie},body:JSON.stringify(body)});
  const login=await post('login',{operatorKey:'fixture-control'}),cookie=login.headers.get('set-cookie')!.split(';')[0];
  const manage=async(route:string,body:any)=>{const r=await post(route,body,cookie);assert.equal(r.status,200,await r.clone().text());return r.json() as Promise<any>;};
@@ -49,7 +50,7 @@ try{
  const locked=await manage('discussion-lock',input);assert.equal(locked.locked,true);assert.equal(locked.lockRevision,2);assert.equal((await manage('discussion-lock',input)).changed,false);
  const update=await waiting;assert.equal(update.kind,'discussion_updated');assert.equal(update.locked,true);
  assert.equal((await call('role_sync')).discussions.active.locked,true);assert.equal((await manage('discussions',{action:'list',officeId:'office'})).rooms.find((r:any)=>r.id===id).locked,true);
- const scene=await graph.building.snapshot('office',admin);assert.equal(scene.meetings.find((r:any)=>r.id===id).locked,true);
+ const scene=await graph.building.snapshot('office',admin);assert.equal(scene.meetings.find(r=>r.id===id)?.locked,true);
  const before=await db.get('SELECT (SELECT count(*) FROM office_discussion_posts) posts,(SELECT count(*) FROM office_discussion_departures) exits,(SELECT count(*) FROM role_messages) mail');
  await blocked({action:'leave',id,summary:'Must stay',key:'blocked-exit',messages:[{recipient:roles[2].roleId,body:'Do not send'}]});
  await blocked({action:'close',id,expectedRevision:locked.revision,summary:'Cannot close',key:'blocked-close'});

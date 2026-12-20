@@ -86,7 +86,7 @@ try{
   const first=await (await request('/api/memory/role-credential',{roleId:role.roleId},manager)).json();assert(first.token);assert.equal(first.memoryMcpUrl,'https://memory.example/mindpond/memory/mcp');
   assert.equal((await request('/api/memory/role-credential',{roleId:role.roleId},manager)).status,409);assert(await graph.memoryOwners.credential(first.token));
   const replacement=await (await request('/api/memory/role-credential',{roleId:role.roleId,replaceExisting:true},manager)).json();assert(replacement.token);assert.equal(await graph.memoryOwners.credential(first.token),null);
-  const authority=await graph.offices.registry(admin),host=authority.agents.find((a:any)=>a.id==='host');await graph.offices.configureAgent({...host,expectedRevision:host.revision,state:'disabled'},admin);assert.equal(await graph.memoryOwners.credential(replacement.token),null,'disabling the host revokes role credential use too');
+  const authority=await graph.offices.registry(admin),host=authority.agents.find(a=>a.id==='host');assert(host);await graph.offices.configureAgent({...host,expectedRevision:host.revision,state:'disabled'},admin);assert.equal(await graph.memoryOwners.credential(replacement.token),null,'disabling the host revokes role credential use too');
   const loginBody={apiKey:'fixture-api',operatorKey:'fixture-operator',cookiePath:'/mindpond/api/office-admin'};
   assert.equal((await request('/api/office-admin/login',loginBody,{'X-Forwarded-Proto':'https',Origin:base.replace('http:','https:')})).status,403,'forwarded protocol is untrusted by default');
   await using proxied = await web({MEMORY_TRUST_PROXY:'loopback'});
