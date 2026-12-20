@@ -1,23 +1,10 @@
 /** U01–U08. Real SQLite transactions with two ordinary role tasks and a child. */
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import os from 'node:os';
-import {GraphMemory} from '../src/core/graph-memory.js';
-import {roleRuntimeId} from '../src/core/roles.js';
+import { testRole } from './helpers/role-fixture.js';
 
-process.env.MINDPOND_EMBEDDING_MODE='text';
-const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mp-meter-'));
-const graph=new GraphMemory('.',{dbPath:path.join(dir,'test.db')});
-const admin={v:1 as const,operator:true,principal:'human',issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
-try{
-  await graph.init();
-  const db=(graph as any).db;
-  const host={...admin,operator:false,agentId:'host',transport:'http-mcp' as const,
-    runtimeId:roleRuntimeId('human','host','opencode','demo'),runtimeMode:'opencode_metadata' as const,nativeChatId:'demo'};
-  await graph.offices.configureAgent({id:'host',principal:'human',name:'Test',host:'opencode',state:'active',expectedRevision:0},admin);
-  const app=await graph.roles.application({action:'submit',name:'QA',introduction:'Meter',reason:'Test',key:'apply'},host);
-  const {roleId}=await graph.roles.review({applicationId:app.applicationId,expectedRevision:1,action:'approve'},admin);
+{
+  await using fixture = await testRole();
+  const {graph, db, admin, host, roleId} = fixture;
   const identity=(await graph.roles.identity(host))!;
   const task=async(key:string)=>{
     const work=await graph.roleContinuity.assign({roleId},{goal:key,key,start:true});
@@ -126,4 +113,4 @@ try{
   assert.equal((await db.get('SELECT COUNT(*) n FROM task_usage_receipts')).n,0);
   assert.equal(await db.get('pragma foreign_key_check'),undefined);
   console.log('PASS U01–U08 usage accounting, host focus, binding/window fences and erasure');
-}finally{await graph.close();await fs.rm(dir,{recursive:true,force:true});}
+}
