@@ -36,7 +36,9 @@ const element=id=>{
 element('limit').value='500';
 const renders=[];
 const graphContext=vm.createContext({window:{},setTimeout(){return 1;},document:{getElementById:element,createElement:()=>({})},URLSearchParams,clearTimeout(){},clearInterval(){}});
-vm.runInContext(await fs.readFile(new URL('../web/memory-activity.js',import.meta.url),'utf8'),graphContext);
+for (const script of ['memory-activity.js', 'ui.js']) {
+  vm.runInContext(await fs.readFile(new URL('../web/'+script, import.meta.url), 'utf8'), graphContext);
+}
 const actualPage=source.replace('  main();',`
   globalThis.handlers={state,loadGraph,activityVisible,ownerQuery,changeScope,process,showRead,acceptsLayer};
   feed=action=>fixture.feed.push(action.id);
