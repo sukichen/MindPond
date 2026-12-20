@@ -9,11 +9,18 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-api-check-'));
-const env = { ...process.env, MEMORY_DB_PATH: path.join(dir, 'pond.db'), MEMORY_PORT: '0',
-  EMBEDDING_MODEL_DIR:path.join(dir,'missing-models'), MEMORY_HOST: '127.0.0.1', MEMORY_API_KEY: 'workbench-test-key', EMBEDDING_ZH_ENABLED: 'false' };
+// Compare transports with the same runtime and deliberately absent weights.
+// Keep the caller's unrelated provider keys and service configuration out of both children.
+const env = {
+  HOME: dir, DOTENV_CONFIG_PATH: path.join(dir, 'absent.env'),
+  MEMORY_DB_PATH: path.join(dir, 'pond.db'), MEMORY_API_KEY: 'workbench-test-key',
+  MINDPOND_LOCAL_INFERENCE_ROOT: process.env.MINDPOND_LOCAL_INFERENCE_ROOT ?? '',
+  MINDPOND_EMBEDDING_MODE: process.env.MINDPOND_EMBEDDING_MODE ?? 'auto',
+  EMBEDDING_MODEL_DIR: path.join(dir, 'missing-models'), EMBEDDING_ZH_ENABLED: 'false',
+};
 const client = new Client({ name: 'api-parity-test', version: '1' });
 try {
-  await using server = await testWeb(env.MEMORY_DB_PATH, {MEMORY_API_KEY:env.MEMORY_API_KEY});
+  await using server = await testWeb(env.MEMORY_DB_PATH, env);
   const {base} = server;
   const api = async (url: string, body?: unknown) => {
     const r = await fetch(base + url, { method: body === undefined ? 'GET' : 'POST',
