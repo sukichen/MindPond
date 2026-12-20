@@ -184,28 +184,39 @@ export function reconcileUsage(uid:string,rows:Row[]){
     groupCount:groups.size,groups:[...groups.values()].slice(0,200),entries};
 }
 
-export async function readUsage(db:Database,uid:string){
-  const data=await db.all(`WITH RECURSIVE tree(uid) AS (
-    SELECT ? UNION SELECT d.uid FROM tree t JOIN task_definitions d ON d.parent_uid=t.uid
-      JOIN task_registry r ON r.uid=d.uid AND r.revision=d.revision
-    ) SELECT a.uid,a.origin,a.payload,a.executor,a.ambiguous,a.policy_revision AS window,
+// A single-task receipt covers all windows. Performance samples must stay
+// inside the requested recording window, including child tasks and counters.
+export async function taskUsageRows(db: Database, rootsJson: string, window?: number) {
+  type Receipt = Omit<Row, 'entry'> & {root: string; payload: string};
+  const params = window === undefined ? [rootsJson, 0] : [rootsJson, window, window];
+  const rows = await db.all<Receipt[]>(`WITH RECURSIVE tree(root,uid) AS (
+    SELECT value,value FROM json_each(?) UNION SELECT t.root,d.uid FROM tree t
+      JOIN task_definitions d ON d.parent_uid=t.uid JOIN task_registry r ON r.uid=d.uid AND d.revision=r.revision)
+    SELECT t.root,a.uid,a.origin,a.payload,a.executor,a.ambiguous,a.policy_revision AS window,
       CASE WHEN p.policy_revision=a.policy_revision AND p.uid=a.uid AND p.executor IS a.executor AND p.ambiguous=0
         AND json_extract(p.payload,'$.attempt') IS json_extract(a.payload,'$.attempt')
         AND json_extract(p.payload,'$.model')=json_extract(a.payload,'$.model')
         AND json_extract(p.payload,'$.phase')=json_extract(a.payload,'$.phase')
         AND json_extract(p.payload,'$.meter')=json_extract(a.payload,'$.meter')
-        THEN json_extract(p.payload,'$.totalTokens') END previous
-      FROM tree t JOIN task_usage_receipts a ON a.uid=t.uid
-      LEFT JOIN task_usage_receipts p ON p.stream=a.stream AND p.seq=a.seq-1
-    UNION ALL SELECT t.uid,'manual',g.entry,NULL,0,0,NULL FROM tree t
+      THEN json_extract(p.payload,'$.totalTokens') END previous
+    FROM tree t JOIN task_usage_receipts a ON a.uid=t.uid ${window===undefined?'':'AND a.policy_revision=?'}
+    LEFT JOIN task_usage_receipts p ON p.stream=a.stream AND p.seq=a.seq-1
+    UNION ALL SELECT t.root,t.uid,'manual',g.entry,NULL,0,0,NULL FROM tree t
       JOIN task_registry r ON r.uid=t.uid JOIN office_guided_usage g ON g.task_id=r.guided_id
-    LIMIT 20001`,[uid]);
-  if(data.length>20000){
+      WHERE ?=0
+    LIMIT 20001`, params);
+  if (rows.length > 20000) return null;
+  return rows.map(({payload, ...row}) => ({...row, entry: JSON.parse(payload) as Entry}));
+}
+
+export async function readUsage(db:Database,uid:string){
+  const data = await taskUsageRows(db, JSON.stringify([uid]));
+  if (!data) {
     const bounded=reconcileUsage(uid,[]);
     bounded.warnings.push('over_budget');
     return bounded;
   }
-  return reconcileUsage(uid,data.map(r=>({...r,entry:JSON.parse(r.payload)})));
+  return reconcileUsage(uid, data);
 }
 
 export async function managerUsage(db:Database,uid:string,policy:{mode:string;revision:number},observed:boolean,

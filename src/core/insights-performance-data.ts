@@ -1,7 +1,7 @@
 /** Read a bounded, production-only cohort. Never copy prompts, submissions,
  * chat identifiers, evidence text or review notes into the projection. */
 import type {Database} from 'sqlite';
-import {reconcileUsage} from './task-usage.js';
+import {reconcileUsage, taskUsageRows} from './task-usage.js';
 import {MindPondError} from './errors.js';
 import {digest} from './growth.js';
 
@@ -17,7 +17,6 @@ export type Reason='error'|'corrected'|'supervision'|'clarification'|'authorizat
 type Note={uid:string;kind:Reason;category:string;at:number;version:number;reference:string};
 type Environment={roleId:string;roleName:string;roleRevision:number;host:string;
   model:{id:string;provider:string;version?:string}|null;client:{name:string;version:string}|null};
-type UsageRow=Omit<Parameters<typeof reconcileUsage>[1][number],'entry'>&{root:string;payload:string};
 export type Filter={days:number;officeId?:string;onlyMembers?:boolean};
 
 export async function setup(db:Database){
@@ -93,32 +92,12 @@ function groupBy<T>(rows:T[],key:(t:T)=>string){
   return result;
 }
 
-// One batched read instead of resolving each root and every child separately.
-// Counter continuity and duplicate selection use the same rules as A06.
-async function usage(db:Database,roots:string,window:number){
-  const rows=await db.all<UsageRow[]>(`WITH RECURSIVE tree(root,uid) AS (
-    SELECT value,value FROM json_each(?) UNION SELECT t.root,d.uid FROM tree t
-      JOIN task_definitions d ON d.parent_uid=t.uid JOIN task_registry r ON r.uid=d.uid AND d.revision=r.revision)
-    SELECT t.root,a.uid,a.origin,a.payload,a.executor,a.ambiguous,a.policy_revision AS window,
-      CASE WHEN p.policy_revision=a.policy_revision AND p.uid=a.uid AND p.executor IS a.executor AND p.ambiguous=0
-        AND json_extract(p.payload,'$.attempt') IS json_extract(a.payload,'$.attempt')
-        AND json_extract(p.payload,'$.model')=json_extract(a.payload,'$.model')
-        AND json_extract(p.payload,'$.phase')=json_extract(a.payload,'$.phase')
-        AND json_extract(p.payload,'$.meter')=json_extract(a.payload,'$.meter')
-      THEN json_extract(p.payload,'$.totalTokens') END previous
-    FROM tree t JOIN task_usage_receipts a ON a.uid=t.uid AND a.policy_revision=?
-    LEFT JOIN task_usage_receipts p ON p.stream=a.stream AND p.seq=a.seq-1
-    UNION ALL SELECT t.root,t.uid,'manual',g.entry,NULL,0,0,NULL FROM tree t
-      JOIN task_registry r ON r.uid=t.uid JOIN office_guided_usage g ON g.task_id=r.guided_id
-      WHERE ?=0 LIMIT 20001`,[roots,window,window]);
-  if(rows.length>20000)throw new MindPondError('material_over_budget','超过 20,000 条用量回执，请缩短时间范围。');
-  return groupBy(rows,r=>r.root);
-}
-
 export async function productionSamples(db:Database,filter:Filter,at:number,window:number){
   const {rows,limited}=await tasks(db,filter,filter.days?at-filter.days*86400000:0,window);
   const roots=JSON.stringify(rows.map(row=>row.uid));
-  const receipts=await usage(db,roots,window);
+  const usage = await taskUsageRows(db, roots, window);
+  if (!usage) throw new MindPondError('material_over_budget','超过 20,000 条用量回执，请缩短时间范围。');
+  const receipts = groupBy(usage, r => r.root);
   const runs=await db.all<{uid:string;snapshot:string|null;attempt:number}[]>(`
     SELECT r.uid,e.snapshot,r.attempt FROM task_runs r LEFT JOIN task_run_environments e ON e.run_id=r.id
       WHERE r.policy_revision=? AND r.uid IN (SELECT value FROM json_each(?)) ORDER BY r.uid,r.attempt LIMIT 10001`,[window,roots]);
@@ -143,7 +122,7 @@ export async function productionSamples(db:Database,filter:Filter,at:number,wind
     const verified=!mixed&&env?.roleId===row.roleId&&!row.priorWindow?env:null;
     const labels=JSON.parse(row.classification) as Record<string,string>;
     const plan=row.plan?JSON.parse(row.plan):null;
-    const {inclusive,groups,groupCount,warnings}=reconcileUsage(row.uid,(receipts.get(row.uid)??[]).map(r=>({...r,entry:JSON.parse(r.payload)})));
+    const {inclusive,groups,groupCount,warnings}=reconcileUsage(row.uid,receipts.get(row.uid) ?? []);
     const costKnown=!warnings.length&&groups.length===groupCount&&!!groups.length&&groups.every(g=>
       g.meter==='billable'&&g.reportedMicrousd!=null&&!g.missingCostEntries&&g.estimatedMicrousd==null)
       &&history.length>0&&history.every(h=>groups.some(g=>!g.child&&g.phase==='work'&&g.attempt===h.attempt));
