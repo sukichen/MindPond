@@ -1819,7 +1819,7 @@
     },
     {
       "package": "semver",
-      "version": "7.8.5",
+      "version": "7.8.6",
       "license": "ISC",
       "location": "node_modules/semver"
     },
