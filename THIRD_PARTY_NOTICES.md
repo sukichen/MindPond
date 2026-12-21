@@ -14,6 +14,8 @@ The explicitly installed optional Transformers.js runtime is Apache-2.0; its sha
 
 BGE-small-zh-v1.5's original model is MIT. all-MiniLM-L6-v2 and its Xenova ONNX distribution declare Apache-2.0. Xenova's BGE conversion points to the original model but has incomplete separate license metadata; verify the converted artifact's provenance before redistributing it. Custom profiles must respect the selected model's own license. See [BGE](https://huggingface.co/BAAI/bge-small-zh-v1.5), [MiniLM](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) and [Xenova BGE](https://huggingface.co/Xenova/bge-small-zh-v1.5).
 
+The optional conversation adapter also supports the [Xenova MS MARCO MiniLM cross-encoder](https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2). Operators supply its files separately. Review the conversion and the [original model](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2) before redistributing weights or tokenizer assets.
+
 ## Implementation provenance
 
 Infrastructure modules were extracted from the host project during MindPond's development. Some original comments identify OpenClaw logging/error/types design, LangGraph State, TodoWrite, AutoGPT workspace memory and TencentDB Agent Memory as references. These comments alone do not establish that their source code was copied. We retain the reference comments and do not claim authorship of upstream work. OpenClaw's current MIT license is retained in [licenses/OpenClaw-reference-MIT.txt](licenses/OpenClaw-reference-MIT.txt) as a reference notice; it is not evidence of the exact revision originally consulted.

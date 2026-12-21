@@ -1,3 +1,4 @@
+import {assembleConversationBrief,type ConversationOptions} from './conversation-brief.js';
 import {MembershipInsights} from './insights-membership.js';
 import {TaskInsights} from './insights-task.js';
 import {KnowledgeInsights} from './insights-knowledge.js';
@@ -3467,6 +3468,62 @@ export class GraphMemory {
     const result=await this.recallPresented({...queryOptions,view:options.view??'compact',query:options.query??task,limit:options.limit??8,
       maxDepth:options.maxDepth??2},async hit=>recallEntry(hit),undefined,12000);
     return {directory:options.includeDirectory ? await this.memoryDirectory(options,12) : undefined,recallId:result.recallId,results:result.results,...(result.expansionHint?{expansionHint:result.expansionHint}:{}),nextCursor:result.nextCursor,remaining:result.remaining,suggestions:result.suggestions,contextBudget:result.contextBudget,retrieval:result.retrieval,...await this.dimensionPolicyDelta(sinceDimensionRevision)};
+  }
+
+  /** SDK conversation view. AnchorStore checks current body version, active
+   * placement and membership before any optional model receives a topic. */
+  async conversationBrief(request:MemoryQuery,options:ConversationOptions={}) {
+    const query=textField(request.query,'query',1000);
+    if(!this.db)throw new Error('Database not initialized');
+    const db=this.db;
+    // total_changes catches local writes, data_version other connections.
+    // Reuse the scoped search between callbacks only if neither changed.
+    const revision=()=>db.get<{writes:number;external:number}>(
+      'SELECT total_changes() AS writes, data_version AS external FROM pragma_data_version');
+    const watched=options.models?.embed||options.models?.rerank||options.models?.review||options.models?.inspect;
+    let snapshot=watched?await revision():undefined;
+    const fetchCandidates=async()=>{
+      const ranked=await this.search(request);
+      // A weak literal match must not suppress a stronger paraphrase.
+      // Fill only unused slots, in the same explicit placement and domain.
+      const limit=request.limit??64;
+      if(ranked.length>=limit)return ranked;
+      const seen=new Set(ranked.map(h=>h.node.id));
+      const recent=await this.retrieval.recentConversationCandidates(request);
+      return [...ranked,...recent.filter(h=>!seen.has(h.node.id))].slice(0,limit);
+    };
+    const hits=await fetchCandidates();
+    const cards=request.useAnchors===false?new Map():await this.anchors.recallCards(hits);
+    // Directory review can use a secondary topic and its source quotation.
+    // Ignore transient similarity scores when verifying the stored snapshot.
+    const topics=(card:{details?:{topic:string;basis:string}[]}|undefined)=>
+      JSON.stringify(card?.details?.map(d=>[d.topic,d.basis]));
+    const checkCurrent=async()=>{
+      const current=new Map((await fetchCandidates()).map(h=>[h.node.id,h]));
+      const currentCards=request.useAnchors===false?new Map():await this.anchors.recallCards(hits);
+      for(const hit of hits){
+        const now=current.get(hit.node.id);
+        if(!now||now.node.content!==hit.node.content||now.node.updatedAt!==hit.node.updatedAt||
+          now.spaceId!==hit.spaceId||now.memoryType!==hit.memoryType||
+          topics(currentCards.get(hit.node.id))!==topics(cards.get(hit.node.id)))
+          throw new MindPondError('stale_version','Conversation candidates changed during retrieval. Run the query again.');
+      }
+    };
+    const beforeModel=async()=>{
+      const next=await revision();
+      if(!snapshot||!next||snapshot.writes!==next.writes||snapshot.external!==next.external)await checkCurrent();
+      snapshot=next;
+    };
+    const brief=await assembleConversationBrief(query,hits,options,cards,beforeModel);
+    if(watched)await checkCurrent();
+    const byId=new Map(hits.map(hit=>[hit.node.id,hit]));
+    const visible=brief.results.map(entry=>byId.get(entry.id)!);
+    // Transcript continuation lines are indented on disk. Ordinary notes
+    // are already in storage form, so adding indentation breaks offsets.
+    const shown=brief.results.map(entry=>({evidence:entry.quotes.map(q=>
+      q.role==='note' ? q.text : q.text.replace(/\n/g,'\n  '))}));
+    const recallId=await this.history.recordRecall(request,visible,undefined,shown);
+    return {...brief,recallId};
   }
 
   /** Search plus a durable, privacy-preserving recall receipt for host feedback. */

@@ -39,7 +39,10 @@ export class LocalProfileEncoder implements ProfileEncoder {
     return this.request(text,role);
   }
   async rerank(query:string,documents:string[]):Promise<ProfileEmbeddingResult>{return this.request(query,'rerank',documents);}
-  private async request(text:string,role:EmbeddingRole|'rerank',documents?:string[]):Promise<ProfileEmbeddingResult>{
+  async passages(documents:string[],query?:string):Promise<ProfileEmbeddingResult>{
+    return this.request(query??'','passages',documents);
+  }
+  private async request(text:string,role:EmbeddingRole|'rerank'|'passages',documents?:string[]):Promise<ProfileEmbeddingResult>{
     const state=localInferenceStatus();if(!state.enabled){this.failure=state.reason;throw new Error(state.reason);}
     if(this.pending.size>=32)throw new Error('embedding_queue_full');
     if(!this.worker){

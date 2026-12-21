@@ -6,6 +6,14 @@ import { LLMClient } from './core/llm.js';
 import type { MemoryDomainRef, DomainReadContext } from './core/domain.js';
 import { MindPondError } from './core/errors.js';
 import { defaultDatabasePath } from './core/runtime-paths.js';
+import type { ConversationOptions } from './core/conversation-brief.js';
+export { organizeConversation } from './core/conversation-memory.js';
+export { createLocalConversationModels, type LocalConversationModelOptions } from './core/conversation-models.js';
+export { prepareConversationDirectory, type ConversationDirectoryRow } from './core/conversation-directory.js';
+export type { ConversationInput, ConversationTurn, ConversationPlacement } from './core/conversation-memory.js';
+export type { ConversationModels, ConversationEvidence, ConversationQuote, ConversationTopic } from './core/conversation-ranking.js';
+export type { ConversationOptions } from './core/conversation-brief.js';
+export type { ConversationReadRow } from './core/conversation-inspection.js';
 export { normalizeDomain, signTeamWriteGrant, verifyTeamWriteGrant } from './core/domain.js';
 export type { MemoryDomainRef, MemoryDomainKind, TeamOperation, TeamWriteGrant } from './core/domain.js';
 export { EMBEDDING_PRESETS,embeddingProfileSchema,embeddingRuntimeSchema,rerankerProfileSchema,retrievalConfigSchema } from './core/embedding-profiles.js';
@@ -144,6 +152,18 @@ export class MindPond {
    */
   async search(query: string, opts?: SearchOptions): Promise<SearchResult[]> {
     return this.graph.search(searchQuery(query, opts));
+  }
+
+  /** Optional local passage ranking over an already authorized shortlist.
+   * Only the usual SDK search fields may cross the graph read boundary. */
+  async conversationBrief(query:string, opts:SearchOptions & ConversationOptions={}) {
+    const candidates=opts.candidateLimit??Math.max(64,opts.limit??10);
+    if(typeof query!=='string'||!query.trim()||query.length>1000)
+      throw new MindPondError('invalid_input','query must contain 1–1000 characters');
+    if(!Number.isInteger(candidates)||candidates<1||candidates>100)
+      throw new MindPondError('invalid_input','candidateLimit must be 1–100');
+    const request=searchQuery(query,{...opts,limit:candidates,minScore:opts.minScore??0});
+    return this.graph.conversationBrief(request,opts);
   }
 
   /** Search plus a durable recallId for host adoption feedback. */

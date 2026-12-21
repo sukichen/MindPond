@@ -32,6 +32,9 @@ try {
   assert.ok(names.includes('dist/mcp-http.js')&&names.includes('dist/mcp-remote.js'));
   assert.ok(names.includes('npm-shrinkwrap.json'),'Published package must retain audited transitive pins');
   assert.ok(names.includes('examples/minimal-host/run.mjs'));
+  for (const file of ['run', 'instructions']) {
+    assert.ok(names.includes('examples/conversation-host/' + file + '.mjs'));
+  }
   assert.ok(names.includes('examples/local-inference/npm-shrinkwrap.json'));
   assert.ok(!names.some(name=>name.split('/').includes('node_modules')),'Packaged examples must exclude installed dependencies');
   assert.ok(names.includes('LICENSE')&&names.includes('THIRD_PARTY_NOTICES.md')&&names.includes('licenses/dependencies.txt'));
@@ -121,6 +124,22 @@ try {
   assert.match(smoke.stdout, /"state":"unavailable"/, 'missing model must expose degraded state');
   assert.match(smoke.stdout, /"status":"completed"/);
   console.log('PASS clean npm tarball install: package-only save/preview/search/organize, missing-model text fallback');
+
+  // Import the adapter from the installed package without development tools or a model.
+  const localConversation = await exec(process.execPath, ['--input-type=module', '--eval', `
+    import * as sdk from 'mindpond';
+    import { organizeBatch, makeInspector } from 'mindpond/examples/conversation-host/run.mjs';
+    const scope = { spaceId: 'archive', memoryType: 'conversation' };
+    const sessions = [{ date: '2026-04-03', turns: [{ role: 'user', content: 'I planted rosemary.' }] }];
+    const [entry] = await organizeBatch({ sdk, scope, sessions });
+    console.log(entry.content);
+    const inspect = makeInspector({ day: '2026-04-04', sessions, invoke: async (stage, text) =>
+      stage === 'inspect' && text.includes('I planted rosemary.') ? '[0]' : '[]' });
+    const opened = await inspect('What did I plant?', [[0,0,sessions[0].date,0,'user',sessions[0].turns[0].content]]);
+    if (opened.length !== 1 || opened[0] !== 0) throw Error('Missing passage selector');
+  `], { cwd: temp, env, timeout: 15000 });
+  assert.match(localConversation.stdout, /user: I planted rosemary/);
+  console.log('PASS installed conversation host supports local organization and passage inspection');
 
   // Bin launcher and graph and Markdown assets are checked from the installed tree.
   const server = spawn(path.join(temp, 'node_modules/.bin/mindpond-server'), [], { cwd: temp, env, stdio: ['ignore', 'pipe', 'pipe'] });

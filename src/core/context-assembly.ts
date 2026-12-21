@@ -30,9 +30,9 @@ export interface RecallBudget {
   omitted:Array<{memoryId:string;reason:'over_budget'|'result_limit';requiredBytes?:number;updatedAt?:number;read?:{tool:'memory_get';arguments:{nodeId:string}}}>;
   appliesTo:'JSON.stringify({results})';
 }
-export function validateContextBudget(budget:unknown): asserts budget is number|undefined {
+export function validateContextBudget(budget:unknown,field:'contextBudgetBytes'|'inspectionBudgetBytes'='contextBudgetBytes'): asserts budget is number|undefined {
   if(budget!==undefined&&(!Number.isInteger(budget)||Number(budget)<32||Number(budget)>2000000))
-    throw new MindPondError('invalid_input','contextBudgetBytes must be an integer from 32 to 2000000',{field:'contextBudgetBytes',nextAction:'Choose a byte budget for complete result records; this is not an exact tokenizer count.'});
+    throw new MindPondError('invalid_input',field+' must be an integer from 32 to 2000000',{field,nextAction:'Choose a byte budget for complete result records; this is not an exact tokenizer count.'});
 }
 function rankedUnique(results:SearchResult[]) {
   const unique=new Map<string,SearchResult>();

@@ -6,7 +6,7 @@ import {profileArtifactDigest} from './profile-embedding.js';
 const {profile,runtime,modelsDir,task}=workerData as {profile:EmbeddingProfile;runtime:EmbeddingRuntime;modelsDir:string;task?:'embedding'|'rerank'};
 let pipe:any,actualDevice:string|undefined;
 const attempts:Array<{device:string;code:string}>=[];
-async function load(){
+async function load(batched=false){
   if(pipe)return pipe;
   if(workerData.expectedArtifactDigest&&await profileArtifactDigest(profile)!==workerData.expectedArtifactDigest)throw new Error('model_artifact_changed');
   const {pipeline,env}=await loadLocalTransformers();
@@ -17,7 +17,12 @@ async function load(){
   if(runtime.fallbackToCpu&&!devices.includes('cpu'))devices.push('cpu');
   for(const device of devices){
     try{
-      pipe=await pipeline(task==='rerank'?'text-classification':'feature-extraction',profile.model,{dtype:profile.dtype,device:device as any,local_files_only:true});
+      // The conversation encoder and scorer can be alive at the same time.
+      // Bound their CPU pools even when a container reports the host's CPUs.
+      const options=batched&&device==='cpu'
+        ?{session_options:{intraOpNumThreads:2,interOpNumThreads:1,executionMode:'sequential'}}:{};
+      pipe=await pipeline(task==='rerank'?'text-classification':'feature-extraction',profile.model,
+        {dtype:profile.dtype,device:device as any,local_files_only:true,...options});
       if(task==='rerank')await pipe.model(pipe.tokenizer('warmup',{text_pair:'warmup',truncation:true,max_length:profile.maxLength}));
       else await pipe('warmup',{pooling:profile.pooling,normalize:true,max_length:profile.maxLength,truncation:true});
       actualDevice=device;return pipe;
@@ -66,9 +71,35 @@ async function rerank(query:string,documents:string[]){
   return {vectors,device:actualDevice,attempts};
 }
 let tail=Promise.resolve();
-parentPort!.on('message',(message:{id:number;text:string;role:'query'|'document'|'anchor'|'rerank';documents?:string[]})=>{
+// Query-local snippets only. Durable embeddings still use encode(), which
+// requires complete token coverage and enforces the model's chunk budget.
+async function passages(query:string,documents:string[]){
+  if(!documents.length||documents.length>48||documents.some(d=>d.length>1000)||query.length>1000)
+    throw new Error('invalid_passage_batch');
+  const model=await load(true);
+  const opts={padding:true,truncation:true,max_length:profile.maxLength};
+  const vectors:number[][]=[];
+  if(task==='rerank'){
+    const inputs=model.tokenizer(documents.map(()=>query),{...opts,text_pair:documents});
+    const {logits}=await model.model(inputs);
+    if(logits.data.length!==documents.length)throw new Error('invalid_reranker_score');
+    for(const value of logits.data)vectors.push([Number(value)]);
+  }else{
+    const result=await model(documents,{...opts,pooling:profile.pooling,normalize:true});
+    if(result.dims[0]!==documents.length||result.dims[1]!==profile.dimensions)throw new Error('invalid_model_vector');
+    for(let i=0;i<documents.length;i++)
+      vectors.push(Array.from(result.data.subarray(i*profile.dimensions,(i+1)*profile.dimensions)));
+  }
+  if(vectors.some(v=>!v.every(Number.isFinite)))throw new Error('invalid_passage_score');
+  return {vectors,device:actualDevice,attempts};
+}
+parentPort!.on('message',(message:{id:number;text:string;role:'query'|'document'|'anchor'|'rerank'|'passages';documents?:string[]})=>{
   tail=tail.then(async()=>{
-    try{parentPort!.postMessage({id:message.id,result:message.role==='rerank'?await rerank(message.text,message.documents??[]):await encode(message.text,message.role)});}
+    try{
+      const result=message.role==='passages'?await passages(message.text,message.documents??[]):
+        message.role==='rerank'?await rerank(message.text,message.documents??[]):await encode(message.text,message.role);
+      parentPort!.postMessage({id:message.id,result});
+    }
     catch(error){parentPort!.postMessage({id:message.id,error:error instanceof Error?error.message:'embedding_failed',attempts});}
   });
 });

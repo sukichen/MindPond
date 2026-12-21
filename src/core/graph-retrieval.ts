@@ -2,6 +2,7 @@ import * as crypto from 'crypto';
 import { type Database } from 'sqlite';
 import { createModuleLogger } from '../infra/logger.js';
 import { AnchorStore, type AnchorMatch } from './anchors.js';
+import { readConversation } from './conversation-memory.js';
 import { READABLE_DOMAIN_SQL, resolveReadDomains, sameDomain, type MemoryDomainRef } from './domain.js';
 import { embeddingRuntimeSchema } from './embedding-profiles.js';
 import { getZhEmbeddingService, isChineseText } from './embedding-zh.js';
@@ -267,6 +268,29 @@ export class GraphRetrieval {
     }
     this.markDuplicatesWithin(top);
     return delivered(top);
+  }
+
+  /** A paraphrase may miss relevant transcripts even if other words match.
+   * Allow a bounded second look in an explicitly named placement.
+   * A zero score here means "unranked", never evidence of relevance. */
+  async recentConversationCandidates(query:MemoryQuery):Promise<SearchResult[]> {
+    if(!query.spaceId||!query.memoryType||query.minScore!==0||query.nodeId)return [];
+    const limit=Math.min(100,Math.max(1,Math.floor(query.limit??64)));
+    const scope=this.seedScope(query);
+    const rows=await this.db.all<NodeRow[]>(
+      `SELECT ${NODE_COLUMNS_NO_EMBEDDING_N} FROM nodes n
+       WHERE n.content GLOB 'Session date: *' AND ${scope.where}
+       ORDER BY n.updated_at DESC, n.rowid DESC LIMIT ?`,[...scope.params,limit]);
+    const placements=await readMemberships(this.db,rows.map(r=>r.id),true);
+    const hits:SearchResult[]=[];
+    for(const row of rows){
+      const node=rowToNode(row);
+      if(!this.matchesNodeScope(node,query)||!readConversation(node.content))continue;
+      const member=placements.get(node.id)?.find(m=>this.matchesMembershipScope(m,query));
+      if(member)hits.push({node,score:0,depth:0,path:[node.id],membershipPath:[member.id],
+        spaceId:member.spaceId,memoryType:member.memoryType,routes:['recentConversation']});
+    }
+    return hits;
   }
 
   /** Apply the same privacy/state eligibility to every retrieval channel.
