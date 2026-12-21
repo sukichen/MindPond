@@ -126,7 +126,11 @@ Only associate memories actually read in the current task. Never search solely
 to manufacture edges. Omit related when concrete co-recall value is unknown;
 shared topics, similar words, or common tags do not by themselves justify a link.
 For a known trigger/remedy, prerequisite, exception or verification step, use
-related[] on save. If linkReview is returned, read promising originals with
+related[] on save. Check the earlier originals that informed this result while
+the conditions are in context. Copy memoryId and expectedUpdatedAt (the read
+updatedAt) alongside the score, reason and context. A changed target needs a
+fresh read. A save preview can supply candidate targets. A presented result
+is not proof of use. If linkReview is returned, read promising originals with
 memory_get before memory_association_upsert. Skip uncertain pairs.
 Each memory has at most 6 distinct associative neighbours across spaces and directions.
 At capacity, only a stronger weight replaces the weakest neighbour; never inflate weights to bypass the limit.

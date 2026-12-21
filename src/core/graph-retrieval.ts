@@ -55,7 +55,10 @@ export class GraphRetrieval {
   }
 
   async search(query: MemoryQuery): Promise<SearchResults> {
+    return this.rankedSearch(query,false);
+  }
 
+  private async rankedSearch(query:MemoryQuery,separateLinks:boolean):Promise<SearchResults> {
     // M02.b: validate the read context up front. A session entry that does not
     // match the declared sessionId is a widening attempt and must be rejected
     // explicitly before any channel is eligible to return scoped candidates.
@@ -141,6 +144,10 @@ export class GraphRetrieval {
     // for presentation, after traversal; they never allow a path to teleport
     // from one space to another.
     const bestByNode = new Map<string, SearchResult>();
+    // An inspector has its own channel for graph leads. Keep the strongest
+    // direct match, including its placement and tie order, even when a
+    // heavier path reaches that same node first. Traversal is unchanged.
+    const indirect = separateLinks ? new Map<string,SearchResult>() : undefined;
     while (queue.length > 0) {
       const current = queue.shift()!;
       if (current.score !== bestByMembership.get(stateKey(current.membership.id, current.depth))) continue;
@@ -150,10 +157,11 @@ export class GraphRetrieval {
         membershipPath: current.membershipPath, spaceId: current.membership.spaceId,
         memoryType: current.membership.memoryType,
       };
-      const previous = bestByNode.get(current.node.id);
+      const bucket = indirect && current.depth ? indirect : bestByNode;
+      const previous = bucket.get(current.node.id);
       if (!previous || rendered.score > previous.score ||
           (rendered.score === previous.score && rendered.depth < previous.depth)) {
-        bestByNode.set(current.node.id, rendered);
+        bucket.set(current.node.id, rendered);
       }
       if (current.depth >= maxDepth) continue;
       // Events are terminal evidence. Being mentioned in the same log is not
@@ -247,6 +255,11 @@ export class GraphRetrieval {
       results.sort((a,b)=>priority(b)-priority(a));
     }
     const top = (query.reranker||query.nodeId?results:spreadEvidence(results)).slice(0, limit);
+    if(indirect && top.length<limit){
+      const extra=[...indirect.values()].filter(h=>!bestByNode.has(h.node.id))
+        .sort((a,b)=>b.score-a.score).slice(0,limit-top.length);
+      for(const hit of extra){hit.routes=['associationLead'];top.push(hit);}
+    }
     const descriptors=await this.source.growth.metadataMany(top.map(hit=>hit.node.id));
     // Carry the original situational basis to the host, not just a score.
     for (const hit of top) {
@@ -291,6 +304,95 @@ export class GraphRetrieval {
         spaceId:member.spaceId,memoryType:member.memoryType,routes:['recentConversation']});
     }
     return hits;
+  }
+
+  /** A synthesized note may look like a transcript. Resolve its actual
+   * provenance even for recent/fallback hits before passing it to a reader.
+   * Use a stale profile only to find current, scoped originals. Never copy
+   * claims from its old support ledger into the reader's evidence. */
+  async conversationSources(query:MemoryQuery,inspect:boolean){
+    const separateLinks=inspect&&!query.nodeId;
+    const ranked=await this.rankedSearch(query,separateLinks);
+    const limit=Math.min(500,Math.max(1,Math.floor(query.limit||64)));
+    const depthLimit=Math.min(5,Math.max(0,Math.floor(query.maxDepth??this.DEFAULT_MAX_DEPTH)));
+    const expanded=new Set<string>();
+    // Cap all profile-source work per request, even for a wide support DAG.
+    let remaining=100;
+    const direct=separateLinks?ranked.filter(h=>!h.depth):ranked;
+    const recent=direct.length<limit?await this.recentConversationCandidates(query):[];
+    // Leave a transcript already present in the fallback in its original
+    // position. A genuinely new neighbor can use a vacant slot, provided
+    // every hop has current evidence. No extra slot or direct rank vote.
+    const known=new Set(recent.map(h=>h.node.id));
+    const leads=separateLinks?ranked.filter(h=>h.depth>0&&!known.has(h.node.id)&&
+      h.freshness?.status!=='needs_review'&&h.associationPath?.length===h.depth&&
+      h.associationPath.every(e=>e.evidenceStatus==='supported')):[];
+    const metadata=await this.source.growth.metadataMany(recent.map(h=>h.node.id));
+    for(const hit of recent)Object.assign(hit.node,metadata.get(hit.node.id));
+    const hits:SearchResult[]=[];
+    const seen=new Set<string>();
+    let withheldProfiles=0;
+    for(const hit of [...direct,...leads,...recent]){
+      if(hits.length>=limit)break;
+      if(seen.has(hit.node.id))continue;
+      seen.add(hit.node.id);
+      const profiles=hit.node.profiles??[];
+      const memberId=hit.membershipPath?.at(-1);
+      if(!profiles.length){
+        // Recent transcript fallbacks bypass the ordinary search enrichment.
+        // Check their references too before offering any association as a lead.
+        if(memberId&&!hit.freshness&&hit.node.sourceRefs?.length)
+          hit.freshness=await this.source.growth.freshness(memberId,query.sourceContext);
+        hits.push(hit);
+        continue;
+      }
+      let stale=false;
+      for(const profile of profiles){
+        const freshness=await this.source.growth.freshness(profile.membershipId,query.sourceContext);
+        if(freshness.status==='needs_review')stale=true;
+        if(profile.membershipId===memberId)hit.freshness=freshness;
+      }
+      if(!stale){hits.push(hit);continue;}
+      withheldProfiles++;
+      if(query.nodeId||!memberId||!profiles.some(p=>p.membershipId===memberId))continue;
+      // A support hop has the same depth cost as a graph hop. Nested
+      // profiles are routing only. Never offer their summaries as originals.
+      const queue=[{id:memberId,depth:hit.depth,path:hit.path,members:hit.membershipPath??[]}];
+      while(queue.length&&hits.length<limit&&remaining>0){
+        const from=queue.shift()!;
+        if(from.depth>=depthLimit||expanded.has(from.id))continue;
+        expanded.add(from.id);
+        const rows=await this.db.all<Array<{id:string;memory_id:string}>>(
+          `SELECT m.id,m.memory_id FROM profile_supports s
+            JOIN memory_memberships m ON m.id=s.source_id JOIN nodes n ON n.id=m.memory_id
+           WHERE s.profile_id=? AND m.active=1 AND m.space_id=? AND m.memory_type=?
+             AND n.domain_kind=? AND n.domain_id=? AND n.superseded_by IS NULL
+             AND n.layer!='L0' AND n.dimension!='event'
+           ORDER BY (m.version!=s.source_version) DESC,n.updated_at DESC,m.id LIMIT ?`,
+          [from.id,hit.spaceId,hit.memoryType,hit.node.domain.kind,hit.node.domain.id,Math.min(24,remaining)]);
+        remaining-=rows.length;
+        for(const row of rows){
+          if(hits.length>=limit)break;
+          if(expanded.has(row.id))continue;
+          const node=await this.source.getNodeById(row.memory_id,{trackAccess:false});
+          if(!node||node.quarantined||node.supersededBy||
+             !sameDomain(node.domain,hit.node.domain)||!await this.isNodeReadable(node,query))continue;
+          const depth=from.depth+1,path=[...from.path,node.id],members=[...from.members,row.id];
+          if(node.profiles?.length){
+            if(node.profiles.some(p=>p.membershipId===row.id)&&depth<depthLimit)
+              queue.push({id:row.id,depth,path,members});
+            continue;
+          }
+          if(seen.has(node.id))continue;
+          const freshness=await this.source.growth.freshness(row.id,query.sourceContext);
+          if(freshness.status==='needs_review')continue;
+          seen.add(node.id);
+          hits.push({node,score:0,depth,path,membershipPath:members,viaProfile:{membershipId:memberId,hops:depth-hit.depth},
+            spaceId:hit.spaceId,memoryType:hit.memoryType,routes:['currentProfileSource'],freshness});
+        }
+      }
+    }
+    return {hits,withheldProfiles};
   }
 
   /** Apply the same privacy/state eligibility to every retrieval channel.

@@ -1,6 +1,6 @@
 export type RecallCard={
   summary:string; basis:string;
-  details?:{ref:string;topic:string;basis:string;similarity?:number}[];
+  details?:{ref:string;topic:string;basis:string;turn?:number;similarity?:number}[];
 };
 
 const normalize=(s:string)=>s.normalize('NFKC').toLowerCase();

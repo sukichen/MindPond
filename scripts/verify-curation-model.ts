@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
 const dir=await mkdtemp(join(tmpdir(),'curation-'));
-let calls=0, ids:string[]=[],releaseDuringCall:(()=>Promise<void>)|undefined;
+let calls=0, ids:string[]=[],ref:string,releaseDuringCall:(()=>Promise<void>)|undefined;
 const provider=createServer(async(req,res)=>{
   assert.equal(req.url,'/v1/chat/completions');
   assert.equal(req.headers.authorization,'Bearer fixture-key');
@@ -19,7 +19,8 @@ const provider=createServer(async(req,res)=>{
   assert.match(body.messages[1].content,/fixture material/);
   assert(!text.includes('other private facts'));
   if(releaseDuringCall)await releaseDuringCall();
-  const plan={operations:[{kind:'keep',membershipIds:[++calls===1?'00000000-0000-4000-8000-000000000000':ids[0]],reason:'Independent fact'}]};
+  assert(body.messages[1].content.includes(ref));
+  const plan={operations:[{kind:'keep',membershipIds:[++calls===1?'00000000-0000-4000-8000-000000000000':ref],reason:'Independent fact'}]};
   res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(plan)}}],usage:{total_tokens:10}}));
 });
 provider.listen(0,'127.0.0.1');
@@ -52,7 +53,8 @@ try{
   const save=(content:string,spaceId='demo')=>api('memory/save',{content,memberships:[{spaceId,memoryType:'fact'}]});
   await save('other private facts','different');
   for(const content of ['fixture material about tulips','fixture material about oranges'])ids.push((await save(content)).memberships[0].id);
-  const {job}=await api('organization/claim',{spaceId:'demo',memoryType:'fact',membershipIds:ids});
+  const {job,planRefs}=await api('organization/claim',{spaceId:'demo',memoryType:'fact',membershipIds:ids});
+  ref=planRefs.find((r:any)=>r.membershipId===ids[0]).ref;
   const args={action:'model',provider:info.model.revision,jobId:job.id};
   await api('curation',args,false);
   const settings=await api('reminders');

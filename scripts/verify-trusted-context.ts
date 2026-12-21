@@ -69,6 +69,10 @@ try {
 
   const tok = (payload: any) => signContextToken(payload, CONTEXT_SECRET);
   const tokAlpha = tok({ principal: 'agent-a', sessionId: 's-alpha', domains: [{ kind: 'personal', id: 'default' }] });
+  await deny('agent token cannot inspect curator requests',await get('/api/curation',{token:tokAlpha}));
+  await deny('agent token cannot approve more curator sources',await post('/api/curation',{
+    action:'reviewSources',revision:1,jobId:'00000000-0000-4000-a000-000000000001',
+    requestId:'00000000-0000-4000-a000-000000000002',accept:true},{token:tokAlpha}));
   await deny('agent token cannot alter user dimension definitions',await post('/api/memory/dimensions',{expectedRevision:1,definitions:[]},{token:tokAlpha}));
   await deny('agent token cannot build model indexes',await post('/api/memory/retrieval/build',{profileId:'model-from-agent',maxItems:1},{token:tokAlpha}));
   await deny('agent token cannot activate model spaces',await post('/api/memory/retrieval/activate',{profileId:'legacy'},{token:tokAlpha}));
@@ -127,6 +131,10 @@ try {
     { memberAId: alpha.memberships[0].id, memberBId: alphaRef.memberships[0].id,
       ...scope, weight: 0.6, reason: 'own fixture', context: 's-alpha fixture' }, ALPHA);
   assert.equal(ownEdge.status, 200, 'the bound caller can still associate own-session memories');
+  const staleEdge = await post('/api/memory/association',
+    {memberAId:alpha.memberships[0].id,memberBId:alphaRef.memberships[0].id,expectedBUpdatedAt:0,
+      ...scope,weight:0.8,reason:'Version mismatch',context:'Old material'},ALPHA);
+  assert.equal(((await staleEdge.json()) as any).code,'stale_version');
   await deny('direct membership mutation of foreign node denied', await post('/api/memory/membership',
     { memoryId: foreignA.id, spaceId: 'verify/forged', memoryType: 'fact' }, ALPHA));
   await deny('direct association reweight of foreign nodes denied', await post('/api/memory/association',
@@ -167,6 +175,26 @@ try {
       assert.equal(response.body.error?.code, 'scope_denied', `${name} must report scope_denied`);
     }
     ok('MCP bound client cannot discover or mutate foreign-session memory');
+    const second=await save({content:'Another personal marker for a leased review.',memberships:[scope]});
+    const raced=await mcpCall('memory_association_upsert',{...scope,memberAId:personal.memberships[0].id,
+      memberBId:second.memberships[0].id,weight:0.5,reason:'Shared context',context:'Personal record',expectedAUpdatedAt:0});
+    assert.equal(raced.body.error?.code,'stale_version');
+    const claim=await mcpCall('memory_organization_claim',{...scope,pageSizeChars:1200,membershipIds:[personal.memberships[0].id]});
+    assert(!claim.result.isError,JSON.stringify(claim.body?.error));
+    const jobId=claim.body.job.id;
+    let acknowledge:string|undefined,combined='';
+    for(let i=0;i<30;i++){
+      const page=await mcpCall('memory_organization_page',{jobId,acknowledge});
+      assert(!page.result.isError,JSON.stringify(page.body.error));
+      if(page.body.complete)break;
+      combined+=page.body.parts.map((p:any)=>p.text).join('');
+      acknowledge=page.body.token;
+      assert(i<29);
+    }
+    assert(combined.includes('PERSONAL-MARKER'));
+    assert(!combined.includes('FOREIGN-ASSOC-MARKER'));
+    assert(!(await mcpClient.callTool({name:'memory_organization_release',arguments:{jobId}})).isError);
+    ok('MCP applies endpoint versions and pages a personal lease within the trusted context');
   } finally { await mcpClient.close(); }
 
   const search = async (query: string, ctx: Ctx, extra: any = {}) => {
@@ -348,6 +376,7 @@ try {
   assert.equal(ownBatch.status, 200);
   const ownJob = (await ownBatch.json() as any).job;
   assert.ok(ownJob);
+  await deny('foreign job pages denied before reading',await post('/api/organization/page',{jobId:ownJob.id},{token:tokBeta}));
   await deny('foreign direct job validation denied', await post('/api/organization/validate', { jobId: ownJob.id, plan: { operations: [] } }, { token: tokBeta }));
   await deny('foreign direct job commit denied', await post('/api/organization/commit', { jobId: ownJob.id, plan: { operations: [] } }, { token: tokBeta }));
   await deny('omitted save domain cannot fall back to an ungranted personal domain', await post('/api/memory/save', { content: 'implicit personal write' }, { token: tokTeam }));

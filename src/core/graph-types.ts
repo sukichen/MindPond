@@ -7,6 +7,7 @@ import { GrowthStore, type SourceReference, type SynthesizeOperation } from './g
 import { type ReviewFocus } from './incremental-review.js';
 import { type KnowledgeDimension } from './knowledge.js';
 import { type LinkCandidate } from './link-review.js';
+import type {WorkingReads} from './working-reads.js';
 import { type TimeWindow } from './recall-strategy.js';
 
 export type { KnowledgeDimension, MemoryAnchor, StoredAnchor };
@@ -16,6 +17,9 @@ export interface MemoryWriteHooks {
   authorize?: () => Promise<void>;
   authorizeAssociation?: (memoryAId:string, memoryBId:string) => Promise<void>;
   saved?: (id:string) => Promise<void>;
+  workingReads?: WorkingReads;
+  expectedAUpdatedAt?: number;
+  expectedBUpdatedAt?: number;
 }
 export interface MemoryEditPatch {
   dimensions?:KnowledgeDimension[]; replaceMembershipIds?:string[]; anchors?:MemoryAnchor[]; content?:string; importance?:number;
@@ -98,6 +102,7 @@ export interface AssociationEvidence extends AssociationBasis {
     memberAId: string; memberBId: string; versionA: number; versionB: number };
 }
 export interface RelatedMemory extends AssociationBasis {
+  expectedUpdatedAt?: number;
   memoryId?: string; membershipId?: string; spaceId?: string; memoryType?: string;
   score: number;
 }
@@ -167,6 +172,7 @@ export interface MemoryQuery {
 }
 
 export interface SearchResult {
+  viaProfile?:{membershipId:string;hops:number};
   sourceWindows?: ReturnType<typeof sourceWindows>;
   routes?:string[];
   rerankScore?:number;
@@ -267,6 +273,8 @@ export interface OrganizationJob {
   attempts: number;
   createdAt: number;
   leaseExpiresAt?: number;
+  /** When present, deliver a directory then acknowledged pages from this snapshot. */
+  pageSizeChars?: number;
   /** Complete source material and read versions; never an implicit corpus. */
   members: Array<{ membership: MemoryMembership; memory: MemoryNode; profileDetails?: Awaited<ReturnType<GrowthStore['profileGet']>> }>;
   associations?: MemoryAssociation[];

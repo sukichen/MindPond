@@ -1,11 +1,16 @@
 /** A grant is pinned to one real chat binding. No delegation, office rights,
  * raw transcripts or write capability are implied by this read/propose path. */
 import type {Database} from 'sqlite';
-import type {GraphMemory,OrganizationPlan} from './graph-memory.js';
+import {randomUUID} from 'node:crypto';
+import type {GraphMemory,OrganizationJob,OrganizationPlan} from './graph-memory.js';
 import {MindPondError} from './errors.js';
+import {organizationDirectory} from './organization-pages.js';
 import {organizationTask} from './organization-policy.js';
 
 type Grant = {revision:number;binding:string|null;epoch:number|null;expires:number;job:string|null;draft:string|null};
+type SourceVersion={membershipId:string;version:number;updatedAt:number};
+type SourceRequest={id:string;job:string;reason:string;sources:string};
+const changed=()=>new MindPondError('stale_version','补充申请、材料或任务已变化，请刷新并重新核对。');
 type Option = {roleId:string;name:string;binding:string;epoch:number;host:string;chat:string};
 const eligible = `SELECT r.id roleId,r.name,b.id binding,b.epoch,a.host,c.native_chat_id chat
   FROM character_roles r JOIN role_bindings b ON b.role_id=r.id AND b.state='active' AND b.principal=r.principal
@@ -22,6 +27,14 @@ export class Curation {
     await this.db.exec(`CREATE TABLE IF NOT EXISTS memory_curator(
       id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL DEFAULT 0,binding TEXT,epoch INTEGER,expires INTEGER NOT NULL DEFAULT 0,job TEXT,draft TEXT);
       INSERT OR IGNORE INTO memory_curator(id) VALUES(1);
+      CREATE TABLE IF NOT EXISTS memory_curator_sources (
+        id TEXT PRIMARY KEY, job TEXT UNIQUE NOT NULL REFERENCES organization_jobs(id) ON DELETE CASCADE,
+        reason TEXT NOT NULL, sources TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS clear_curator_sources AFTER UPDATE OF revision ON memory_curator
+        BEGIN DELETE FROM memory_curator_sources; END;
+      CREATE TRIGGER IF NOT EXISTS discard_curator_progress AFTER UPDATE OF revision ON memory_curator
+        WHEN OLD.job IS NOT NULL AND NEW.revision!=OLD.revision
+        BEGIN DELETE FROM organization_page_reads WHERE job_id=OLD.job AND reader='curator:'||OLD.revision; END;
       CREATE TRIGGER IF NOT EXISTS clear_curator_draft AFTER UPDATE OF status,lease_expires_at,cancelled_at ON organization_jobs
         WHEN NEW.status!='leased' OR NEW.lease_expires_at=0 OR NEW.cancelled_at IS NOT NULL
         BEGIN UPDATE memory_curator SET job=NULL,draft=NULL,revision=revision+1 WHERE job=NEW.id; END;
@@ -30,12 +43,33 @@ export class Curation {
         BEGIN UPDATE memory_curator SET binding=NULL,epoch=NULL,expires=0,job=NULL,draft=NULL,revision=revision+1 WHERE binding=OLD.id; END;`);
   }
   private async current(){return (await this.db.get<Grant>('SELECT * FROM memory_curator WHERE id=1'))!;}
+  private request(jobId:string){
+    return this.db.get<SourceRequest>('SELECT * FROM memory_curator_sources WHERE job=?',[jobId]);
+  }
+  /** Read only the exact placements and versions named by the requester.
+   * Keep no source text in the request itself. These are not yet leased. */
+  private async sources(jobId:string,targets:SourceVersion[]){
+    const rows=await this.db.all<Array<SourceVersion&{preview:string;memoryId:string}>>(
+      `SELECT m.id membershipId,m.version,n.id memoryId,n.updated_at updatedAt,substr(n.content,1,220) preview
+       FROM organization_jobs j JOIN memory_memberships m ON m.space_id=j.space_id AND m.memory_type=j.memory_type
+       JOIN nodes n ON m.memory_id=n.id AND n.domain_kind='personal' AND n.domain_id=j.domain_id
+       WHERE j.id=? AND j.domain_kind='personal' AND j.status='leased' AND j.cancelled_at IS NULL AND j.lease_expires_at>?
+       AND m.id IN (SELECT value FROM json_each(?)) AND m.active=1 AND n.superseded_by IS NULL
+       AND n.dimension!='event' AND n.layer!='L0'
+       AND NOT EXISTS(SELECT 1 FROM organization_job_members r WHERE r.job_id=j.id AND r.membership_id=m.id)`,
+      [jobId,this.now(),JSON.stringify(targets.map(t=>t.membershipId))]);
+    if(rows.length!==targets.length||!targets.every(t=>rows.some(r=>r.membershipId===t.membershipId&&
+      r.version===t.version&&r.updatedAt===t.updatedAt)))return null;
+    return rows;
+  }
   async status(){
     const g=await this.current();
     const choices=await this.db.all<Option[]>(eligible+' ORDER BY r.name,r.id');
     const selected=g.expires>this.now()?choices.find(o=>o.binding===g.binding&&o.epoch===g.epoch):undefined;
     const pending=selected && g.job && await this.db.get("SELECT 1 FROM organization_jobs WHERE id=? AND status='leased' AND cancelled_at IS NULL AND lease_expires_at>?",[g.job,this.now()]);
-    return {revision:g.revision,choices,selected:selected??null,expires:selected?g.expires:null,jobId:pending?g.job:null,hasPlan:!!pending&&!!g.draft};
+    const ask=pending&&g.job?await this.request(g.job):undefined;
+    const sourceRequest=ask?{id:ask.id,reason:ask.reason,sources:await this.sources(ask.job,JSON.parse(ask.sources))}:null;
+    return {revision:g.revision,choices,selected:selected??null,expires:selected?g.expires:null,jobId:pending?g.job:null,hasPlan:!!pending&&!!g.draft,sourceRequest};
   }
   async configure(revision:number,grant:{binding:string;epoch:number}|null){
     return this.write(async()=>{
@@ -49,15 +83,51 @@ export class Curation {
     });
   }
   async assign(revision:number,jobId:string){
-    await this.graph.validateOrganizationPlan(jobId,{operations:[]});
-    const job=await this.graph.getOrganizationJob(jobId);
-    if(job?.domain.kind!=='personal')throw denied();
     return this.write(async()=>{
+      const job=await this.graph.inspectOrganizationJob(jobId);
+      if(job.domain.kind!=='personal'||job.members.some(m=>m.memory.dimension==='event'||m.memory.quarantined))throw denied();
       const state=await this.status();
       if(!state.selected)throw denied();
       if(state.revision!==revision || (state.jobId && state.jobId!==jobId))throw new MindPondError('stale_version','整理角色已有任务或授权已变化，请先刷新。');
-      if (!state.jobId) await this.db.run('UPDATE memory_curator SET job=?,draft=NULL,revision=revision+1',[jobId]);
+      if (!state.jobId){
+        await this.db.run('UPDATE memory_curator SET job=?,draft=NULL,revision=revision+1',[jobId]);
+        // A replacement curator must receive the whole snapshot in this grant.
+        if(job.pageSizeChars)await this.db.run(
+          'INSERT OR REPLACE INTO organization_page_reads(job_id,reader,cursor) VALUES(?,?,?)',
+          [jobId,'curator:'+(revision+1),JSON.stringify({part:0,offset:0})]);
+      }
       return this.status();
+    });
+  }
+  private async canExtend(job:OrganizationJob){
+    if(job.domain.kind!=='personal'||await this.db.get(
+      'SELECT 1 FROM organization_request_members WHERE job_id=? LIMIT 1',[job.id]))
+      throw new MindPondError('scope_denied','A fixed organization request cannot be expanded. Defer missing sources.');
+  }
+  /** Only the manager can accept or decline this exact request. Release,
+   * replacement, renewed attribution and a fresh read cursor are atomic. */
+  async reviewSources(revision:number,jobId:string,requestId:string,accept:boolean){
+    return this.write(async()=>{
+      const state=await this.status();
+      const ask=state.sourceRequest;
+      if(!state.selected||state.revision!==revision||state.jobId!==jobId||state.hasPlan||ask?.id!==requestId)throw changed();
+      if(!accept){
+        await this.db.run('DELETE FROM memory_curator_sources WHERE id=?',[requestId]);
+        return {accepted:false,job:null};
+      }
+      if(!ask.sources)throw changed();
+      const old=await this.graph.inspectOrganizationJob(jobId);
+      await this.canExtend(old);
+      const membershipIds=[...old.members.map(m=>m.membership.id),...ask.sources.map(s=>s.membershipId)];
+      await this.graph.releaseOrganizationJob(jobId);
+      const job=await this.graph.claimOrganizationJob({domain:old.domain,spaceId:old.spaceId,memoryType:old.memoryType,
+        membershipIds,pageSizeChars:old.pageSizeChars??48000},undefined,old.focus);
+      if(!job||job.members.length!==membershipIds.length)throw changed();
+      const transferred=await this.assign((await this.current()).revision,job.id);
+      if(transferred.selected?.binding!==state.selected.binding||transferred.jobId!==job.id)throw changed();
+      await this.db.run("INSERT INTO memory_action_log(ts,action,reason) VALUES(?,'curator_sources_approved',?)",
+        [this.now(),JSON.stringify({requestId,previous:jobId,jobId:job.id,binding:state.selected.binding})]);
+      return {accepted:true,...organizationTask(job)};
     });
   }
   async result(jobId:string){
@@ -75,7 +145,7 @@ export class Curation {
       !await this.db.get(eligible+' AND r.id=? AND b.id=? AND b.epoch=?',[roleId,g.binding,g.epoch]))throw denied();
     return g;
   }
-  async role(roleId:string,fence:string,args:{action:'list'|'read'|'next'|'propose';afterId?:string;nodeId?:string;jobId?:string;plan?:OrganizationPlan},guard:()=>Promise<void>){
+  async role(roleId:string,fence:string,args:{action:'list'|'read'|'next'|'lookup'|'request_sources'|'page'|'validate'|'propose';sources?:SourceVersion[];reason?:string;afterId?:string;nodeId?:string;jobId?:string;plan?:OrganizationPlan;query?:string;limit?:number;acknowledge?:string},guard:()=>Promise<void>){
     await guard();
     const g=await this.requireGrant(roleId);
     if(fence!==g.binding+':'+g.epoch)throw denied();
@@ -94,19 +164,64 @@ export class Curation {
     }else if(!g.job && args.action==='next'){
       result={jobId:null,next:'Ask the human to assign a batch in 整理记忆. Do not poll.'};
     }else{
-      if(!g.job || (args.action==='propose' && (!args.plan || args.jobId!==g.job)))throw new MindPondError('invalid_input','Use next, then send its jobId and a complete plan.');
-      await this.graph.validateOrganizationPlan(g.job,args.action==='propose'?args.plan!:{operations:[]});
-      if(args.action==='next'){
-        const job=await this.graph.getOrganizationJob(g.job);
-        if(!job || job.domain.kind!=='personal')throw denied();
-        result={jobId:g.job,submitted:!!g.draft,prompt:organizationTask(job,'curator').prompt};
+      if(!g.job || (args.action!=='next'&&args.jobId!==g.job))
+        throw new MindPondError('invalid_input','Use next and supply the currently assigned jobId.');
+      const check=async()=>{await guard();await this.requireGrant(roleId,g.revision);};
+      if(args.action==='request_sources'){
+        const reason=args.reason?.trim();
+        const targets=args.sources?.map(({membershipId,version,updatedAt})=>({membershipId,version,updatedAt}));
+        if(!reason||reason.length>400||!targets?.length||targets.length>6||new Set(targets.map(t=>t.membershipId)).size!==targets.length)
+          throw new MindPondError('invalid_input','Select 1–6 distinct additional sources from lookup and explain the missing evidence.');
+        return this.write(async()=>{
+          await check();
+          const job=await this.graph.inspectOrganizationJob(g.job!);
+          await this.canExtend(job);
+          if(job.members.length+targets.length>24)throw new MindPondError('invalid_input','At most 24 total members. Request fewer sources.');
+          if(!await this.sources(job.id,targets))throw changed();
+          const sources=JSON.stringify(targets);
+          const prior=await this.request(job.id);
+          if((await this.current()).draft||prior&&(prior.reason!==reason||prior.sources!==sources))throw changed();
+          if(!prior)await this.db.run('INSERT INTO memory_curator_sources VALUES(?,?,?,?)',[randomUUID(),job.id,reason,sources]);
+          await check();
+          return {pending:true,issued:false,next:'Wait for the manager. Use next after review. A new job needs a complete fresh read.'};
+        });
+      }else if(args.action==='page'){
+        result=await this.graph.organizationPage(g.job,args.acknowledge,check,'curator:'+g.revision);
+      }else if(args.action==='next'||args.action==='lookup'){
+        const job=await this.graph.inspectOrganizationJob(g.job);
+        if(job.domain.kind!=='personal')throw denied();
+        if(args.action==='next'){
+          const pendingSources=!!await this.request(job.id);
+          result={jobId:g.job,submitted:!!g.draft,pendingSources,prompt:organizationTask(job,'curator').prompt,
+            ...(pendingSources?{next:'Wait for the manager. Do not poll or propose a plan while this request is pending.'}:{})};
+        }else{
+          if(!args.query?.trim())throw new MindPondError('invalid_input','Supply a query about a missing condition or source.');
+          const found=await this.graph.organizationCandidates({domain:job.domain,spaceId:job.spaceId,memoryType:job.memoryType,
+            query:args.query,limit:args.limit,membershipId:job.focus?.membershipId??job.members[0].membership.id});
+          found.candidates=found.candidates.filter(c=>c.memory.dimension!=='event'&&!c.memory.quarantined);
+          result=organizationDirectory(found);
+        }
       }else{
+        if(!args.plan)throw new MindPondError('invalid_input','Supply a complete plan.');
+        if(args.action==='validate'){
+          const preview=await this.graph.validateOrganizationPlan(g.job,args.plan,check);
+          await check();
+          return preview;
+        }
         const plan=JSON.stringify(args.plan);
         if(Buffer.byteLength(plan)>200000)throw new MindPondError('invalid_input','Plan exceeds 200000 bytes. Reduce the batch.');
         return this.write(async()=>{
-          await guard();await this.requireGrant(roleId,g.revision);
-          if(g.draft && g.draft!==plan)throw new MindPondError('stale_version','Plan already submitted. Ask the human to review it.');
-          await this.db.run('UPDATE memory_curator SET draft=? WHERE id=1',[plan]);
+          await check();
+          const current=await this.current();
+          if(await this.request(g.job!))throw new MindPondError('invalid_input','Wait for the manager to review the pending source request.');
+          // Store the exact validated operations under canonical IDs. Approval
+          // and retries can then use either full IDs or this job's short refs.
+          const {operations}=await this.graph.validateOrganizationPlan(g.job!,JSON.parse(plan));
+          const canonical=JSON.stringify({operations});
+          if(Buffer.byteLength(canonical)>200000)throw new MindPondError('invalid_input','Expanded plan exceeds 200000 bytes. Reduce the batch.');
+          if(current.draft && current.draft!==canonical)throw new MindPondError('stale_version','Plan already submitted. Ask the human to review it.');
+          await check();
+          await this.db.run('UPDATE memory_curator SET draft=? WHERE id=1',[canonical]);
           return {submitted:true,committed:false,next:'Await human review. Do not repeat the proposal.'};
         });
       }

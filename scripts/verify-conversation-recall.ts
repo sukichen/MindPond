@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {MindPond,organizeConversation,prepareConversationDirectory,createLocalConversationModels,type ConversationTopic,type ConversationTurn} from '../src/index.js';
 import {conversationBatchLimit} from '../src/core/conversation-models.js';
 import {normalizeAnchors} from '../src/core/anchors.js';
-import {passages,readConversation} from '../src/core/conversation-memory.js';
+import {passages,readConversation,sourceLocator} from '../src/core/conversation-memory.js';
 import {lexicalScores} from '../src/core/conversation-lexical.js';
 import {assembleConversationBrief} from '../src/core/conversation-brief.js';
 import {verifyConversationEvidence} from './verify-conversation-evidence.js';
@@ -200,6 +200,13 @@ assert(!organized.anchors[0].summary?.includes('I bought a heater'));
 assert(organized.anchors.every(a=>content.includes(a.basis)));
 assert(organized.anchors[0].details?.every(a=>content.includes(a.basis)));
 assert.deepEqual(normalizeAnchors(organized.anchors,content,[archive]),organized.anchors);
+// A quoted word may also appear in its speaker label. Labels are not content.
+const labels=organizeConversation({date,turns:[{role:'user',content:'user'},
+  {role:'assistant',content:'assistant'},{role:'user',content:'user'}]},archive);
+const locate=sourceLocator(labels.content);
+assert.deepEqual(labels.anchors[0].details?.map(d=>locate(d.basis,d.turn)?.turn),[0,1,2]);
+assert.deepEqual(labels.anchors.map(a=>locate(a.basis,a.turn)?.role),['user','assistant']);
+normalizeAnchors(labels.anchors,labels.content,[archive]);
 assert.throws(()=>organizeConversation({date:'today\nuser: made up',turns},archive),/date/);
 assert.throws(()=>organizeConversation({date,turns:[]},archive),/turns/);
 assert.throws(()=>organizeConversation({date,turns,cues:[{turn:12,text:'bad'}]},archive),/cues/);

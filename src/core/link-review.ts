@@ -1,4 +1,5 @@
 import type { Database } from 'sqlite';
+import type {WorkingReads, ReadSignal} from './working-reads.js';
 import type { MemoryNode, MemoryMembership } from './graph-memory.js';
 import { degreeNeighbours } from './association-degree.js';
 import { semanticKeys } from './semantic-factors.js';
@@ -8,6 +9,40 @@ export type ReviewMember = {membership:MemoryMembership;memory:MemoryNode};
 export type LinkCheck = (a:string,b:string)=>Promise<void>;
 export interface LinkCandidate {
   memoryAId:string; memoryBId:string; memberAId:string; memberBId:string; shared:string[];
+  signal?:ReadSignal; preview?:string; expectedAUpdatedAt?:number; expectedBUpdatedAt?:number;
+}
+
+export type ReadTarget={
+  memoryId:string;membershipId:string;memoryType:string;spaceId:string;
+  expectedUpdatedAt:number;signal:ReadSignal;preview:string;
+};
+
+/** Read leads need no shared terms. Recheck the exact version, active shared
+ * placement, owner and both write permissions. Never suggest an eviction. */
+export async function readTargets(db:Database,cap:number,history:WorkingReads,
+    domain:MemoryNode['domain'],placements:readonly {spaceId:string;memoryType:string}[],
+    check:LinkCheck|undefined,stale:(id:string)=>Promise<boolean>,focusId?:string){
+  if(!history.reads.length||!placements.length||cap<1)return [];
+  const rows=await db.all<Array<Omit<ReadTarget,'signal'>>>(`SELECT
+    m.id membershipId,m.memory_id memoryId,m.space_id spaceId,m.memory_type memoryType,n.updated_at expectedUpdatedAt,
+    substr(n.content,1,120) preview
+    FROM memory_memberships m JOIN nodes n ON m.memory_id=n.id
+    WHERE m.memory_id IN (SELECT value FROM json_each(?)) AND m.active=1
+      AND n.domain_kind=? AND n.domain_id=? AND n.superseded_by IS NULL AND n.dimension!='event' AND n.layer!='L0'`,
+    [JSON.stringify(history.reads.map(r=>r.id)),domain.kind,domain.id]);
+  const targets:ReadTarget[]=[];
+  for(const {id,updatedAt,signal} of history.reads){
+    if(id===focusId)continue;
+    const target=placements.map(p=>rows.find(r=>r.memoryId===id&&r.expectedUpdatedAt===updatedAt&&
+      p.spaceId===r.spaceId&&p.memoryType===r.memoryType)).find(r=>!!r);
+    if(!target)continue;
+    const neighbors=await degreeNeighbours(db,id);
+    if(neighbors.length>=cap||neighbors.some(n=>n.neighbour===focusId)||await stale(target.membershipId))continue;
+    try{await check?.(focusId??id,id);}catch{continue;}
+    targets.push({...target,signal});
+    if(targets.length===Math.min(cap,3))break;
+  }
+  return targets;
 }
 
 const technical = (s:string) => /[a-z]/.test(s) && /[\d_./-]/.test(s) && s.length>=4;

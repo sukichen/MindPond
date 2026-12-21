@@ -17,6 +17,20 @@ try {
   let base = original.base;
   const api=async(route:string,body?:unknown)=>{const r=await fetch(base+route,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const json=await r.json() as any;assert(r.ok,JSON.stringify(json));return json;};
   const scope={spaceId:'demo/project',memoryType:'fact',domain:{kind:'personal',id:'default'}};
+  const paged=await api('/api/organization/claim',{...scope,pageSizeChars:1000});
+  assert.equal(paged.job.pageSizeChars,1000);
+  assert(!JSON.stringify(paged).includes('Local proxy is bound'));
+  const address={jobId:paged.job.id};
+  let segment=await api('/api/organization/page',address);
+  assert(segment.token&&segment.parts.length);
+  assert.deepEqual(await api('/api/organization/page',address),segment);
+  for(let i=0;i<20&&!segment.complete;i++){
+    assert(JSON.stringify(segment.parts).length<=1000);
+    segment=await api('/api/organization/page',{...address,acknowledge:segment.token});
+  }
+  assert(segment.complete);
+  assert.equal((await api('/api/organization/validate',{...address,plan:{operations:[]}})).outcomes.length,paged.job.members.length);
+  await api('/api/organization/release',address);
   const created=await api('/api/host/organization/request/start',{...scope,batchSize:2,idempotencyKey:'ui-request'});
   assert.equal((await api('/api/host/organization/request/start',{...scope,batchSize:2,idempotencyKey:'ui-request'})).requestId,created.requestId);
   const listed=await api('/api/host/organization/requests',{domains:[scope.domain]});assert(listed.requests.some((r:any)=>r.requestId===created.requestId));
@@ -39,6 +53,7 @@ try {
   const hits=await api('/api/memory/search',{query:'proxy',contextBudgetBytes:2000,minScore:0});
   assert.equal(Buffer.byteLength(JSON.stringify({results:hits.results})),hits.contextBudget.used);assert(hits.contextBudget.used<=2000);
   const html=await (await fetch(base)).text();assert(html.includes('requestProgress'));assert(html.includes('operatorKey'));
+  assert(html.includes('pagedReview')&&html.includes('readOrgPage'));
   console.log('PASS HTTP workbench request index/start/release/reclaim/restart receipt recovery/cancel/events and exact context wire budget');
   if(process.argv.includes('--preview')){
     console.log('PREVIEW_URL='+base);

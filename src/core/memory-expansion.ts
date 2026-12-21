@@ -1,3 +1,4 @@
+import {sourceLocator} from './conversation-memory.js';
 import {relativeRelations} from './evidence-context.js';
 import { z } from 'zod';
 import type { GraphMemory, MemoryNode } from './graph-memory.js';
@@ -31,7 +32,8 @@ export function normalizeExpansion(a:Input):Input{
 
 /** Keep exact passages including adjacent sentences (e.g. corrections).
  * Never synthesize a sentence, cut a long one or join non-contiguous text. */
-function passages(body:string,item:Item,prior:string[],basis?:string){
+type Location=NonNullable<ReturnType<ReturnType<typeof sourceLocator>>>;
+function passages(body:string,item:Item,prior:string[],location?:Location){
   const normalize=(s:string)=>s.normalize('NFKC').toLowerCase();
   const query=normalize(item.query??'');
   const terms=[...new Set(query.match(/[\p{Script=Han}]|[\p{L}\p{N}]+/gu))]
@@ -53,14 +55,13 @@ function passages(body:string,item:Item,prior:string[],basis?:string){
   const ranges:Array<{start:number;end:number}>=[];
   const around=(i:number,j:number)=>{
     const left=spans[i-1],right=spans[j+1];
-    const start=left&&spans[j].end-left.start<=1200?left.start:spans[i].start;
-    const end=right&&right.end-start<=1200?right.end:spans[j].end;
+    const start=Math.max(location?.turnStart??0,left&&spans[j].end-left.start<=1200?left.start:spans[i].start);
+    const end=Math.min(location?.turnEnd??body.length,right&&right.end-start<=1200?right.end:spans[j].end);
     if(!ranges.some(r=>start<r.end&&end>r.start))ranges.push({start,end});
   };
-  if(basis){
-    const pos=body.indexOf(basis);
-    const i=spans.findIndex(s=>s.end>pos),j=spans.findIndex(s=>s.end>=pos+basis.length);
-    if(pos>=0&&i>=0&&j>=i)around(i,j);
+  if(location){
+    const i=spans.findIndex(s=>s.end>location.start),j=spans.findIndex(s=>s.end>=location.end);
+    if(i>=0&&j>=i)around(i,j);
   }else{
     const ranked=spans.map((s,i)=>({i,score:s.score})).filter(s=>s.score>0).sort((a,b)=>b.score-a.score);
     for(const {i} of ranked){around(i,i);if(ranges.length===3)break;}
@@ -127,14 +128,22 @@ export async function expandBatch(graph:GraphMemory,input:Input,context:DomainRe
     }else{
       const [parent,slot]=ref?.split('.')??[];
       const anchor=ref?node.anchors?.find(a=>a.id===parent&&a.status==='active'):undefined;
-      const basis=slot===undefined?anchor?.basis:ref===parent+'.'+Number(slot)?anchor?.details?.[Number(slot)]?.basis:undefined;
+      const entry=slot===undefined?anchor:ref===parent+'.'+Number(slot)?anchor?.details?.[Number(slot)]:undefined;
+      const basis=entry?.basis;
       if(ref&&(!anchor||!basis||!node.content.includes(basis)||!(await graph.getMemberships(id,{activeOnly:true})).some(m=>m.spaceId===anchor.spaceId&&m.memoryType===anchor.memoryType))){
         omitted.push({index,reason:'stale_ref_repeat_search'});continue;
       }
-      const matches=passages(node.content,item,seen.get(id)??[],basis);
+      const location=basis?sourceLocator(node.content)(basis,entry?.turn):undefined;
+      if(ref&&!location){omitted.push({index,reason:'ambiguous_ref_read_full'});continue;}
+      // Keep neighboring context for an unambiguous excerpt. With an
+      // explicit turn, constrain the passage and don't suppress it merely
+      // because the same words appeared in a different speaker's message.
+      const window=location&&entry?.turn===undefined?{start:location.start,end:location.end}:location;
+      const matches=passages(node.content,item,entry?.turn!==undefined?[]:seen.get(id)??[],window);
       quotes=matches.quotes;
       if(!quotes.length){omitted.push({index,reason:matches.matched?'already_shown':'no_literal_match_try_another_query_or_memory_get'});continue;}
-      result={...base,representation:'excerpt',evidence:quotes};
+      const source=location?.role?{turn:location.turn,role:location.role,start:location.start,end:location.end,unit:'utf16'}:undefined;
+      result={...base,representation:'excerpt',evidence:quotes,...(source?{source}:{})};
     }
     const requiredBytes=size([result]);
     if(size([...results,result])>limit){omitted.push({index,reason:'over_budget',requiredBytes});continue;}

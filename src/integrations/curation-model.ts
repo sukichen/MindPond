@@ -64,6 +64,7 @@ export async function modelDraft(graph:GraphMemory,jobId:string,revision:string,
   try{
     const job=await graph.getOrganizationJob(jobId);
     if(!job||job.domain.kind!=='personal')throw new MindPondError('invalid_input','请选择有效的人类、角色或办公室知识批次。');
+    if(job.pageSizeChars)throw new MindPondError('invalid_input','分页任务需由交互式整理角色逐页阅读。单次生成请释放并重新领取常规批次。');
     const deadline=AbortSignal.any([signal,AbortSignal.timeout(90000)]);
     const prompt=organizationTask(job,'provider').prompt!;
     let total:number|null=0;
@@ -76,8 +77,8 @@ export async function modelDraft(graph:GraphMemory,jobId:string,revision:string,
       deadline.throwIfAborted();
       try{
         const plan=organizationPlanSchema.parse(JSON.parse(reply.content.trim().replace(/^```(?:json)?\s*|\s*```$/gi,'')));
-        await graph.validateOrganizationPlan(jobId,plan);
-        return {plan,model:cfg.model,totalTokens:total,calls:attempt+1,committed:false};
+        const {operations}=await graph.validateOrganizationPlan(jobId,plan);
+        return {plan:{operations},model:cfg.model,totalTokens:total,calls:attempt+1,committed:false};
       }catch{
         if(attempt)throw new MindPondError('invalid_input','两次整理方案均未通过校验。请检查快照或更换模型，记忆未改动。');
       }

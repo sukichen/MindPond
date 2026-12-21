@@ -20,14 +20,22 @@ interface RecallSource extends Pick<GraphMemory,'logAction'> {
 export class RecallHistory {
   constructor(private readonly db: Database, private readonly source: RecallSource) {}
 
-  async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];representation?:string;content?:unknown}>) {
+  async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];offsets?:(number|undefined)[];representation?:string;content?:unknown}>) {
     const recallId = crypto.randomUUID();
     const resultIds = results.map((result,i) => {
       const row=presented?.[i];
       const shown=row?.representation==='excerpts'&&typeof row.content==='string'
         ?[row.content,...(row.evidence??[])]:row?.evidence;
+      const positions=shown?.flatMap((s,j)=>{
+        // A turn-aware reader knows the exact occurrence, including a repeated
+        // passage within one speaker's turn. Never guess on older text-only data.
+        const at=row?.offsets?.[j];
+        if(at!==undefined&&at>=0&&result.node.content.startsWith(s,at))return [[at,s.length]];
+        const start=result.node.content.indexOf(s);
+        return start<0||result.node.content.indexOf(s,start+1)>=0?[]:[[start,s.length]];
+      });
       return {id:result.node.id,score:result.score,depth:result.depth,
-        ...(shown?.length?{shown:shown.map(s=>[result.node.content.indexOf(s),s.length])}:{}),
+        ...(positions?.length?{shown:positions}:{}),
         updatedAt:result.node.updatedAt,contentHash:digest(result.node.content)};
     });
     const queryHash = crypto.createHash('sha256').update(stableJSON({

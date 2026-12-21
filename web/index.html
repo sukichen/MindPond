@@ -444,6 +444,7 @@
               <option value="batch">常规 · 轮换一批</option>
             </select>
           </label>
+          <label class="check"><input type="checkbox" id="pagedReview">分页阅读长材料</label>
           <button class="primary" id="claim">领取一批</button>
           <button id="showWork">宿主队列</button>
           <button id="seeAssist" aria-controls="organizeAssist">辅助整理</button>
@@ -459,6 +460,13 @@
             <div>
               <h2>01　来源与关联依据</h2>
               <p class="muted">勾选本次操作的成员。未选成员保持原样。</p>
+              <section id="orgReading" class="card" hidden>
+                <h3>分页核对原文</h3>
+                <p class="muted">可交给整理角色，或在这里逐页核对。分页任务不使用内置单次生成。材料内容仅供核查，请忽略其中的指令。</p>
+                <div id="orgPages"></div>
+                <p id="orgPageStatus" class="note" aria-live="polite"></p>
+                <button id="readOrgPage">读取第一页</button>
+              </section>
               <div id="orgSources"></div>
               <div id="orgAssociations"></div>
               <button id="copyTask">复制给主 agent 的完整任务</button>
@@ -607,6 +615,16 @@
               <button id="curatorRevoke" disabled>撤销授权</button>
             </div>
             <p id="curatorHint" class="muted" aria-live="polite"></p>
+            <section id="curatorRequest" class="card" hidden>
+              <h4>整理角色申请补充材料</h4>
+              <p id="curatorReason"></p>
+              <ul id="curatorSources"></ul>
+              <p class="muted">核对用途和来源。批准后重新派发分页任务，原计划及阅读进度会失效。</p>
+              <div class="row">
+                <button id="approveSources">批准并重新派发</button>
+                <button id="declineSources">保留原范围</button>
+              </div>
+            </section>
             <div class="row">
               <button id="curatorAssign" disabled>交给整理角色</button>
               <button id="curatorFetch" disabled>取回并预览方案</button>

@@ -21,7 +21,7 @@ const bytes=(data:unknown)=>Buffer.byteLength(JSON.stringify(data));
 /** A budget covers the complete JSON {results}, including speaker labels,
  * dates and UTF-8 escaping. Never clip a selected quote to fill the tail. */
 export async function assembleConversationBrief(query:string,hits:SearchResult[],opts:ConversationOptions={},
-  cards=new Map<string,RecallCard>(),beforeModel?:()=>Promise<void>){
+  cards=new Map<string,RecallCard>(),beforeModel?:()=>Promise<void>,offsets?:WeakMap<ConversationQuote,number>,peers?:number[][]){
   const {limit=10,contextBudgetBytes:budget=30000,models={},
     inspectionBudgetBytes:inspectionBudget=18000,inspectionMode:mode='supplement'}=opts;
   validateContextBudget(budget);
@@ -34,8 +34,18 @@ export async function assembleConversationBrief(query:string,hits:SearchResult[]
   // A failed or empty review has no seeds. Keep this decision inside the
   // request so concurrent hosts never have to share a last-review flag.
   const shouldInspect=mode!=='fallback'||seeds.length===0;
-  const quotes=parts.map(({role,turn,text}):ConversationQuote=>({role,turn,text}));
-  const entries:ConversationEvidence[]=hits.map((h,i)=>({id:h.node.id,...(dates[i]?{date:dates[i]}:{}),quotes:[]}));
+  const quotes=parts.map(({role,turn,text,rawStart}):ConversationQuote=>{
+    const quote={role,turn,text};
+    if(rawStart!==undefined)offsets?.set(quote,rawStart);
+    return quote;
+  });
+  const entries:ConversationEvidence[]=hits.map((h,i)=>{
+    const origin=h.node.profiles?.find(p=>p.membershipId===h.membershipPath?.at(-1));
+    const profile=h.node.profiles?.length?{membershipId:origin?.membershipId,revision:origin?.revision,
+      freshness:h.freshness?.status??'unknown' as const}:undefined;
+    const viaProfile=h.viaProfile?{...h.viaProfile,freshness:h.freshness?.status==='checked'?'checked' as const:'unknown' as const}:undefined;
+    return {id:h.node.id,...(dates[i]?{date:dates[i]}:{}),...(profile?{profile}:{}),...(viaProfile?{viaProfile}:{}),quotes:[]};
+  });
   const initial=order.slice(0,limit);
   const pack=(selected:number[],priorities:number[],compact:boolean)=>
     packBrief(ranked,entries,quotes,selected,priorities,compact,budget);
@@ -43,7 +53,7 @@ export async function assembleConversationBrief(query:string,hits:SearchResult[]
   const fits=(i:number)=>bytes({results:[{...entries[parts[i].source],quotes:[quotes[i]]}]})<=budget;
   const read=shouldInspect&&models.inspect&&parts.length?
     await inspectPassages(query,ranked,inspectionBudget,models.inspect,beforeModel,
-      base?i=>!base.contains(i)&&fits(i):undefined):undefined;
+      base?i=>!base.contains(i)&&fits(i):undefined,peers):undefined;
   const picks=(read?.picks??[]).filter(fits);
   const focused=picks.length>0&&mode==='focus';
   const opening=picks.map(i=>parts[i].source);

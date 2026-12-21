@@ -1,6 +1,6 @@
 /** Rank passages within authorized memories. A long transcript gets one
  * vote per channel, irrespective of how many snippets match. */
-import {passages,readConversation} from './conversation-memory.js';
+import {passages,parseConversation} from './conversation-memory.js';
 import type {SearchResult} from './graph-memory.js';
 import {MindPondError} from './errors.js';
 import type {RecallCard} from './local-evidence.js';
@@ -13,6 +13,7 @@ export type ConversationTopic={
   date?:string;
   topic?:string;
   quote:ConversationQuote;
+  derived?:boolean;
   /** An additional user excerpt from the same record. */
   context?:ConversationQuote;
 };
@@ -29,8 +30,10 @@ export type ConversationModels = {
   inspect?:(query:string,rows:ConversationReadRow[])=>Promise<readonly number[]>;
 };
 export type ConversationQuote={turn:number; role:'user'|'assistant'|'note'; text:string};
-export type ConversationEvidence={id:string; date?:string; quotes:ConversationQuote[]};
-export type Passage=ConversationQuote & {source:number; position:number};
+export type ConversationEvidence={id:string; date?:string; quotes:ConversationQuote[];
+  viaProfile?:{membershipId:string;hops:number;freshness:'checked'|'unknown'};
+  profile?:{membershipId?:string;revision?:number;freshness:'checked'|'unknown'|'needs_review'}};
+export type Passage=ConversationQuote & {source:number; position:number; rawStart?:number};
 type Channel='lexical'|'dense'|'crossEncoder'|'topics'|'review'|'inspect';
 
 function cosine(a:ArrayLike<number>,b:ArrayLike<number>){
@@ -50,12 +53,18 @@ function descending(scores:number[],floor=-Infinity){
   return scores.map((_,i)=>i).filter(i=>scores[i]>floor).sort((a,b)=>scores[b]-scores[a]||a-b);
 }
 function chunkSource(hit:SearchResult,source:number){
-  const chat=readConversation(hit.node.content);
+  const chat=hit.node.profiles?.length?undefined:parseConversation(hit.node.content);
   const turns=chat?.turns??[{role:'note' as const,content:hit.node.content}];
   const parts:Passage[]=[];
   for(const [turn,t] of turns.entries()){
+    let cursor=chat?.positions[turn].start??0;
     for(const text of passages(t.content,800)){
-      parts.push({source,turn,role:t.role,text,position:parts.length});
+      const stored=chat?text.replace(/\n/g,'\n  '):text;
+      const rawStart=hit.node.content.indexOf(stored,cursor);
+      if(rawStart<0||rawStart+stored.length>(chat?.positions[turn].end??hit.node.content.length))
+        throw new MindPondError('stale_version','Conversation passage does not match its source turn.');
+      cursor=rawStart+stored.length;
+      parts.push({source,turn,role:t.role,text,position:parts.length,rawStart});
     }
   }
   return {date:chat?.date,parts};
@@ -101,10 +110,13 @@ export async function rankConversation(query:string,hits:SearchResult[],models:C
   const cueCards=hits.map(h=>cards.get(h.node.id));
   const titles=cueCards.map(card=>card?.details?.[0]?.topic);
   const recent=hits.map(h=>!!h.routes?.includes('recentConversation'));
-  const scores=hits.map((_,i)=>recent[i]?0:vote(i));
+  // A new graph lead can earn relevance on its original words. The link
+  // itself supplies no prior vote when an inspector reviews relationships.
+  const unranked=hits.map((h,i)=>recent[i]||!!h.routes?.includes('associationLead'));
+  const scores=hits.map((_,i)=>unranked[i]?0:vote(i));
   const importance=parts.map(()=>0);
   const channels:Channel[]=['lexical'],failed:Channel[]=[];
-  const lexical=lexicalScores(query,parts,recent.some(Boolean));
+  const lexical=lexicalScores(query,parts,unranked.some(Boolean));
   fusePassages(descending(lexical,0),parts,importance,scores);
   let topicOrder:number[]=[];
   if(models.embed&&parts.length){
@@ -116,12 +128,12 @@ export async function rankConversation(query:string,hits:SearchResult[],models:C
       if(vectors.length!==parts.length+labels.length+1)throw Error('embedding_count');
       const dense=parts.map((p,i)=>{
         const score=cosine(vectors[0],vectors[1+i]);
-        return recent[p.source]&&score<=0?-Infinity:score;
+        return unranked[p.source]&&score<=0?-Infinity:score;
       });
       const topics=hits.map(()=>-Infinity);
       for(const [i,{index}] of labels.entries()){
         const score=cosine(vectors[0],vectors[1+parts.length+i]);
-        if(!recent[index]||score>0)topics[index]=score;
+        if(!unranked[index]||score>0)topics[index]=score;
       }
       // Commit both channels only after validating every vector.
       topicOrder=descending(topics);
@@ -169,6 +181,7 @@ export async function rankConversation(query:string,hits:SearchResult[],models:C
         if(best===undefined)continue;
         const other=rest.find(i=>parts[i].role==='user'&&parts[i].turn!==parts[best].turn);
         records.push({index,date:dates[index],topic:named.get(best)??titles[index],quote:quote(best),
+          ...(hits[index].node.profiles?.length?{derived:true}:{}),
           ...(other!==undefined?{context:quote(other)}:{})});
       }
       const valid=new Set(records.map(r=>r.index));

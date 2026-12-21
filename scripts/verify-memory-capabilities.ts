@@ -133,6 +133,9 @@ try{
  assert.equal((await action('memory_source_get',{nodeId:a.id,uri:source.uri,context:source.context})).version,1);
  assert.equal((await action('memory_source_get',{nodeId:foreign.id,uri:source.uri,context:source.context},'other')).version,0);
  assert.equal((await graph.getMemoryFreshness(a.memberships[0].id)).status,'needs_review');
+ const staleOriginal=await get(a.id);
+ assert.equal(staleOriginal.freshness.status,'needs_review');
+ assert.equal(staleOriginal.linkHint,undefined,'do not invite links to an outdated version');
  assert.equal((await graph.getMemoryFreshness(foreign.memberships[0].id)).status,'unknown');
  await action('memory_source_observe',{nodeId:foreign.id,...source,status:'present',expectedVersion:0},'other');
  assert.equal((await graph.getMemoryFreshness(foreign.memberships[0].id)).status,'checked');
@@ -149,7 +152,15 @@ try{
  assert((await action('memory_export',{limit:50},'human')).memories.some((n:any)=>n.id===foreign.id));
  console.log('PASS source observations/freshness isolated per owner, optimistic edit errors, history/undo and scoped Markdown export');
 
+ assert((await get(shared.id)).linkHint?.target.memoryId===shared.id);
  const locked=await graph.memoryOwners.setPolicy(shared.id,true,0);
+ assert.equal((await get(shared.id)).linkHint,undefined,'a locked memory can be read without inviting edits');
+ const lockedExplicit=await action('memory_save_validate',{officeId:'room',content:'Another office rule',
+   related:[{memoryId:shared.id,score:0.8,reason:'Linked knowledge',context:'In this office'}]});
+ assert.equal(lockedExplicit.valid,false);
+ assert.equal(lockedExplicit.related.issues[0].code,'scope_denied');
+ const officePreview=await action('memory_save_validate',{officeId:'room',content:'Check opening times.'});
+ assert(!officePreview.linkReview?.candidates.some((c:any)=>c.target.memoryId===shared.id),'policy changes invalidate previous leads');
  const stage={stageId:'milestone',operations:[
   {id:'save',kind:'save',input:{content:'Durable milestone knowledge'}},
   {id:'office',kind:'save',input:{officeId:'room',content:'Blocked publication linked to a protected rule',related:[{memoryId:shared.id,score:0.8,reason:'Must respect lock',context:'Locked fixture rule'}]}},
@@ -164,11 +175,32 @@ try{
  assert.equal((await action('memory_finish',officeStage)).status,'completed');
  console.log('PASS milestone partial receipts, exact replay/CAS, changed-payload rejection and nested identity-selector rejection');
 
- const claim=await action('memory_organization_claim',{membershipIds:[a.memberships[0].id,b.memberships[0].id]});assert(claim.job&&claim.prompt);
+ const scopeIds=[a.memberships[0].id,b.memberships[0].id];
+ const lite=await action('memory_organization_candidates',{membershipId:scopeIds[0],directory:true,limit:2});
+ assert(lite.candidates.some((c:any)=>c.memoryId===a.id&&c.preview&&!c.memory));
+ const paged=await action('memory_organization_claim',{membershipIds:scopeIds,pageSizeChars:1000});
+ assert(paged.job&&paged.prompt.includes('memory_organization_page'));
+ assert(paged.job.members.every((m:any)=>!m.memory.content));
+ const delivery={jobId:paged.job.id};
+ await failAction('memory_organization_page',delivery,'scope_denied','other');
+ await failAction('memory_organization_validate',{...delivery,plan:{operations:[]}},'invalid_input');
+ let orgSegment=await action('memory_organization_page',delivery);
+ assert(!orgSegment.complete&&orgSegment.token);
+ for(let i=0;i<100&&!orgSegment.complete;i++){
+   assert(JSON.stringify(orgSegment.parts).length<=1000);
+   orgSegment=await action('memory_organization_page',{...delivery,acknowledge:orgSegment.token});
+ }
+ assert(orgSegment.complete);
+ assert((await action('memory_organization_validate',{...delivery,plan:{operations:[]}})).valid);
+ await action('memory_organization_release',delivery);
+ const claim=await action('memory_organization_claim',{membershipIds:scopeIds});assert(claim.job&&claim.prompt);
  await failAction('memory_organization_renew',{jobId:claim.job.id},'scope_denied','other');
  const plan={operations:[{kind:'associate',membershipIds:[a.memberships[0].id,b.memberships[0].id],weight:0.75,relation:'complements',reason:'Verified complementary skills',context:'Tested fixture runtime only'}]};
  assert((await action('memory_organization_validate',{jobId:claim.job.id,plan})).valid);
- await action('memory_organization_commit',{jobId:claim.job.id,plan});assert.equal((await call('memory_connections',{nodeId:a.id})).connections[0].weight,0.75);
+ const compactPlan=structuredClone(plan);
+ compactPlan.operations[0].membershipIds=plan.operations[0].membershipIds.map(id=>claim.planRefs.find((r:any)=>r.membershipId===id).ref);
+ assert.deepEqual((await action('memory_organization_validate',{jobId:claim.job.id,plan:compactPlan})).operations,plan.operations);
+ await action('memory_organization_commit',{jobId:claim.job.id,plan:compactPlan});assert.equal((await call('memory_connections',{nodeId:a.id})).connections[0].weight,0.75);
  const related=await call('memory_expand',{items:[{id:a.id,mode:'related'}]});
  assert.equal(related.results[0].related[0].id,b.id);
  assert.equal(related.results[0].related[0].weight,0.75);

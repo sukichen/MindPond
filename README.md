@@ -62,6 +62,7 @@ Codex CLI / OpenCode CLI 还可通过原生 HTTP MCP 在聊天中申请角色，
 
 普通聊天以[分层 Memory 接入](docs/role-memory.md)和当前 MCP 的初始化提示为准。以下生命周期与宿主队列文档供显式 SDK/宿主管理集成使用，其中的 session/domain 参数不能用于选择聊天身份。
 
+- [工作时主动关联与整理 Skill](docs/skills/mindpond-memory/SKILL.md) 可将 `docs/skills/mindpond-memory` 整个目录复制到支持 SKILL.md 的宿主技能目录。安装可选，权限和实际工具由当前 Memory MCP 连接提供。
 - [首次连接提示](docs/memory-bootstrap-prompt.md)：初始化时给出检索、代码审查期间保存、阶段核对与信任边界；完整规则按需读取。
 - [写入规范](docs/memory-save-prompt.md)：何时保存、如何形成完整且可复用的记忆、稳定分类、事实与不确定性、关联场景、提交前检查及完整示例。
 - [整理规范 organization.v2](docs/memory-organization-prompt.md)：完整来源、条件保留、去重整合、关联依据和逐条复核。

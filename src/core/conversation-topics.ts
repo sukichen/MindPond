@@ -22,15 +22,16 @@ export function topicPassages(query:string,groups:readonly {parts:Passage[];date
   let offset=0;
   for(const [source,{parts,date}] of groups.entries()){
     const unique=new Map<string,{index:number;topic:string}|null>();
-    for(const {topic,basis} of cards[source]?.details??[]){
+    for(const {topic,basis,turn} of cards[source]?.details??[]){
       const key=conversationKey(topic);
       if(!mentions(key)||unique.get(key)===null)continue;
       // Transcript continuation lines are indented in storage. Require
       // original spelling and a single containing passage, not fuzzy text.
       const excerpt=date?basis.replace(/\n  /g,'\n'):basis;
-      const index=excerpt?parts.findIndex(p=>p.text.includes(excerpt)):-1;
+      const matches=(p:Passage)=>(turn===undefined||!!date&&p.turn===turn)&&p.text.includes(excerpt);
+      const index=excerpt?parts.findIndex(matches):-1;
       const prior=unique.get(key);
-      if(index<0||parts.some((p,i)=>i!==index&&p.text.includes(excerpt))||
+      if(index<0||parts.some((p,i)=>i!==index&&matches(p))||
         (prior&&prior.index!==index)){
         unique.set(key,null);
       }else unique.set(key,{index,topic});

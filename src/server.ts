@@ -455,10 +455,10 @@ app.post('/api/memory/membership', async (req, res) => {
 
 app.post('/api/memory/association', async (req, res) => {
   try {
-    const { memberAId, memberBId, spaceId, memoryType, weight, reason, context, relation, teamAuthorization } = req.body ?? {};
+    const { memberAId, memberBId, spaceId, memoryType, weight, reason, context, relation, teamAuthorization, expectedAUpdatedAt, expectedBUpdatedAt } = req.body ?? {};
     if (![memberAId, memberBId, spaceId, memoryType].every(value => typeof value === 'string' && value.trim())) return fail(res, 400, 'memberAId, memberBId, spaceId, memoryType (strings) required');
     graphMemory.validateAssociationBasis({ reason, context, relation });
-    const association = await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context, relation }, teamAuthorization, callerContext(req, req.body));
+    const association = await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context, relation }, teamAuthorization, callerContext(req, req.body), {expectedAUpdatedAt,expectedBUpdatedAt});
     ok(res, { association });
   } catch (err) { failErr(res, err, 400); }
 });
@@ -948,12 +948,14 @@ app.post('/api/curation',async(req,res)=>{
     const input=z.discriminatedUnion('action',[
       z.object({action:z.literal('configure'),revision,grant:z.object({binding:z.string().min(1),epoch:revision}).strict().nullable()}).strict(),
       z.object({action:z.literal('assign'),jobId,revision}).strict(),
+      z.object({action:z.literal('reviewSources'),jobId,revision,requestId:z.string().uuid(),accept:z.boolean()}).strict(),
       z.object({action:z.literal('result'),jobId}).strict(),
       z.object({action:z.literal('model'),jobId,provider:z.string().length(64)}).strict()
     ]).parse(req.body);
     switch(input.action){
       case 'configure':return ok(res,await graphMemory.curation.configure(input.revision,input.grant));
       case 'assign':return ok(res,await graphMemory.curation.assign(input.revision,input.jobId));
+      case 'reviewSources':return ok(res,await graphMemory.curation.reviewSources(input.revision,input.jobId,input.requestId,input.accept));
       case 'result':return ok(res,await graphMemory.curation.result(input.jobId));
       case 'model':return ok(res,await modelDraft(graphMemory,input.jobId,input.provider,abort.signal));
     }

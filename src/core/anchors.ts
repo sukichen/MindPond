@@ -1,5 +1,6 @@
 /** Host-authored retrieval entrances. They are indexes, never graph nodes or facts. */
 import {detailSchema} from './host-schemas.js';
+import {sourceLocator} from './conversation-memory.js';
 import type { Database } from 'sqlite';
 import { MindPondError } from './errors.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -7,8 +8,10 @@ import { getEmbeddingService } from './embedding.js';
 import { getZhEmbeddingService, isChineseText, zhEnabled } from './embedding-zh.js';
 import { cosineSimilarity } from './vector-index.js';
 
-export type MemoryDetail={topic:string;basis:string};
+export type MemoryDetail={topic:string;basis:string;turn?:number};
 export interface MemoryAnchor {
+  /** Zero-based turn of an exact supporting excerpt in a transcript. */
+  turn?:number;
   details?:MemoryDetail[];
   hint?: string;
   summary?: string;
@@ -48,7 +51,7 @@ export function normalizeAnchors(input: unknown, content: string, placements: Ar
 }
 
 export function anchorIssueField(issue: AnchorIssue): string {
-  const field = issue.constraint.match(/anchor\.(text|basis|spaceId|memoryType|hint|summary|details)/)?.[1];
+  const field = issue.constraint.match(/anchor\.(text|basis|turn|spaceId|memoryType|hint|summary|details)/)?.[1];
   return issue.index < 0 ? 'anchors' : `anchors[${issue.index}]${field ? '.' + field : ''}`;
 }
 
@@ -66,6 +69,7 @@ export function diagnoseAnchors(input: unknown, content: string, placements: Arr
     return { anchors: [], issues: [{ index: -1, constraint: 'anchors must contain at most 6 entries', fix: 'send anchors as a JSON array with 0–6 distinct entries' }] };
   const seen = new Set<string>();
   const anchors: MemoryAnchor[] = [];
+  const locate=sourceLocator(content);
   input.forEach((a, index) => {
     if (!a || typeof a !== 'object' || Array.isArray(a)) {
       issues.push({ index, constraint: 'Invalid anchor', fix: 'each anchor needs {text, basis, spaceId, memoryType}' });
@@ -97,15 +101,21 @@ export function diagnoseAnchors(input: unknown, content: string, placements: Arr
       const unique=new Set<string>();
       for(const [i,item] of a.details.entries()){
         const parsed=detailSchema.safeParse(item);
-        if(!parsed.success||!content.includes(parsed.data.basis)||unique.has(parsed.data.basis)){
-          issues.push({index,constraint:'anchor.details['+i+'] needs a short topic and distinct exact excerpt',fix:'Use topic (1–96 chars) and basis (1–500 chars copied verbatim from this body).'});
+        const detail=parsed.data;
+        const key=JSON.stringify([detail?.basis,detail?.turn]);
+        if(!detail||!content.includes(detail.basis)||unique.has(key)||detail.turn!==undefined&&!locate(detail.basis,detail.turn)){
+          issues.push({index,constraint:'anchor.details['+i+'] needs a short topic and distinct exact excerpt',fix:'Use topic (1–96 chars) and basis (1–500 chars copied verbatim from this body). When supplied, turn must identify one occurrence in that speaker turn.'});
           return;
         }
-        unique.add(parsed.data.basis);
-        details.push(parsed.data);
+        unique.add(key);
+        details.push(detail);
       }
     }
-    const anchor = {...(details.length?{details}:{}),...(a.summary?{summary:a.summary.trim()}:{}),...(a.hint?{hint:a.hint.trim()}:{}),text:a.text.trim(),basis:a.basis.trim(),spaceId:a.spaceId.trim(),memoryType:a.memoryType.trim()};
+    if(a.turn!==undefined&&(!Number.isSafeInteger(a.turn)||a.turn<0||a.turn>2047||!locate(a.basis.trim(),a.turn))){
+      issues.push({index,constraint:'anchor.turn does not locate one exact excerpt',fix:'Use the zero-based original transcript turn and exact basis. For an ordinary note, omit turn.'});
+      return;
+    }
+    const anchor = {...(a.turn!==undefined?{turn:a.turn}:{}),...(details.length?{details}:{}),...(a.summary?{summary:a.summary.trim()}:{}),...(a.hint?{hint:a.hint.trim()}:{}),text:a.text.trim(),basis:a.basis.trim(),spaceId:a.spaceId.trim(),memoryType:a.memoryType.trim()};
     if (!content.includes(anchor.basis)) {
       issues.push({ index, constraint: 'anchor.basis must be an exact excerpt of content',
         fix: 'copy the supporting sentence verbatim from the body — no paraphrase and no stitching across sentences' });
@@ -134,7 +144,7 @@ export class AnchorStore {
   async init() {
     await this.db.exec(`CREATE TABLE IF NOT EXISTS memory_anchors (
       id TEXT PRIMARY KEY, memory_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-      text TEXT NOT NULL, basis TEXT NOT NULL, space_id TEXT NOT NULL, memory_type TEXT NOT NULL,
+      text TEXT NOT NULL, basis TEXT NOT NULL, source_turn INTEGER, space_id TEXT NOT NULL, memory_type TEXT NOT NULL,
       content_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
       embedding BLOB, embedding_model TEXT, zh_embedding BLOB, zh_model TEXT
     );
@@ -160,6 +170,11 @@ export class AnchorStore {
     WHEN OLD.content != NEW.content BEGIN
       UPDATE memory_anchors SET status='needs_review' WHERE memory_id=NEW.id;
     END;`);
+    const hasTurn=()=>this.db.get("SELECT 1 FROM pragma_table_info('memory_anchors') WHERE name='source_turn'");
+    if(!await hasTurn()){
+      try{await this.db.exec('ALTER TABLE memory_anchors ADD COLUMN source_turn INTEGER');}
+      catch(e){if(!await hasTurn())throw e;} // parallel library initialization
+    }
   }
   async prepare(anchors: MemoryAnchor[]): Promise<PreparedAnchor[]> {
     const out: PreparedAnchor[] = [];
@@ -179,18 +194,19 @@ export class AnchorStore {
     for (const a of anchors) {
       const id=randomUUID();
       await this.db.run(`INSERT INTO memory_anchors
-      (id,memory_id,text,basis,space_id,memory_type,content_hash,embedding,embedding_model,zh_embedding,zh_model)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`,[id,memoryId,a.text,a.basis,a.spaceId,a.memoryType,fingerprint(content),bytes(a.embedding),modelKey(),bytes(a.zhEmbedding),isChineseText(a.text) ? zhModelKey() : zhNotApplicable]);
+      (id,memory_id,text,basis,source_turn,space_id,memory_type,content_hash,embedding,embedding_model,zh_embedding,zh_model)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,[id,memoryId,a.text,a.basis,a.turn??null,a.spaceId,a.memoryType,fingerprint(content),bytes(a.embedding),modelKey(),bytes(a.zhEmbedding),isChineseText(a.text) ? zhModelKey() : zhNotApplicable]);
       if(a.summary)await this.db.run('INSERT INTO memory_anchor_summaries(anchor_id,summary) VALUES(?,?)',[id,a.summary]);
       if(a.details?.length)await this.db.run('INSERT INTO memory_anchor_details(anchor_id,entries) VALUES(?,?)',[id,JSON.stringify(a.details)]);
       if(a.hint)await this.db.run('INSERT INTO memory_anchor_hints(anchor_id,hint) VALUES(?,?)',[id,a.hint]);
     }
   }
   async list(memoryId: string): Promise<StoredAnchor[]> {
-    const rows=await this.db.all<Array<StoredAnchor & {entries?:string}>>('SELECT id,text,basis,space_id AS spaceId,memory_type AS memoryType,status,hint,summary,d.entries FROM memory_anchors a LEFT JOIN memory_anchor_details d ON d.anchor_id=a.id LEFT JOIN memory_anchor_summaries s ON s.anchor_id=a.id LEFT JOIN memory_anchor_hints h ON h.anchor_id=a.id WHERE memory_id=? ORDER BY a.rowid',[memoryId]);
+    const rows=await this.db.all<Array<StoredAnchor & {entries?:string}>>('SELECT id,text,basis,source_turn AS turn,space_id AS spaceId,memory_type AS memoryType,status,hint,summary,d.entries FROM memory_anchors a LEFT JOIN memory_anchor_details d ON d.anchor_id=a.id LEFT JOIN memory_anchor_summaries s ON s.anchor_id=a.id LEFT JOIN memory_anchor_hints h ON h.anchor_id=a.id WHERE memory_id=? ORDER BY a.rowid',[memoryId]);
     for(const row of rows){
       if(row.entries)row.details=JSON.parse(row.entries);
       delete row.entries;
+      if(row.turn==null)delete row.turn;
       if(!row.hint)delete row.hint;
       if(!row.summary)delete row.summary;
     }
@@ -203,8 +219,8 @@ export class AnchorStore {
     const cards=new Map<string,{summary:string;basis:string;details:Entry[]}>();
     if(!hits.length)return cards;
     const byId=new Map(hits.map(h=>[h.node.id,h]));
-    const rows=await this.db.all<Array<{id:string;memory_id:string;content_hash:string;space_id:string;memory_type:string;summary:string|null;basis:string;text:string;entries:string|null}>>(
-      `SELECT a.id,a.memory_id,a.content_hash,a.space_id,a.memory_type,a.basis,a.text,s.summary,d.entries
+    const rows=await this.db.all<Array<{id:string;memory_id:string;content_hash:string;space_id:string;memory_type:string;summary:string|null;basis:string;turn:number|null;text:string;entries:string|null}>>(
+      `SELECT a.id,a.memory_id,a.content_hash,a.space_id,a.memory_type,a.basis,a.source_turn AS turn,a.text,s.summary,d.entries
        FROM memory_anchors a LEFT JOIN memory_anchor_details d ON d.anchor_id=a.id LEFT JOIN memory_anchor_summaries s ON s.anchor_id=a.id
        JOIN memory_memberships m ON m.memory_id=a.memory_id AND m.space_id=a.space_id AND m.memory_type=a.memory_type AND m.active=1
        WHERE a.status='active' AND a.memory_id IN (SELECT value FROM json_each(?)) ORDER BY a.rowid`,
@@ -216,7 +232,7 @@ export class AnchorStore {
       if(hit.spaceId!==row.space_id||hit.memoryType!==row.memory_type||row.content_hash!==fingerprint(hit.node.content))continue;
       const details=topics.get(row.memory_id)??[];
       const similarity=Math.max(0,...(hit.matchedAnchors??[]).filter(m=>m.id===row.id&&m.channel!=='anchor-detail').map(m=>m.similarity));
-      details.push({ref:row.id,topic:row.text,basis:row.basis,similarity});
+      details.push({ref:row.id,topic:row.text,basis:row.basis,similarity,...(row.turn==null?{}:{turn:row.turn})});
       if(row.entries){
         const entries:MemoryDetail[]=JSON.parse(row.entries);
         entries.forEach((entry,i)=>details.push({...entry,ref:row.id+'.'+i}));

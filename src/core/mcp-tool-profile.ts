@@ -18,7 +18,7 @@ const WORK_TOOLS = new Set([
   'memory_association_upsert', 'memory_association_review', 'memory_session_state',
   'memory_checkpoint', 'memory_lifecycle_policy', 'memory_lifecycle_prepare',
   'memory_extraction_job', 'memory_extraction_commit',
-  'memory_organization_policy', 'memory_organization_claim', 'memory_organization_validate',
+  'memory_organization_policy', 'memory_organization_claim', 'memory_organization_page', 'memory_organization_validate',
   'memory_organization_commit', 'memory_organization_renew', 'memory_organization_release',
   'work_context_create', 'work_context_list', 'work_task_create', 'work_task_list',
   'work_task_claim', 'work_task_renew', 'work_task_transition',

@@ -18,7 +18,7 @@ import { MEMORY_BOOTSTRAP } from './core/bootstrap.js';
 import { parseMcpToolProfile, exposesMcpTool } from './core/mcp-tool-profile.js';
 import { authorizeOrganizationAccess } from './core/organization-access.js';
 import { normalizeDomain } from './core/domain.js';
-import { anchorSchema, dimensionsSchema, hostOperations, sourceReferenceSchema, domainSchema, organizationPlanSchema } from './core/host-contract.js';
+import { anchorSchema, dimensionsSchema, hostOperations, sourceReferenceSchema, domainSchema, organizationPlanSchema, pageSizeSchema } from './core/host-contract.js';
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -340,6 +340,7 @@ if (toolProfile !== 'office') {
           z.object({
             relation:relationSchema, memoryId: z.string().optional().describe('Actual-read canonical memory ID'),
             membershipId: z.string().optional().describe('Exact target membership from actual-read memory'),
+            expectedUpdatedAt:z.number().int().optional().describe('Pass updatedAt from the memory you read to reject a stale association.'),
             spaceId: z.string().optional(), memoryType: z.string().optional(),
             reason: z.string().trim().min(1).max(2000).describe('Concrete co-recall benefit and observed basis'),
             context: z.string().trim().min(1).max(2000).describe('Self-contained applicability conditions and exceptions'),
@@ -367,8 +368,9 @@ if (toolProfile !== 'office') {
   tool(
     'memory_association_upsert',
     'Create or reweight one bidirectional ripple association. Both membership ids must already be active in the exact same space and memory type; cross-space links are rejected. Provide a concrete reason and self-contained applicability context; preserve earlier situational bases.',
-    { relation:relationSchema, memberAId: z.string(), memberBId: z.string(), spaceId: z.string(), memoryType: z.string(), weight: z.number().min(0).max(1), reason: z.string().trim().min(1).max(2000), context: z.string().trim().min(1).max(2000), teamAuthorization:z.string().optional() },
-    async ({ memberAId, memberBId, spaceId, memoryType, weight, reason, context, relation, teamAuthorization }) => ({ association: await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context, relation }, teamAuthorization, callerContext()) }),
+    { relation:relationSchema, memberAId: z.string(), memberBId: z.string(), expectedAUpdatedAt:z.number().int().optional(), expectedBUpdatedAt:z.number().int().optional(), spaceId: z.string(), memoryType: z.string(), weight: z.number().min(0).max(1), reason: z.string().trim().min(1).max(2000), context: z.string().trim().min(1).max(2000), teamAuthorization:z.string().optional() },
+    async ({ memberAId, memberBId, spaceId, memoryType, weight, reason, context, relation, teamAuthorization, expectedAUpdatedAt, expectedBUpdatedAt }) =>
+      ({ association: await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context, relation }, teamAuthorization, callerContext(), {expectedAUpdatedAt,expectedBUpdatedAt}) }),
   );
 
   tool(
@@ -387,8 +389,8 @@ if (toolProfile !== 'office') {
 
   tool(
     'memory_organization_claim',
-    'Lease a bounded organization snapshot for a host LLM. It contains all content and membership versions the model may act on. The host must later commit only an explicit plan.',
-    { domain:domainSchema.optional(), spaceId: z.string(), memoryType: z.string(), reviewMode:z.enum(['incremental','maintenance']).optional(), maxMembers: z.number().min(2).max(24).optional(), membershipIds: z.array(z.string()).min(1).max(24).optional() },
+    'Lease a bounded organization snapshot for a host LLM. Set pageSizeChars for long material and use memory_organization_page until complete. Commit only an explicit, evidence-backed plan.',
+    { pageSizeChars:pageSizeSchema, domain:domainSchema.optional(), spaceId: z.string(), memoryType: z.string(), reviewMode:z.enum(['incremental','maintenance']).optional(), maxMembers: z.number().min(2).max(24).optional(), membershipIds: z.array(z.string()).min(1).max(24).optional() },
     async (params) => {
       const job = await graphMemory.claimOrganizationJob(bound(params));
       return organizationTask(job);
@@ -407,7 +409,7 @@ if (toolProfile !== 'office') {
 
   tool(
     'memory_organization_commit',
-    'Atomically apply a host-generated organization plan to the claimed snapshot. Operations are keep/defer, associate, consolidate, or non-destructive synthesize. Stale snapshots and out-of-batch ids are rejected.',
+    'Atomically apply a host-generated organization plan to the claimed snapshot. Supports keep/defer, reanchor, add_dimensions, associate, consolidate and synthesize. Stale snapshots and out-of-batch ids are rejected.',
     {
       jobId: z.string(),
       plan: organizationPlanSchema,

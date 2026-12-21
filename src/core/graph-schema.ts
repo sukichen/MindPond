@@ -470,6 +470,15 @@ export async function initializeGraphSchema(
       job_id TEXT PRIMARY KEY REFERENCES organization_jobs(id) ON DELETE CASCADE,
       snapshot TEXT NOT NULL, plan TEXT, receipt TEXT
     );
+    CREATE TABLE IF NOT EXISTS organization_dependency_stamps (
+      job_id TEXT PRIMARY KEY REFERENCES organization_jobs(id) ON DELETE CASCADE,
+      stamp TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS organization_page_reads (
+      job_id TEXT PRIMARY KEY REFERENCES organization_jobs(id) ON DELETE CASCADE,
+      reader TEXT NOT NULL, cursor TEXT NOT NULL, offered TEXT, token TEXT, last_ack TEXT,
+      complete INTEGER NOT NULL DEFAULT 0
+    );
     CREATE TRIGGER IF NOT EXISTS membership_body_revision
     AFTER UPDATE OF content, tags, importance, verified, session_id, superseded_by ON nodes
     BEGIN

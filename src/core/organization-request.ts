@@ -18,6 +18,8 @@
  * no claimable executor → waiting (non-terminal), nothing actionable →
  * completed with zero mutations, per-member failure → failed/partial. */
 import type { Database } from 'sqlite';
+import {memberOutcome} from './organization-impact.js';
+import type {OrganizationPlan} from './graph-types.js';
 import { reviewBatch } from './link-review.js';
 import { randomUUID } from 'node:crypto';
 import { MindPondError } from './errors.js';
@@ -113,8 +115,6 @@ export interface RequestGraph {
 
 const MEMBER_STATES: MemberOutcome[] = ['pending', 'in_flight', 'reviewed', 'no_change', 'deferred', 'failed', 'uncovered'];
 const BATCH_RESULTS: BatchReport['result'][] = ['committed', 'no_change', 'deferred', 'failed', 'released'];
-/** Batch conclusions that mark a member checked (the receipt counts them apart). */
-const CHECKED: Record<string, MemberOutcome> = { committed: 'reviewed', no_change: 'no_change', deferred: 'deferred' };
 
 export class OrganizationRequestStore {
   /** O03/T16: how long a no_change conclusion keeps a member out of rotation. */
@@ -358,10 +358,10 @@ export class OrganizationRequestStore {
     if (!inFlight.length) throw new MindPondError('stale_lease', 'no outstanding batch of this request belongs to the job', { field: 'jobId', retryable: false, nextAction: '同一批次只接受一次结论；用 GET /api/organization/request/:id 查看进度' });
     const now = this.clock();
     const actualJob = await this.graph.getOrganizationJob(jobId);
-    if (actualJob?.status === 'completed') {
-      const saved = await this.db.get<any>('SELECT plan FROM organization_payloads WHERE job_id=?', [jobId]);
-      report = { ...report, result: organizationPlanOutcome(JSON.parse(saved.plan)) };
-    }
+    const saved=actualJob?.status==='completed'?
+      await this.db.get<{plan:string;receipt:string}>('SELECT plan,receipt FROM organization_payloads WHERE job_id=?',[jobId]):undefined;
+    const plan:OrganizationPlan|undefined=saved?JSON.parse(saved.plan):undefined;
+    if(plan)report={...report,result:organizationPlanOutcome(plan)};
     if (report.result === 'released') {
       await this.db.exec('BEGIN IMMEDIATE');
       try {
@@ -375,22 +375,17 @@ export class OrganizationRequestStore {
       await this.audit?.('organization_request_batch_released', { requestId, jobId });
       return (await this.getRequest(requestId))!;
     }
-    if (report.result !== 'failed') {
-      const job = await this.graph.getOrganizationJob(jobId);
-      if (!job || job.status !== 'completed') throw new MindPondError('invalid_input', 'checked results require the organization job to be completed first', { field: 'jobId', retryable: false, nextAction: '先 POST /api/organization/commit 提交该批次的计划，或报告 released/failed' });
-      const saved = await this.db.get<any>('SELECT plan FROM organization_payloads WHERE job_id=?', [jobId]);
-      report = { ...report, result: organizationPlanOutcome(JSON.parse(saved.plan)) };
-    }
+    if (report.result !== 'failed'&&!plan)
+      throw new MindPondError('invalid_input', 'checked results require the organization job to be completed first', { field: 'jobId', retryable: false, nextAction: 'Commit the batch first or report released/failed.' });
     // O04: mutation accounting is owned by the service, not the host's report.
     // The counters derive from the job's actual commit receipt and plan, so a
     // plan that proposes 10 operations but lands 2 reports exactly 2.
     let statsDelta: OrganizationRequestStats | null = null;
     if (report.result === 'committed') {
-      const payload = await this.db.get<any>('SELECT plan, receipt FROM organization_payloads WHERE job_id = ?', [jobId]);
-      const receipt = payload?.receipt ? JSON.parse(payload.receipt) : {};
+      const receipt = saved?.receipt ? JSON.parse(saved.receipt) : {};
       const created = Array.isArray(receipt.createdMemoryIds) ? receipt.createdMemoryIds.length : 0;
       const updated = Array.isArray(receipt.updatedMemoryIds) ? receipt.updatedMemoryIds.length : 0;
-      const planOps = payload?.plan ? (JSON.parse(payload.plan).operations ?? []) : [];
+      const planOps = plan?.operations??[];
       let groups = 0, replaced = 0, profiles = 0;
       for (const op of planOps) {
         if (op?.kind === 'consolidate') { groups += 1; replaced += Array.isArray(op.membershipIds) ? op.membershipIds.length : 0; }
@@ -398,14 +393,20 @@ export class OrganizationRequestStore {
       }
       statsDelta = { createdContents: created, replacedMembers: replaced, candidateGroups: groups, profiles, modifiedItems: updated, mutations: created + updated };
     }
-    const target = CHECKED[report.result] ?? 'failed';
+    const conclusions=inFlight.map((m:{membership_id:string})=>({
+      ...m,status:plan?memberOutcome(plan,m.membership_id):'failed'
+    }));
+    const unchanged=conclusions.filter((m:{status:string})=>m.status==='no_change');
     await this.db.exec('BEGIN IMMEDIATE');
     try {
       await authorize?.();
       if (report.result === 'failed') await this.db.run("UPDATE organization_jobs SET lease_expires_at=0 WHERE id=? AND status='leased'", [jobId]);
-      for (const m of inFlight) await this.db.run(
-        'UPDATE organization_request_members SET status = ?, reason = ?, updated_at = ? WHERE request_id = ? AND membership_id = ? AND status = ?',
-        [target, report.reason ?? null, now, requestId, m.membership_id, 'in_flight']);
+      for (const m of conclusions) {
+        const change=await this.db.run(
+          'UPDATE organization_request_members SET status = ?, reason = ?, updated_at = ? WHERE request_id = ? AND membership_id = ? AND status = ? AND job_id = ?',
+          [m.status, m.status==='uncovered'?'omitted_from_plan':report.reason ?? null, now, requestId, m.membership_id, 'in_flight',jobId]);
+        if(!change.changes)throw new MindPondError('stale_lease','Batch has already been reported.');
+      }
       // Only server-derived mutations count — the host-passed number is ignored.
       if (statsDelta && statsDelta.mutations > 0) await this.db.run(
         'UPDATE organization_requests SET mutations = mutations + ? WHERE id = ?', [statsDelta.mutations, requestId]);
@@ -413,9 +414,9 @@ export class OrganizationRequestStore {
       // it until the cooldown expires or any version (content/association/policy)
       // changes, so unchanged pairs cannot consume the maintenance budget forever.
       let cooledUntil: number | undefined;
-      if (report.result === 'no_change') {
+      if (unchanged.length) {
         cooledUntil = this.clock() + this.cooldownMs;
-        for (const m of inFlight) {
+        for (const m of unchanged) {
           const version = (await this.db.get<any>('SELECT version FROM memory_memberships WHERE id = ?', [m.membership_id]))?.version ?? 0;
           await this.db.run(
             `INSERT INTO organization_cooldowns (membership_id, space_id, memory_type, member_version, assoc_stamp, policy_version, cooled_until, updated_at)
@@ -445,7 +446,7 @@ export class OrganizationRequestStore {
       }, now);
       await this.db.exec('COMMIT');
     } catch (error) { await this.db.exec('ROLLBACK'); throw error; }
-    if (report.result === 'no_change') await this.audit?.('organization_request_no_change_cooldown', { requestId, members: inFlight.length });
+    if (unchanged.length) await this.audit?.('organization_request_no_change_cooldown', { requestId, members: unchanged.length });
     await this.audit?.('organization_request_batch_reported', { requestId, jobId, result: report.result, members: inFlight.length });
     return (await this.getRequest(requestId))!;
   }

@@ -57,7 +57,14 @@ try {
   offer=await synthesis([member(c),member(d)]);const unrelated=(await g.commitOrganizationPlan(offer.job.id,offer.plan)).createdMemoryIds[0],um=(await g.getMemberships(unrelated))[0].id;
   assert((await g.getProfile(pm)).parents.includes(qm));
   const staleJob=await g.claimOrganizationJob({...scope,membershipIds:[member(a),member(b)]});assert(staleJob);
+  const parentJob=await g.claimOrganizationJob({...scope,membershipIds:[qm]});assert(parentJob);
+  const independent=await g.saveMemory('A separate filing convention.',{memberships:[scope]});
+  const independentJob=await g.claimOrganizationJob({...scope,membershipIds:[member(independent)]});assert(independentJob);
   const change=await g.observeSource({...ref('routing','r2'),status:'present',expectedVersion:1});
+  await assert.rejects(g.validateOrganizationPlan(parentJob.id,{operations:[]}),/stale_snapshot/,'transitive evidence is still protected');
+  await g.releaseOrganizationJob(parentJob.id);
+  await g.commitOrganizationPlan(independentJob.id,{operations:[]});
+  console.log('PASS transitive source invalidation leaves unrelated leases usable');
   assert(change.affectedProfileIds.includes(pm)&&change.affectedProfileIds.includes(qm));
   assert.equal((await g.getProfile(pm)).freshness.status,'needs_review');
   assert.equal((await g.getProfile(qm)).freshness.status,'needs_review');

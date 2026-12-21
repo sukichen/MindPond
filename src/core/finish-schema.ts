@@ -18,7 +18,7 @@ const save = z.strictObject({
   anchors: z.unknown().optional(), memberships: z.array(placement).max(16).optional(),
   related: z.array(z.object({
     relation: relationSchema, membershipId: z.string().optional(), memoryId: z.string().optional(),
-    spaceId: z.string().optional(), memoryType: z.string().optional(),
+    spaceId: z.string().optional(), memoryType: z.string().optional(), expectedUpdatedAt:z.number().int().optional(),
     score: z.number().min(0).max(1), reason, context: reason,
   })).max(64).optional(),
   ...metadata, source: z.string().max(64).optional(), sessionId: z.string().max(256).optional(),

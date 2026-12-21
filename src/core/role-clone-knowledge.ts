@@ -24,7 +24,7 @@ export async function knowledgeFingerprint(db:Database,id:string,kind:'memory'|'
  const members=await db.all<Row[]>('SELECT id,space_id,memory_type,active,version FROM memory_memberships WHERE memory_id=? ORDER BY id',[id]),ids=JSON.stringify(members.map(m=>m.id));
  return digest({body:assetHash(node,'memory'),verified:node.verified,layer:node.layer,supersededBy:node.superseded_by,members,
   sources:await db.get('SELECT payload FROM memory_sources WHERE memory_id=?',[id]),
-  anchors:await db.all('SELECT id,text,basis,space_id,memory_type,status FROM memory_anchors WHERE memory_id=? ORDER BY id',[id]),
+  anchors:await db.all('SELECT id,text,basis,source_turn,space_id,memory_type,status FROM memory_anchors WHERE memory_id=? ORDER BY id',[id]),
   associations:await db.all(`SELECT * FROM memory_associations WHERE member_a_id IN (${selected}) OR member_b_id IN (${selected}) ORDER BY id`,[ids,ids]),
   evidence:await db.all(`SELECT e.* FROM association_evidence e JOIN memory_associations a ON a.id=e.association_id WHERE a.member_a_id IN (${selected}) OR a.member_b_id IN (${selected}) ORDER BY e.association_id,e.id`,[ids,ids]),
   profiles:await db.all(`SELECT * FROM profile_records WHERE membership_id IN (${selected}) ORDER BY membership_id`,[ids]),

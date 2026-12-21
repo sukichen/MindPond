@@ -91,6 +91,7 @@ export function organizeConversation(input:ConversationInput,placement:Conversat
     const cue=first?cues.get(p.turn):undefined;
     return {...p,i,first,cued:cue!==undefined,topic:cue??oneLine(p.basis)};
   }).sort((a,b)=>Number(b.cued)-Number(a.cued)||Number(b.first)-Number(a.first)||a.i-b.i);
+  const content=body.join('\n').trimEnd();
   const seenTitles=new Set<string>(), seenBasis=new Set<string>();
   const anchors:MemoryAnchor[]=[],details:MemoryDetail[]=[];
   const summary=new Map<number,string>();
@@ -98,13 +99,21 @@ export function organizeConversation(input:ConversationInput,placement:Conversat
   let remaining=1600-body[0].length;
   for(const part of ranked){
     const text=prefix(part.topic,240),key=conversationKey(text);
-    if(anchors.length<6&&key&&!seenTitles.has(key)){
+    // Only repeated excerpts need an explicit turn. The speaker and raw text
+    // are resolved again against the actual version when expanding a ref.
+    const newTitle=anchors.length<6&&key&&!seenTitles.has(key);
+    const bind=(newTitle||details.length<32)&&content.indexOf(part.basis)!==content.lastIndexOf(part.basis)&&
+      // Skip the generated "speaker: " prefix when testing uniqueness within a message.
+      body[part.turn+1].indexOf(part.basis,part.role.length+2)===body[part.turn+1].lastIndexOf(part.basis);
+    const where=bind?{turn:part.turn}:{};
+    if(newTitle){
       seenTitles.add(key);
-      anchors.push({spaceId:placement.spaceId.trim(),memoryType:placement.memoryType.trim(),text,basis:part.basis});
+      anchors.push({spaceId:placement.spaceId.trim(),memoryType:placement.memoryType.trim(),text,basis:part.basis,...where});
     }
-    if(details.length<32&&!seenBasis.has(part.basis)){
-      seenBasis.add(part.basis);
-      details.push({topic:prefix(part.topic,96),basis:part.basis});
+    const detailKey=JSON.stringify([where.turn,part.basis]);
+    if(details.length<32&&!seenBasis.has(detailKey)){
+      seenBasis.add(detailKey);
+      details.push({topic:prefix(part.topic,96),basis:part.basis,...where});
     }
     const row='\n'+part.role+': '+part.basis;
     if(row.length<=remaining&&(!summary.size||part.role==='user'||!hasUser)){
@@ -116,24 +125,60 @@ export function organizeConversation(input:ConversationInput,placement:Conversat
   check(anchors.length,'turns');
   anchors[0].summary=body[0]+[...summary].sort(([a],[b])=>a-b).map(([,s])=>s).join('');
   anchors[0].details=details;
-  return {content:body.join('\n').trimEnd(),anchors,
+  return {content,anchors,
     memberships:[{spaceId:placement.spaceId.trim(),memoryType:placement.memoryType.trim()}]};
 }
 
 /** Parse only the explicit transcript format. Ordinary notes retain their
  * own provenance and must not silently become first-person assertions. */
-export function readConversation(content:string) {
+export function parseConversation(content:string) {
   const lines=content.split('\n');
   if(!lines[0].startsWith('Session date: '))return;
   const date=lines[0].slice(14);
   if(!singleLine(date,96))return;
   const turns:ConversationTurn[]=[];
+  const positions:Array<{start:number;end:number;role:ConversationTurn['role']}>=[];
+  let at=lines[0].length+1;
   for(let i=1;i<lines.length;i++){
     const line=lines[i];
     const label=/^(user|assistant):(?: |$)/.exec(line);
-    if(label)turns.push({role:label[1] as ConversationTurn['role'],content:line.slice(label[0].length)});
-    else if(line.startsWith('  ')&&turns.length)turns[turns.length-1].content+='\n'+line.slice(2);
-    else return;
+    if(label){
+      const role=label[1] as ConversationTurn['role'];
+      turns.push({role,content:line.slice(label[0].length)});
+      positions.push({start:at+label[0].length,end:at+line.length,role});
+    }else if(line.startsWith('  ')&&turns.length){
+      turns[turns.length-1].content+='\n'+line.slice(2);
+      positions[positions.length-1].end=at+line.length;
+    }else return;
+    at+=line.length+1;
   }
-  if(turns.length)return {date,turns};
+  if(turns.length)return {date,turns,positions};
+}
+
+export function readConversation(content:string){
+  const chat=parseConversation(content);
+  if(chat)return {date:chat.date,turns:chat.turns};
+}
+
+/** Exact raw JS string offsets. A position is meaningful only against this
+ * body revision. Never infer a speaker from a repeated phrase or a quote of
+ * another speaker's label in the middle of a message. */
+export function sourceLocator(body:string){
+  let chat:ReturnType<typeof parseConversation>|null;
+  return (basis:string,turn?:number)=>{
+    if(!basis)return;
+    if(turn!==undefined&&(!Number.isSafeInteger(turn)||turn<0))return;
+    if(chat===undefined&&(turn!==undefined||body.startsWith('Session date: ')))chat=parseConversation(body)??null;
+    const position=turn===undefined?undefined:chat?.positions[turn];
+    if(turn!==undefined&&!position)return;
+    const start=body.indexOf(basis,position?.start??0);
+    const end=start+basis.length;
+    const stop=position?.end??body.length;
+    if(start<0||end>stop)return;
+    const again=body.indexOf(basis,start+1);
+    if(again>=0&&again+basis.length<=stop)return;
+    const index=turn??chat?.positions.findIndex(p=>start>=p.start&&end<=p.end);
+    const resolved=index===undefined||index<0?undefined:chat?.positions[index];
+    return {start,end,...(resolved?{turn:index,role:resolved.role,turnStart:body.lastIndexOf('\n',resolved.start-1)+1,turnEnd:resolved.end}:{})};
+  };
 }

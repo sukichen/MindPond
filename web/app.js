@@ -584,6 +584,14 @@ async function saveMemory(revision){
 function invalidatePreview() { state.plan = null; $('planPreview').hidden = true; $('commitPlan').hidden = true; }
 let curatorState=null,curatorRefresh=0,modelBusy=false;
 function resetAssistant(){
+  $('orgReading').hidden=!state.task?.job.pageSizeChars;
+  $('orgPages').replaceChildren();
+  $('readOrgPage').textContent='读取第一页';
+  $('readOrgPage').hidden=false;
+  $('readOrgPage').disabled=false;
+  $('orgPageStatus').textContent='阅读完全部材料后才能预览和提交。';
+  $('copyTask').textContent=state.task?.job.pageSizeChars?'复制给主 agent 的分页任务':'复制给主 agent 的完整任务';
+  $('combineSources').disabled=!!state.task?.job.pageSizeChars;
   $('modelEnabled').checked=false;
   $('modelUsage').textContent='';
   assistantControls();
@@ -593,8 +601,27 @@ function assistantControls(){
   $('curatorGrant').disabled=!info||!$('curatorPick').value;
   $('curatorRevoke').disabled=!info?.selected;
   $('curatorAssign').disabled=!task||!info?.selected||!!info?.jobId;
-  $('curatorFetch').disabled=!task||info?.jobId!==task.job.id;
-  $('modelEnabled').disabled=!task||!info?.model||!info.modelAllowed||modelBusy;
+  $('curatorFetch').disabled=!task||info?.jobId!==task.job.id||!!info.sourceRequest;
+  const ask=task&&info?.jobId===task.job.id?info.sourceRequest:null;
+  $('curatorRequest').hidden=!ask;
+  $('curatorReason').textContent=ask?.reason??'';
+  $('curatorSources').replaceChildren(...(ask?.sources??[]).map(r=>text('li',r.preview+' · '+r.memoryId+' · 版本 '+r.version)));
+  $('approveSources').disabled=!ask?.sources?.length;
+  if(ask&&!ask.sources)$('curatorSources').append(text('li','申请材料已变化。请保留原范围，通知整理角色重新查阅。'));
+  $('modelEnabled').disabled=!task||!!task.job.pageSizeChars||!info?.model||!info.modelAllowed||modelBusy;
+  const assigned=task?.job.pageSizeChars&&info?.jobId===task.job.id;
+  if(task?.job.pageSizeChars&&!!assigned!==$('readOrgPage').hidden){
+    delete task.readToken;
+    $('orgPages').replaceChildren();
+    $('readOrgPage').hidden=!!assigned;
+    $('readOrgPage').disabled=false;
+    $('readOrgPage').textContent='读取第一页';
+    $('orgPageStatus').textContent='阅读完全部材料后才能预览和提交。';
+    invalidatePreview();
+  }
+  if(assigned){
+    $('orgPageStatus').textContent=info.hasPlan?'整理角色已提交草案，请取回预览。':'已交给整理角色。请在指定聊天中逐页核对。';
+  }
   $('modelDraft').disabled=$('modelEnabled').disabled||!$('modelEnabled').checked;
 }
 async function refreshCurator(){
@@ -608,11 +635,13 @@ async function refreshCurator(){
     ...info.choices.map(c=>new Option(label(c),c.binding)));
   $('curatorPick').value=info.selected?.binding||'';
   $('curatorStatus').textContent=info.selected?info.selected.name+' · 到期 '+when(info.expires):'关闭';
-  $('curatorHint').textContent=info.jobId?(info.hasPlan?'方案已提交，可取回预览。':'请在指定聊天中通过 memory_action 调用 memory_curator，先用 next 读取任务，再用 propose 提交方案。'):info.selected?'已授权。请在当前任务租约内取回方案。':'授权不会改变普通检索范围。';
+  $('curatorHint').textContent=info.jobId?(info.hasPlan?'方案已提交，可取回预览。':'在指定聊天中用 memory_action 调用 memory_curator。先用 next 领取，按提示用 page 分页阅读，再用 validate 预检和 propose 提交。'):info.selected?'已授权。请在当前任务租约内取回方案。':'授权不会改变普通检索范围。';
+  if(info.sourceRequest)$('curatorHint').textContent='有待确认的补充申请。批准前，整理角色只能在原范围内准备方案。';
   $('modelStatus').textContent=info.model?info.model.model+' · '+info.model.origin:'未配置';
   $('modelHint').textContent=info.model?'仅本批次。方案格式错误时可再试一次，合计最多两次调用。请确认所选服务允许处理这些内容。':
     '在 Web 服务环境设置 MINDPOND_CURATOR_URL（完整的 /chat/completions 地址）、MINDPOND_CURATOR_MODEL 和可选的 MINDPOND_CURATOR_API_KEY，重启后刷新。请使用允许程序调用的云端模型 API。';
-  if(info.model&&!info.modelAllowed)$('modelHint').textContent='已配置模型。请到「自动记忆」允许使用内置整理助手，然后再选择具体批次。';
+  if(state.task?.job.pageSizeChars)$('modelHint').textContent='本批需要逐页核对。请交给整理角色或手动阅读。';
+  else if(info.model&&!info.modelAllowed)$('modelHint').textContent='已配置模型。请到「自动记忆」允许使用内置整理助手，然后再选择具体批次。';
   assistantControls();
 }
 async function setCurator(clear){
@@ -654,12 +683,28 @@ on('curatorAssign',async()=>{
   await api('./api/curation',{action:'assign',revision:curatorState.revision,jobId:state.task.job.id});
   await refreshCurator();
 });
+async function reviewSources(accept){
+  const task=state.task,info=curatorState,ask=info?.sourceRequest;
+  if(!ask||!task||task.job.id!==info.jobId||state.claiming)return;
+  if(accept&&(!ask.sources?.length||!await memoryUI.confirm('将所列 '+ask.sources.length+' 条加入本次整理，旧任务和未提交的编辑将失效。确认重新派发？')))return;
+  if(state.task!==task||info!==curatorState)return;
+  state.claiming=true;
+  try{
+    const result=await api('./api/curation',{action:'reviewSources',revision:info.revision,jobId:info.jobId,requestId:ask.id,accept});
+    if(result.accepted&&state.task===task){
+      displayOrganizationTask(result);
+      notice('已重新派发，请让整理角色用 next 领取新材料。');
+    }else if(!result.accepted)notice('已保留原范围，请通知整理角色继续核对。');
+  }finally{state.claiming=false;await refreshCurator();}
+}
+on('approveSources',()=>reviewSources(true));
+on('declineSources',()=>reviewSources(false));
 on('curatorFetch',()=>fetchDraft(false));
 on('modelDraft',()=>fetchDraft(true));
 
 
 function lockOrganizationScope(locked) {
-  for(const id of ['orgOwner','orgSpace','orgType','reviewMode','claim','startRequest'])$(id).disabled=locked;
+  for(const id of ['orgOwner','orgSpace','orgType','reviewMode','pagedReview','claim','startRequest'])$(id).disabled=locked;
 }
 on('seeAssist',()=>$('organizeAssist').scrollIntoView({block:'start'}));
 async function releaseTask() {
@@ -678,7 +723,7 @@ async function claim(ids) {
   if (state.task||state.claiming) throw new Error('请先完成当前领取或释放任务，避免覆盖尚未完成的整理');
   state.claiming=true;lockOrganizationScope(true);
   try{
-    const task = await api('./api/organization/claim', { ...s,...organizationOwnerFilter(),membershipIds: ids,reviewMode:ids||$('reviewMode').value==='batch'?undefined:$('reviewMode').value,maxMembers: 8 });
+    const task = await api('./api/organization/claim', { ...s,...organizationOwnerFilter(),pageSizeChars:$('pagedReview').checked?48000:undefined,membershipIds: ids,reviewMode:ids||$('reviewMode').value==='batch'?undefined:$('reviewMode').value,maxMembers: 8 });
     if (!task.job) { notice('此范围暂无符合条件的记忆，或已被其他任务领取。可切换选取范围。'); return; }
     displayOrganizationTask(task);
   }finally{state.claiming=false;lockOrganizationScope(!!state.task);}
@@ -693,15 +738,23 @@ function displayOrganizationTask(task) {
   for (const a of task.job.associations || []) {
     const d = document.createElement('details'); d.append(text('summary', (a.memoryA?.content.slice(0, 35) || '记忆') + ' ↔ ' + (a.memoryB?.content.slice(0, 35) || '记忆')), evidenceView(a)); $('orgAssociations').append(d);
   }
-  if (!task.job.associations?.length) $('orgAssociations').append(text('p', '本批次暂无已记录关联。', 'muted'));
+  if (!task.job.associations?.length) $('orgAssociations').append(text('p',task.job.associationCount?
+    '本批次有 '+task.job.associationCount+' 条已有关系。依据随材料分页提供。':'本批次暂无已记录关联。', 'muted'));
   $('orgSources').replaceChildren(...task.job.members.map((item, i) => {
     const n = text('article', '', 'card'), label = text('label', '', 'check'), check = document.createElement('input');
     check.type = 'checkbox'; check.checked = !task.job.focus || task.job.focus.membershipId===item.membership.id; check.value = item.membership.id; check.className = 'org-choice';
     check.onchange = () => { invalidatePreview(); showExtraDimensions(); showRelationOptions(); if ($('opKind').value === 'synthesize') renderSupports(); };
     const focus=task.job.focus, badge=focus?.membershipId===item.membership.id?({new:'待整理',changed:'有变化',aging:'到期复核',isolated:'孤立记忆'}[focus.reason]+' · '):'';
     label.append(check,text('strong',badge+'来源 '+(i+1)+' · '+(item.memory.dimensions||[]).map(dimensionLabel).join(' / ')));
-    n.append(label, text('div', item.memory.content, 'source'), text('p', item.membership.id + ' · 版本 ' + item.membership.version, 'mono'),
-      text('p', '来源：' + (item.memory.source || '未提供') + ' · 会话：' + (item.memory.sessionId || '全局'), 'muted'),
+    const ref=task.planRefs?.find(r=>r.membershipId===item.membership.id)?.ref;
+    n.append(label);
+    if(ref){
+      const hint=text('p','本批短引用 ','muted');
+      hint.append(text('code',ref,'plan-ref'));
+      n.append(hint);
+    }
+    n.append(text('div', item.memory.content??('共 '+item.memory.contentChars+' 个字符单位，原文见分页材料。'), 'source'), text('p', item.membership.id + ' · 版本 ' + item.membership.version, 'mono'),
+      text('p', task.job.pageSizeChars?'记忆 '+item.memory.id:'来源：' + (item.memory.source || '未提供') + ' · 会话：' + (item.memory.sessionId || '全局'), 'muted'),
       button('查看原记忆', () => openMemory(item.memory.id)));
     return n;
   }));
@@ -800,7 +853,7 @@ function renderSupports() {
   for(const id of chosen().filter(id=>id!==target)) {
     const item=state.task.job.members.find(m=>m.membership.id===id);
     const values=supportDrafts.get(id) || {claim:'',context:''};supportDrafts.set(id,values);
-    const box=text('section','','basis');box.append(text('strong',item.memory.content.slice(0,100)));
+    const box=text('section','','basis');box.append(text('strong',item.memory.content?.slice(0,100)??item.membership.id));
     for(const [key,label] of [['claim','支撑的具体认识'],['context','成立的场景 / 条件']]) {
       const field=text('label',label),input=document.createElement('textarea');input.value=values[key];
       input.oninput=()=>{values[key]=input.value;invalidatePreview();};field.append(input);box.append(field);
@@ -880,10 +933,16 @@ async function preview(plan) {
   const task=state.task;
   const result = await api('./api/organization/validate', { jobId: task.job.id, plan });
   if(state.task!==task)return;
-  state.plan = JSON.parse(JSON.stringify(plan));
+  // The server expands job-local refs before returning validated operations.
+  // Render and submit exactly that canonical plan.
+  plan = {operations:result.operations};
+  state.plan = plan;
   const box = $('planPreview'); box.hidden = false;
   box.replaceChildren(text('h3', '03 / 核对变更'), text('p', '将替换 ' + result.replacedMembershipIds.length + ' 个空间成员；其他空间成员与原始正文保留。'));
   if(!plan.operations.length)box.append(text('p','建议保持原样，本批次无需修改。'));
+  const outcomes={reviewed:'已处理',no_change:'无变化',deferred:'暂缓',uncovered:'未覆盖'};
+  if(result.outcomes?.length)box.append(text('p',result.outcomes.map((o,i)=>
+    '来源 '+(i+1)+' · '+outcomes[o.status]).join('　'),'muted'));
   const operationNames = { add_dimensions:'补充记忆维度', reanchor:'更新检索锚点', synthesize:'形成 / 修订画像（保留所有来源）', consolidate: '整合为一条完整记忆', associate: '建立关联', keep: '保持原样并标记复查', defer: '暂缓整理' };
   for (const op of plan.operations) {
     box.append(text('div', operationNames[op.kind] + ' · ' + op.membershipIds.length + ' 条来源', 'note'), text('div', op.content || op.reason || '', 'source'));
@@ -1124,6 +1183,43 @@ $('reviewMode').onchange=()=>{$('reviewHelp').textContent={
 on('claim', () => claim()); on('release', releaseTask);
 on('renew', async () => { if (!state.task) return; const r = await api('./api/organization/renew', { jobId: state.task.job.id }); state.task.job.leaseExpiresAt = r.leaseExpiresAt; $('jobSummary').textContent = '任务已续期至 ' + when(r.leaseExpiresAt); });
 on('copyTask', () => copy(state.task.prompt));
+on('readOrgPage',async()=>{
+  const task=state.task;
+  if(!task?.job.pageSizeChars)return;
+  const data=await api('./api/organization/page',{jobId:task.job.id,acknowledge:task.readToken});
+  if(state.task!==task||$('readOrgPage').hidden)return;
+  const pages=$('orgPages'),next=$('readOrgPage');
+  if(data.complete){
+    next.disabled=true;
+    $('orgPageStatus').textContent='已确认所有页面。请检查条件和例外，再预览变更。';
+    return;
+  }
+  const page=text('details',''),number=pages.childElementCount+1;
+  page.open=true;
+  page.append(text('summary','第 '+number+' 页'));
+  const names={membership:'成员与依据',index:'检索入口',content:'原文',association:'关联依据'};
+  for(const part of data.parts){
+    const n=task.job.members.findIndex(m=>m.memory.id===part.id||m.membership.id===part.id);
+    const label=n<0?part.id:'来源 '+(n+1);
+    page.append(text('h4',label+' · '+names[part.kind]+(part.offset?'（续）':'')));
+    if(typeof part.text==='string')page.append(text('div',part.text,'source'));
+    else{
+      const body=text('div','','source');
+      for(const span of part.text){
+        if(typeof span==='string')body.append(document.createTextNode(span));
+        else body.append(text('sup','〔'+span[0]+'〕'),document.createTextNode(span[1]));
+      }
+      page.append(body);
+    }
+    if(!part.last)page.append(text('p','下一页继续','muted'));
+  }
+  if(pages.lastElementChild)pages.lastElementChild.open=false;
+  pages.append(page);
+  task.readToken=data.token;
+  $('orgPageStatus').textContent='当前第 '+number+' 页。〔数字〕标记同一记忆内的原文引文，提交时请用原文。';
+  next.textContent=data.more?'已读，下一页':'确认已读最后一页';
+  page.scrollIntoView({block:'start'});
+});
 on('combineSources', () => { const ids = new Set(chosen()); $('orgContent').value = state.task.job.members.filter(m => ids.has(m.membership.id)).map(m => m.memory.content).join('\n\n'); invalidatePreview(); });
 on('previewPlan', () => preview(humanPlan())); on('previewAgent', () => preview(JSON.parse($('agentPlan').value)));
 on('commitPlan', async () => {
