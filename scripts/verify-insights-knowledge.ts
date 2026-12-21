@@ -1,3 +1,4 @@
+import {approveKnowledge} from './helpers/knowledge-review.js';
 import {memoryAccess} from '../src/core/memory-access.js';
 import assert from 'node:assert/strict';
 import { testRole } from './helpers/role-fixture.js';
@@ -17,7 +18,9 @@ import { testRole } from './helpers/role-fixture.js';
   await assert.rejects(use('list',{space:project}),/scope_denied/);
   const office={id:'lab',title:'Lab',projectId:'quality',state:'active'};
   await graph.roles.configureOffice({...office,seats:[{roleId,id:'qa',label:'QA',role:'member'}],expectedRevision:0},admin);
-  const doc=await use('save',{space:project,kind:'memory',title:'QA',body:'Example',expectedRevision:0});
+  const submit=await use('save',{space:project,kind:'memory',title:'QA',body:'Example',expectedRevision:0});
+  assert.deepEqual((await use('list',{space:project})).assets,[]);
+  const doc=await approveKnowledge(graph,admin,submit);
   const allowed=['some-other-seat'];
   const restricted=scoped(roleId,allowed);
   allowed.push('qa');

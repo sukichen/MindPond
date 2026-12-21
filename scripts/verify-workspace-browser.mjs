@@ -5,6 +5,7 @@
  * This test never connects to an existing instance.
  */
 import assert from 'node:assert/strict';
+import {verifyKnowledgeWorkspace} from './helpers/verify-knowledge-workspace.mjs';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
@@ -364,6 +365,7 @@ try{
       await page.setViewportSize({width,height});await fit('resized guide');
     }
   }
+  await verifyKnowledgeWorkspace({root,dir,base,headers,operatorKey,roomId,desktop,phone});
   assert.deepEqual(issues,[]);
   console.log('PASS desktop and touch usage feedback, restricted API, real follow-up and reviewed JSON download');
   console.log('PASS desktop and touch search, scoped graph round trips, one-use login, shortcut, guide, viewport bounds and browser errors');

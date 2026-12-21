@@ -1,4 +1,5 @@
 /** Real MCP handlers, HTTP human controls and two SQLite connections; fictional knowledge only. */
+import {approveKnowledge} from './helpers/knowledge-review.js';
 import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
@@ -33,7 +34,8 @@ try{
  const rejectTarget=(roleId:string,tool:string,args:any={},code?:string)=>denied('memory_role_action',{targetRoleId:roleId,tool,arguments:args},'curator',code);
  const save=(chat:string,key:string,extra:any={})=>call('memory_save',{content:'Sharedtoken synthetic '+key,idempotencyKey:key,...extra},chat);
  const aMemory=await save('curator','own'),bMemory=await save('b','target-b'),bOther=await save('b','target-b-second'),cMemory=await save('c','target-c'),humanMemory=await save('unbound-human','human'),foreignMemory=await save('foreign','foreign');
- const ownOffice=await save('curator','own-office',{officeId:'own-office'}),targetOffice=await save('b','target-office',{officeId:'target-office'});
+ const ownOffice=await approveKnowledge(graph,admin,await save('curator','own-office',{officeId:'own-office'}));
+ const targetOffice=await approveKnowledge(graph,admin,await save('b','target-office',{officeId:'target-office'}));
  assert.equal((await call('memory_roles')).roles.length,0);assert.equal((await call('memory_identity')).delegation.readOthers,false);
  await denied('memory_get',{nodeId:bMemory.id});await rejectTarget(b.roleId,'memory_get',{nodeId:bMemory.id},'scope_denied');
  await assert.rejects(graph.roleMemoryPermissions.manage({action:'set',roleId:curator.roleId,readOthers:true,organizeOthers:true,expectedRevision:0},actor('curator')),(e:any)=>e.code==='scope_denied');

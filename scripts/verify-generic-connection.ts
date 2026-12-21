@@ -1,3 +1,4 @@
+import {approveKnowledge} from './helpers/knowledge-review.js';
 /** Standard MCP clients require no native metadata, plugin or modified harness. */
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
@@ -70,7 +71,7 @@ try{
  console.log('PASS human recovery: version guard, permissions, lost-response replay, distinct replacement, late-finish rejection, provenance, operational status and actual restore-copy drill');
  const denied=await independent.callTool({name:'memory_get',arguments:{nodeId:knowledge.id}});assert(denied.isError,'bound independent roles cannot read another role’s memory');
  const native=await connect('/memory/mcp',0,false);const missing=await native.callTool({name:'memory_identity',arguments:{}});assert(missing.isError);assert.equal(JSON.parse((missing.content as any[])[0].text).error.code,'identity_required','missing native identity never falls back to a human');
- const shared=await call(memory,'memory_save',{officeId:'synthetic-office',content:'Synthetic shared office rule',idempotencyKey:'shared'});assert(!(await independent.callTool({name:'memory_get',arguments:{nodeId:shared.id}})).isError);
+ const shared=await approveKnowledge(graph,operator,await call(memory,'memory_save',{officeId:'synthetic-office',content:'Synthetic shared office rule',idempotencyKey:'shared'}));assert(!(await independent.callTool({name:'memory_get',arguments:{nodeId:shared.id}})).isError);
  await graph.roles.configureOffice({id:'synthetic-office',title:'Synthetic office',state:'active',expectedRevision:1,seats:[{id:'second-seat',roleId:second.roleId,label:'Second',role:'member'}]},operator);
  await graph.roles.configureOffice({id:'new-office',title:'New synthetic office',state:'active',expectedRevision:0,seats:[{id:'new-seat',roleId:approved.roleId,label:'New assignment',role:'member'}]},operator);
  assert((await memory.callTool({name:'memory_get',arguments:{nodeId:shared.id}})).isError,'office knowledge follows current membership, not connection lifetime');assert(!(await memory.callTool({name:'memory_get',arguments:{nodeId:knowledge.id}})).isError);

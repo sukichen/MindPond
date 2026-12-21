@@ -1,3 +1,4 @@
+import {approveKnowledge} from './helpers/knowledge-review.js';
 /** Exercise real MCP handlers and writer-time authorization, without model calls. */
 import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
@@ -39,7 +40,7 @@ try{
  const privateMemory=await call(local,'memory_save',{content:'## Private task technique',idempotencyKey:'private'},'worker');
  assert.equal((await graph.memoryOwners.owner((await graph.getNodeById(privateMemory.id))!)).id,roles[0].roleId);
  await denied(local,'memory_get',{nodeId:privateMemory.id},'colleague');
- const shared=await call(local,'memory_save',{content:'## Room skill\n\nVerified steps, version and evidence.',officeId:'room',idempotencyKey:'shared'},'worker');
+ const shared=await approveKnowledge(graph,admin,await call(local,'memory_save',{content:'## Room skill\n\nVerified steps, version and evidence.',officeId:'room',idempotencyKey:'shared'},'worker'));
  assert.equal(shared.owner.kind,'office');
  assert.equal((await call(local,'memory_get',{nodeId:shared.id},'colleague')).owner.id,'room');
  assert.equal((await call(remote,'memory_get',{nodeId:shared.id})).owner.id,'room','authenticated host and local native chat share exact policy');
@@ -50,7 +51,14 @@ try{
  await denied(local,'memory_directory',{officeId:'other-room'},'worker');
  const bounded=await call(local,'memory_search',{query:'Room skill',contextBudgetBytes:2048},'colleague');assert(bounded.results.some((n:any)=>n.id===shared.id));assert(Buffer.byteLength(JSON.stringify({results:bounded.results}))<=2048);
  let node=await call(local,'memory_get',{nodeId:shared.id},'colleague');
- await call(local,'memory_update',{nodeId:shared.id,content:'## Room skill\n\nUpdated by another member.',expectedUpdatedAt:node.updatedAt,reason:'Verified new evidence'},'colleague');
+ const revision={nodeId:shared.id,content:'## Room skill\n\nUpdated by another member.',expectedUpdatedAt:node.updatedAt,
+   reason:'Verified new evidence',idempotencyKey:'office-edit'};
+ const proposed=await call(local,'memory_update',revision,'colleague');
+ assert.equal((await call(local,'memory_get',{nodeId:shared.id},'worker')).content,node.content);
+ await approveKnowledge(graph,admin,proposed);
+ const replay=await call(local,'memory_update',revision,'colleague');
+ assert.equal(replay.reviewId,proposed.reviewId);assert.equal(replay.published,true);
+ await denied(local,'memory_update',{...revision,content:'Do not replay a different change'},'colleague');
  const lock=await graph.memoryOwners.setPolicy(shared.id,true,0);
  await assert.rejects(graph.memoryOwners.setPolicy(shared.id,false,0),/stale_version/);
  node=await call(local,'memory_get',{nodeId:shared.id},'worker');assert(node.officePolicy.locked);
@@ -63,15 +71,17 @@ try{
  let started!:()=>void,release!:()=>void;const entered=new Promise<void>(r=>started=r),blocked=new Promise<void>(r=>release=r);
  embedding.generateEmbedding=async()=>{started();await blocked;return [1,...Array(383).fill(0)];};
  node=await call(local,'memory_get',{nodeId:shared.id},'worker');
- const inFlight=raw(local,'memory_update',{nodeId:shared.id,content:'Blocked late office edit',expectedUpdatedAt:node.updatedAt,reason:'Race fixture'},'worker');
- await entered;await graph.memoryOwners.setPolicy(shared.id,true,2);release();assert((await inFlight).isError);
+ const change=await call(local,'memory_update',{nodeId:shared.id,content:'Blocked late office edit',expectedUpdatedAt:node.updatedAt,reason:'Race fixture'},'worker');
+ const inFlight=approveKnowledge(graph,admin,change);
+ await entered;await graph.memoryOwners.setPolicy(shared.id,true,2);release();await assert.rejects(inFlight,/scope_denied/);
  assert.equal((await graph.getNodeById(shared.id))!.content,node.content);
  embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];
  // Membership removed while embedding. No shared node may commit afterwards.
  let begin!:()=>void,resume!:()=>void;const begun=new Promise<void>(r=>begin=r),pause=new Promise<void>(r=>resume=r);
+ const proposal=await call(local,'memory_save',{content:'Removed member late publish',officeId:'room',idempotencyKey:'removed'},'worker');
  embedding.generateEmbedding=async()=>{begin();await pause;return [1,...Array(383).fill(0)];};
- const removedWrite=raw(local,'memory_save',{content:'Removed member late publish',officeId:'room',idempotencyKey:'removed'},'worker');
- await begun;await graph.roles.configureOffice({id:'room',title:'Fictional room',state:'active',expectedRevision:1,seats:[seats[1]]},admin);resume();assert((await removedWrite).isError);
+ const removedWrite=approveKnowledge(graph,admin,proposal);
+ await begun;await graph.roles.configureOffice({id:'room',title:'Fictional room',state:'active',expectedRevision:1,seats:[seats[1]]},admin);resume();await assert.rejects(removedWrite,/scope_denied|stale_version/);
  assert(!(await graph.listNodes({operatorAll:true})).nodes.some(n=>n.content==='Removed member late publish'));
  embedding.generateEmbedding=async()=>[1,...Array(383).fill(0)];
  await denied(local,'memory_get',{nodeId:shared.id},'worker');

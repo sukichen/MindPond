@@ -7,11 +7,15 @@ import {MindPondError} from './errors.js';
 import {memoryAccess} from './memory-access.js';
 import {initKnowledge} from './insights-knowledge-schema.js';
 import {cloneChanges} from './insights-knowledge-clones.js';
+import {fieldObservation,policyFor,repeatThreshold} from './knowledge-policy.js';
+import {endorse} from './knowledge-review-store.js';
 
+const words=new Intl.Segmenter('und',{granularity:'word'});
 const id=z.string().trim().min(1).max(180),rev=z.number().int().nonnegative();
-const assetKind=z.enum(['memory','skill','rule','prompt','case']);
+const assetKind=z.enum(['memory','skill','knowledge','rule','prompt','case']);
 export const knowledgeShape={
-  action:z.enum(['spaces','list','get','save','withdraw','link','unlink','feedback']),
+  action:z.enum(['spaces','list','get','save','withdraw','link','unlink','feedback','observe','policy','review_status']),
+  observation:fieldObservation.optional(),general:z.boolean().optional(),
   space:id.optional(),id:id.optional(),kind:assetKind.optional(),version:rev.optional(),expectedRevision:rev.optional(),
   title:z.string().trim().min(1).max(160).optional(),body:z.string().max(131072).optional(),
   query:id.optional(),otherId:id.optional(),afterId:id.optional(),offset:rev.optional(),
@@ -118,11 +122,42 @@ export class KnowledgeInsights {
     });
   }
 
+  /** Give the normal task path an entrance to reviewed guidance. No inferred
+   * project, body injection or implicit execution of text from the library. */
+  async brief(chat:Chat,task:string,officeId?:string){
+    await chat.guard();
+    const space=officeId?'office:'+officeId:'role:'+chat.access.owner.id;
+    if(!(await this.spaces(chat.access)).has(space))denied();
+    const tokens=[...new Set(Array.from(words.segment(task.toLowerCase()))
+      .filter(s=>s.isWordLike&&s.segment.length>=2).map(s=>s.segment))].slice(0,24);
+    const available=await this.db.all(`SELECT a.id,a.kind,v.title,v.revision version,count(*) OVER() total,
+      (SELECT count(*) FROM json_each(?) WHERE instr(lower(v.title),value)>0) matches
+      FROM knowledge_endorsements e JOIN knowledge_assets a ON a.id=e.asset AND a.active=1 AND a.revision=e.revision
+        JOIN knowledge_versions v ON v.asset=e.asset AND v.revision=e.revision
+      WHERE a.space=? AND a.kind IN ('skill','knowledge','rule')
+      ORDER BY matches DESC,a.kind='rule' DESC,e.at DESC,a.id LIMIT 12`,[JSON.stringify(tokens),space]);
+    if(!available.length)return;
+    const entries=[];
+    for(const row of available){
+      const {id,kind,title,version}=row;
+      const entry={id,kind,title,version};
+      if(Buffer.byteLength(JSON.stringify([...entries,entry]))>1200)break;
+      entries.push(entry);
+    }
+    await chat.guard();
+    return {space,entries,total:available[0].total,
+      nextAction:'Use memory_action → memory_knowledge get with space, id, version. Check conditions, sources and exceptions. Use list with general:true for all reviewed entries.'};
+  }
+
   /** No role identity is parsed from an MCP argument. The web caller supplies
    * only its authenticated management context. */
   async run(value:unknown,ctx?:TrustedCallContext,chat?:Chat):Promise<Row>{
     const i=input.parse(value);
     return this.write(async()=>{
+      // Only an internal review decision supplies both the operator context
+      // and the original submitter. Neither can be selected by an MCP argument.
+      const human=ctx?.operator===true&&ctx.expiresAt>this.clock();
+      if(ctx&&!human)denied();
       if(chat){await chat.guard();z.object(knowledgeShape).strict().parse(value);}
       else if(!ctx?.operator||!(ctx.expiresAt>this.clock()))denied();
       const spaces=await this.spaces(chat?.access);
@@ -148,6 +183,16 @@ export class KnowledgeInsights {
       }
       const space=i.space??'role:'+actor,scope=spaces.get(space);
       if(!scope)denied();
+      if(i.action==='policy')return policyFor(space);
+      if(i.action==='observe'){
+        if(!chat||scope.level==='read')denied();
+        if(!i.observation||!i.key)bad('Provide an observation and a stable key.');
+        return this.graph.knowledgeReview.observe(space,i.observation,i.key,chat);
+      }
+      if(i.action==='review_status'){
+        if(!chat||!i.id)denied();
+        return this.graph.knowledgeReview.status(space,actor,i.id);
+      }
       if(!chat&&i.action==='grant'){
         if(!/^(shared|project):/.test(space)||!i.roleId||!i.level||!spaces.has('role:'+i.roleId))
           bad('Choose an active role and an explicit project or shared grant.');
@@ -165,8 +210,9 @@ export class KnowledgeInsights {
           FROM knowledge_assets a JOIN knowledge_versions v ON v.asset=a.id AND v.revision=a.revision
           WHERE a.active=1 AND a.space=? AND a.id>? AND (? IS NULL OR a.kind=?)
           AND instr(lower(v.title||char(10)||v.body),lower(?))>0
-          ORDER BY a.id LIMIT 21`,[space,i.afterId??'',i.kind??null,i.kind??null,i.query??'']);
-        const pins=chat&&space==='role:'+actor&&!i.afterId?await this.db.all(`SELECT a.id,a.kind,v.title,v.revision version,v.sha256
+          AND (?=0 OR EXISTS(SELECT 1 FROM knowledge_endorsements e WHERE e.asset=a.id AND e.revision=v.revision))
+          ORDER BY a.id LIMIT 21`,[space,i.afterId??'',i.kind??null,i.kind??null,i.query??'',i.general?1:0]);
+        const pins=chat&&!i.general&&space==='role:'+actor&&!i.afterId?await this.db.all(`SELECT a.id,a.kind,v.title,v.revision version,v.sha256
           FROM knowledge_pins p JOIN knowledge_assets a ON a.id=p.asset AND a.active=1
           JOIN knowledge_versions v ON v.asset=a.id AND v.revision=p.revision
           JOIN role_clones c ON c.role_id=p.role_id AND c.state='active' AND a.space='role:'||c.parent_id
@@ -176,6 +222,9 @@ export class KnowledgeInsights {
         return {space,assets:rows.slice(0,20),nextAfterId:rows.length>20?rows[19].id:null,...(pins.length?{readOnlyPins:pins}:{})};
       }
       const current=i.id?await this.db.get('SELECT * FROM knowledge_assets WHERE id=? AND space=? AND active=1',[i.id,space]):null;
+      const governed=!!chat&&(space.startsWith('office:')||space.startsWith('project:')||
+        space.startsWith('role:')&&(i.general||['rule','prompt'].includes(i.kind??current?.kind)||
+          (current&&await this.requiresReview(space,current.id,current.revision))));
       if(i.action==='save'){
         if(scope.level==='read'||current&&scope.level!=='maintain'&&current.creator!==actor)denied();
         if(i.id&&!current)missing();
@@ -183,11 +232,17 @@ export class KnowledgeInsights {
           bad('Supply kind, title and up to 128 KiB of plain text or Markdown.');
         if(current&&current.kind!==i.kind)bad('The asset kind is immutable.');
         if(i.kind==='memory'&&!/^(project|shared):/.test(space))bad('Use memory_save for private and office graph memories.');
+        if(chat&&!human&&governed){
+          if(i.kind==='rule'&&space.startsWith('role:'))bad('Use the assigned memory_curator to cite repeated positive outcomes for a role rule. Save a conditional private skill first.');
+          const {id,kind,title,body,expectedRevision,general,key}=i;
+          return this.graph.knowledgeReview.propose(space,{action:'save',space,id,kind,title,body,expectedRevision,general,key},chat,current?.revision??0);
+        }
         if((current?.revision??0)!==i.expectedRevision)stale();
         const version=(current?.revision??0)+1,asset=i.id??randomUUID(),sha256=hash(i.body);
         await this.db.run(`INSERT INTO knowledge_assets VALUES(?,?,?,?,?,1) ON CONFLICT(id)
           DO UPDATE SET revision=excluded.revision`,[asset,space,i.kind,actor,version]);
         await this.db.run('INSERT INTO knowledge_versions VALUES(?,?,?,?,?,?,?)',[asset,version,i.title,i.body,sha256,actor,this.clock()]);
+        if(human&&!chat&&!space.startsWith('shared:'))await endorse(this.db,asset,version,this.clock(),null);
         return {space,id:asset,version,sha256};
       }
       if(i.action==='get'||i.action==='feedback'){
@@ -218,7 +273,7 @@ export class KnowledgeInsights {
           ...(pin?{readOnly:true}:{links:await this.links(row.asset,spaces)})};
       }
       if(!current)missing();
-      if(scope.level!=='maintain')denied();
+      if(scope.level!=='maintain'||governed)denied();
       if(i.expectedRevision!==current.revision)stale();
       if(i.action==='withdraw'){
         await this.db.run('UPDATE knowledge_assets SET active=0 WHERE id=?',[i.id]);
@@ -229,6 +284,10 @@ export class KnowledgeInsights {
       const target=await this.db.get('SELECT space FROM knowledge_assets WHERE id=? AND active=1',[i.otherId]);
       if(!target||spaces.get(target.space)?.level!=='maintain')missing();
       if(chat&&space!==target.space)denied();
+      if(chat&&space.startsWith('role:')){
+        const other=await this.db.get('SELECT kind,revision FROM knowledge_assets WHERE id=?',[i.otherId]);
+        if(['rule','prompt'].includes(other.kind)||await this.requiresReview(space,i.otherId,other.revision))denied();
+      }
       const [a,b]=[i.id!,i.otherId].sort();
       if(i.action==='unlink')await this.db.run('DELETE FROM knowledge_links WHERE a=? AND b=?',[a,b]);
       else if(i.action==='link'){
@@ -240,6 +299,13 @@ export class KnowledgeInsights {
       }else bad('Unsupported knowledge action.');
       return {links:await this.links(i.id!,spaces)};
     });
+  }
+
+  private async requiresReview(space:string,id:string,version:number){
+    return !!(await this.db.get('SELECT 1 FROM knowledge_endorsements WHERE asset=?',[id]))||
+      (await this.db.get(`SELECT count(DISTINCT r.uid) n FROM knowledge_events e JOIN task_runs r ON r.id=e.run_id
+        WHERE e.asset=? AND e.space=? AND e.revision=? AND e.stage='used' AND e.source='role_report'
+        AND 'role:'||r.role_id=e.space`,[id,space,version])).n>=repeatThreshold;
   }
 
   private async links(id:string,spaces:Map<string,Grant>){

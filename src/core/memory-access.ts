@@ -14,6 +14,7 @@ export function memoryAccess(graph:GraphMemory, actor:MemoryActor, authority:Mem
     const assignments=authority?.assignmentIds?.slice();
     return Object.freeze({
         owner,
+        assignmentIds:()=>assignments?.slice(),
         offices:()=>graph.memoryOwners.offices(owner.kind==='agent'?owner.id:undefined,assignments),
         delegation:(roleId:string,write=false,revision?:number)=>graph.roleMemoryPermissions.authorize(owner,roleId,write,revision),
         delegatedContext:async(roleId:string,revision?:number)=>{await graph.roleMemoryPermissions.authorize(owner,roleId,false,revision);return graph.memoryOwners.ownerContext({kind:'agent',id:roleId});},

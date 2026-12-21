@@ -2,6 +2,7 @@ import {assembleConversationBrief,type ConversationOptions} from './conversation
 import {MembershipInsights} from './insights-membership.js';
 import {TaskInsights} from './insights-task.js';
 import {KnowledgeInsights} from './insights-knowledge.js';
+import {KnowledgeReview} from './knowledge-review.js';
 import {PerformanceInsights} from './insights-performance.js';
 import {ExperimentInsights} from './insights-experiments.js';
 import * as crypto from 'crypto';
@@ -29,7 +30,7 @@ import { RecallHistory } from './graph-recall-history.js';
 import { HUMAN_OWNED_NODE_SQL, bufferToVector, NODE_COLUMNS_NO_EMBEDDING, readMemberships, rowToEdge, rowToMembership, rowToNode, safeParse, storedDomain, type NodeRow } from './graph-records.js';
 import { GraphRetrieval } from './graph-retrieval.js';
 import { initializeGraphSchema } from './graph-schema.js';
-import { type AssociationBasis, type AssociationEvidence, type Dimension, type ExtractionCaptureContext, type ExtractionJob, type MemoryAssociation, type MemoryEdge, type MemoryEditPatch, type MemoryFinishInput, type MemoryLayer, type MemoryMembership, type MemoryNode, type MemoryQuery, type MemoryUseReportInput, type MemoryWriteHooks, type OrganizationJob, type OrganizationOperation, type OrganizationPlan, type RecallFeedbackInput, type RecallFeedbackSummary, type RecallResult, type RelatedMemory, type SaveOptions, type SavePreview, type SearchResult, type SearchResults, type WorkContext, type WorkTask, type WorkTaskStatus } from './graph-types.js';
+import { type AssociationBasis, type AssociationEvidence, type Dimension, type ExtractionCaptureContext, type ExtractionJob, type MemoryAssociation, type MemoryEdge, type MemoryEditPatch, type MemoryLayer, type MemoryMembership, type MemoryNode, type MemoryQuery, type MemoryUseReportInput, type MemoryWriteHooks, type OrganizationJob, type OrganizationOperation, type OrganizationPlan, type RecallFeedbackInput, type RecallFeedbackSummary, type RecallResult, type RelatedMemory, type SaveOptions, type SavePreview, type SearchResult, type SearchResults, type WorkContext, type WorkTask, type WorkTaskStatus } from './graph-types.js';
 import { GraphViews } from './graph-views.js';
 import { digest, GrowthStore, normalizeSources, sourceObservationContext, stableJSON, textField, type CheckpointInput, type SourceObservation, type SourceReference, type SynthesizeOperation } from './growth.js';
 import { invalidateSupportedReviews, markReviewed, reviewDependencies, reviewSeed, type ReviewMode } from './incremental-review.js';
@@ -148,6 +149,7 @@ export class GraphMemory {
   experiments!:ExperimentInsights;
   performanceInsights!:PerformanceInsights;
   knowledge!:KnowledgeInsights;
+  knowledgeReview!:KnowledgeReview;
   taskInsights!:TaskInsights;
   membershipInsights!:MembershipInsights;
   taskRegistry!:TaskRegistry;
@@ -405,11 +407,14 @@ export class GraphMemory {
     await this.experiments.init();
     this.performanceInsights=this.coordinator.service(new PerformanceInsights(this.db,this,work=>this.growthWrite(work),this.clock,work=>this.coordinator.transaction(this.db!,work,'read')),['init','run']);
     await this.performanceInsights.init();
-    this.knowledge=this.coordinator.service(new KnowledgeInsights(this.db,this,work=>this.growthWrite(work),this.clock),['init','run','observe']);
+    this.knowledge=this.coordinator.service(new KnowledgeInsights(this.db,this,work=>this.growthWrite(work),this.clock),['init','run','observe','brief']);
     await this.knowledge.init();
     this.curation=this.coordinator.service(new Curation(this.db,this,work=>this.growthWrite(work),this.clock),
       ['init','status','configure','assign','result','role','reviewSources']);
     await this.curation.init();
+    this.knowledgeReview=new KnowledgeReview(this.db,this,work=>this.growthWrite(work),
+      work=>this.coordinator.transaction(this.db!,work,'read'),this.clock);
+    await this.knowledgeReview.init();
     this.roles.cloneStatus=roleId=>this.roleClones.describe(roleId);
     this.roles.assertCloneUsable=roleId=>this.roleClones.assertUsable(roleId);
     this.roles.assertCloneReorganizable=roleId=>this.roleClones.assertReorganizable(roleId);
@@ -1602,6 +1607,16 @@ export class GraphMemory {
     return rows;
   }
 
+  /** Resolve both endpoints under the caller's read scope, without creating
+   * any memberships. The writer resolves them again inside its transaction. */
+  async officeAssociationTarget(a:string,b:string,context?:DomainReadContext){
+    const [first]=await this.associationEndpoints(a,'memberAId',context);
+    const [second]=await this.associationEndpoints(b,'memberBId',context);
+    if(first.kind!==second.kind||first.domainId!==second.domainId||first.kind!=='personal')return;
+    const row=await this.db!.get('SELECT office_id FROM memory_office_namespaces WHERE domain_id=?',[first.domainId]);
+    if(row)return {officeId:row.office_id as string,memoryA:first.memoryId,memoryB:second.memoryId};
+  }
+
   private async resolveAssociationPair(a: string, b: string, context?: DomainReadContext, authorizePair?: MemoryWriteHooks['authorizeAssociation']) {
     const left = await this.associationEndpoints(a, 'memberAId', context);
     const right = await this.associationEndpoints(b, 'memberBId', context);
@@ -1852,9 +1867,11 @@ export class GraphMemory {
       expectedUpdatedAt:options.expectedUpdatedAt,reason:options.reason,teamAuthorization:options.teamAuthorization,context:options.context},options.revisionId,authorize);
   }
 
-  async editMemory(nodeId: string, patch: MemoryEditPatch, authorize?:()=>Promise<void>) { return this.editMemoryImpl(nodeId,patch,undefined,authorize); }
+  async editMemory(nodeId: string, patch: MemoryEditPatch, authorize?:()=>Promise<void>, beforeCommit?:()=>Promise<void>) {
+    return this.editMemoryImpl(nodeId,patch,undefined,authorize,beforeCommit);
+  }
 
-  private async editMemoryImpl(nodeId:string,patch:MemoryEditPatch,restoreRevisionId?:string,authorize?:()=>Promise<void>) {
+  private async editMemoryImpl(nodeId:string,patch:MemoryEditPatch,restoreRevisionId?:string,authorize?:()=>Promise<void>,beforeCommit?:()=>Promise<void>) {
     await authorize?.();
     const editKey=patch.idempotencyKey ? 'edit:'+nodeId+':'+textField(patch.idempotencyKey,'idempotencyKey',256) : undefined;
     const editHash=editKey ? digest({nodeId,...patch,idempotencyKey:undefined}) : undefined;
@@ -1973,6 +1990,7 @@ export class GraphMemory {
         if(editKey)await this.db!.run('INSERT INTO memory_receipts(key,request_hash,payload) VALUES (?,?,?)',[editKey,editHash,stableJSON({updated:true,revisionId})]);
         if(restoreRevisionId)await this.db!.run('INSERT INTO memory_action_log(ts,action,node_id,reason) VALUES (?,?,?,?)',
           [after.updatedAt,'memory_edit_restored',nodeId,stableJSON({revisionId,restoresRevisionId:restoreRevisionId,reason:patch.reason})]);
+        await beforeCommit?.();
         await this.db!.exec('COMMIT');
         if (embedding) {
           this.vectorIndex.remove(nodeId);
@@ -3576,7 +3594,7 @@ export class GraphMemory {
   memoryDirectory(context:DomainReadContext={},limit=24) {return this.workflow().memoryDirectory(context,limit);}
   memoryHistory(nodeId:string,context:DomainReadContext={},before?:number,limit=30,includeContent=false) {return this.workflow().memoryHistory(nodeId,context,before,limit,includeContent);}
   eventRecall(query:MemoryQuery & {runId?:string;hostId?:string}) {return this.workflow().eventRecall(query);}
-  finishMemoryStage(input:MemoryFinishInput,execute?: (operation:MemoryFinishInput['operations'][number],operationKey:string)=>Promise<unknown>) {return this.workflow().finishMemoryStage(input,execute);}
+  finishMemoryStage(...args:Parameters<MemoryWorkflow['finishMemoryStage']>) {return this.workflow().finishMemoryStage(...args);}
   async taskBrief(task:string, options:Omit<MemoryQuery,'query'> & {query?:string;runId?:string;hostId?:string;sinceDimensionRevision?:number;includeDirectory?:boolean}={}) {
     textField(task,'task',1000);
     const {sinceDimensionRevision,...queryOptions}=options;

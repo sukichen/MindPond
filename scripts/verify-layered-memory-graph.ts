@@ -1,3 +1,4 @@
+import {approveKnowledge} from './helpers/knowledge-review.js';
 /** Exercise the public layered MCP, actual ripple scoring and writer-time ACLs. */
 import {toolJson} from './helpers/tool-json.js';
 import {approveRole,type ApprovedRole} from './helpers/role-fixture.js';
@@ -37,7 +38,10 @@ try {
   for(const name of ['memory_connections','memory_association_get','memory_association_upsert','memory_association_review','memory_association_delete'])assert(tools.some(t=>t.name===name),name);
   assert('related' in tools.find(t=>t.name==='memory_save')!.inputSchema.properties!);
   for(const t of tools)assert(!['domain','domains','roleId','ownerId','sessionId','spaceId'].some(k=>k in (t.inputSchema.properties??{})));
-  const save=(content:string,key:string,extra:any={},chat='worker')=>call('memory_save',{content,idempotencyKey:key,...extra},chat);
+  const save=async(content:string,key:string,extra:any={},chat='worker')=>{
+    const result=await call('memory_save',{content,idempotencyKey:key,...extra},chat);
+    return extra.officeId?approveKnowledge(graph,admin,result):result;
+  };
   const get=(nodeId:string,chat='worker')=>call('memory_get',{nodeId},chat);
   const connections=(nodeId:string,chat='worker')=>call('memory_connections',{nodeId},chat);
   const type=(await graph.getDimensionPolicy()).defaultDimension;
@@ -143,24 +147,26 @@ try {
   await denied('memory_delete',{nodeId:sharedLinked.id,reason:'Cannot indirectly remove locked topology'},'worker','scope_denied');
   await denied('memory_update',{nodeId:sharedLinked.id,dimensions:[otherType],expectedUpdatedAt:(await get(sharedLinked.id)).updatedAt,reason:'Cannot bypass lock through membership replacement'},'worker','scope_denied');
   assert.equal((await connections(shared.id)).connections[0].weight,0.7);
-  await call('memory_association_upsert',{memberAId:shared.memberships[0].id,memberBId:sharedLinked.memberships[0].id,weight:0.8,...basis},'human-chat');
+  await approveKnowledge(graph,admin,await call('memory_association_upsert',{memberAId:shared.memberships[0].id,memberBId:sharedLinked.memberships[0].id,weight:0.8,...basis},'human-chat'));
   const archivedA=await save('Archived office source','archived-a',{officeId:'room'});
   const archivedB=await save('Archived office companion','archived-b',{officeId:'room',related:[{memoryId:archivedA.id,score:0.7,...basis}]});
-  await call('memory_update',{nodeId:archivedB.id,dimensions:[otherType],expectedUpdatedAt:(await get(archivedB.id)).updatedAt,reason:'Human reclassified source'},'human-chat');
+  await approveKnowledge(graph,admin,await call('memory_update',{nodeId:archivedB.id,dimensions:[otherType],expectedUpdatedAt:(await get(archivedB.id)).updatedAt,reason:'Human reclassified source'},'human-chat'));
   assert.equal((await connections(archivedA.id)).total,0);
   const inactive=await denied('memory_action',action(archivedA.id,archivedB.memberships[0].id),'worker','not_found');
   assert.equal(inactive.error.field,'memberBId');
   assert.equal((await connections(archivedA.id)).total,0);
   await graph.memoryOwners.setPolicy(archivedA.id,true,0);
   await denied('memory_update',{nodeId:archivedB.id,dimensions:[type],expectedUpdatedAt:(await get(archivedB.id)).updatedAt,reason:'Cannot revive a locked neighbour through archived membership'},'worker','scope_denied');
-  await call('memory_update',{nodeId:sharedLinked.id,dimensions:[type],expectedUpdatedAt:(await get(sharedLinked.id)).updatedAt,reason:'Unchanged classification is allowed'});
+  await approveKnowledge(graph,admin,await call('memory_update',{nodeId:sharedLinked.id,dimensions:[type],expectedUpdatedAt:(await get(sharedLinked.id)).updatedAt,reason:'Unchanged classification is allowed'}));
   console.log('PASS public graph catalog, scored saves/ripple, anchors, evidence review, role isolation and human-locked topology');
 
   // Six-neighbour replacement must not delete a locked third endpoint.
   const hub=await save('Fixture office hub','hub',{officeId:'room'}),leaves:{id:string}[]=[];
   for(let i=0;i<6;i++)leaves.push(await save('Fixture office leaf '+i,'leaf-'+i,{officeId:'room',related:[{memoryId:hub.id,score:0.2+i*0.05,...basis}]}));
   await graph.memoryOwners.setPolicy(leaves[0].id,true,0);
-  await denied('memory_save',{content:'Eviction must roll back new node',officeId:'room',idempotencyKey:'eviction-locked',related:[{memoryId:hub.id,score:0.95,...basis}]},'worker','scope_denied');
+  const eviction=await call('memory_save',{content:'Eviction must roll back new node',officeId:'room',idempotencyKey:'eviction-locked',related:[{memoryId:hub.id,score:0.95,...basis}]});
+  await assert.rejects(approveKnowledge(graph,admin,eviction),/scope_denied/);
+  assert.equal((await graph.knowledgeReview.manage({action:'detail',id:eviction.reviewId},admin) as any).state,'pending');
   assert.equal((await connections(hub.id)).total,6);assert((await connections(hub.id)).connections.some((r:any)=>r.neighbor.id===leaves[0].id));
   assert(!(await graph.listNodes({operatorAll:true,limit:100})).nodes.some(n=>n.content==='Eviction must roll back new node'));
   const stronger=await save('Human approved stronger hub neighbour','stronger',{officeId:'room',related:[{memoryId:hub.id,score:0.95,...basis}]},'human-chat');
@@ -175,9 +181,10 @@ try {
     let enter!:()=>void,release!:()=>void;
     const entered=new Promise<void>(r=>enter=r),blocked=new Promise<void>(r=>release=r);
     graph.upsertAssociation=async(...args)=>{enter();await blocked;return originalUpsert.apply(graph,args);};
-    const pending=raw('memory_association_upsert',{memberAId:first.memberships[0].id,memberBId:second.memberships[0].id,weight:0.8,...basis});
+    const draft=await call('memory_association_upsert',{memberAId:first.memberships[0].id,memberBId:second.memberships[0].id,weight:0.8,...basis});
+    const pending=approveKnowledge(graph,admin,draft);
     try{await entered;await change();}finally{release();graph.upsertAssociation=originalUpsert;}
-    assert((await pending).isError,'Writer must recheck current lock and office membership');
+    await assert.rejects(pending,/scope_denied|stale_version/,'Writer must recheck current lock and office membership');
     assert.equal((await graph.listAssociations(first.id)).length,0);
   }
   await race(()=>graph.memoryOwners.setPolicy(second.id,true,0));

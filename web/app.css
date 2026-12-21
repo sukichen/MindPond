@@ -1,4 +1,29 @@
 /* Memory lists, recall and editing. Navigation and form primitives live in workspace.css. */
+#view-review,#view-review .panel,#reviewRows,#reviewHint,#reviewDetail{min-width:0;overflow-wrap:anywhere}
+#reviewDetail{scroll-margin-top:90px}
+#reviewScope{width:auto;max-width:min(100%,420px)}
+.review-modes{display:inline-flex;flex-wrap:wrap;gap:4px;background:var(--wash);padding:4px;border-radius:10px}
+.review-modes button{background:none;border:1px solid transparent;box-shadow:none;font-size:14px;min-height:34px;padding:5px 12px}
+.review-modes button[aria-pressed=true]{border-color:var(--line);color:var(--deep);background:var(--paper);box-shadow:var(--panel-shadow);font-weight:650}
+.review-start{display:flex;justify-content:center;margin:-22px 0 18px}
+.review-row,.review-source{display:flex;align-items:center;gap:16px;padding:15px 0;border-top:1px solid var(--line);flex-wrap:wrap}
+.review-source{align-items:flex-start;gap:12px}
+.review-source input{margin-top:4px;flex-shrink:0}
+.review-content{min-width:0;display:grid;gap:7px;flex:1 1 180px}
+#reviewHint>.review-content,#reviewDetail>.review-content{background:var(--wash);padding:14px 16px;border-radius:10px}
+#reviewHint>.between{margin:14px 0}
+.review-content>.row:empty,.review-content>.row>.row:empty{display:none}
+.review-content summary{color:var(--deep);cursor:pointer;font-weight:600}
+.review-content details .review-content{margin-top:10px}
+#view-review .review-plain{margin:6px 0;padding:12px 14px;background:var(--background);border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto;line-height:1.7;font:inherit;color:var(--ink)}
+.review-warning{padding:12px 14px;border:1px solid var(--notice);color:var(--notice);border-radius:8px}
+@container memory (max-width:540px){
+  .review-modes{width:100%}
+  .review-modes button{flex:1 1 auto;font-size:13px;padding-inline:5px}
+  #reviewScope{width:100%}
+  .review-row>.review-content{flex-basis:100%}
+  .review-row>.row{width:100%;justify-content:space-between}
+}
 #memoryWorkspace {padding:clamp(20px,2vw,32px) var(--inset) 32px;container:memory / inline-size}
 .view {max-width:1370px;margin:auto;display:grid;gap:var(--gap)}
 .view:not(#view-search){max-width:1280px}

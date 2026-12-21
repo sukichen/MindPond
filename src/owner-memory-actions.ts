@@ -14,6 +14,7 @@ import {organizationPlanSchema,organizationPageSchema,pageSizeSchema} from './co
 import {resolveOrganizationPlan} from './core/organization-references.js';
 import {organizationDirectory} from './core/organization-pages.js';
 import {organizationTask,ORGANIZATION_POLICY,ORGANIZATION_POLICY_VERSION} from './core/organization-policy.js';
+import {fieldObservation} from './core/knowledge-policy.js';
 import {retrievalStatus} from './core/retrieval-status.js';
 import {MEMORY_CAPABILITY_CONTRACT} from './core/memory-capability-contract.js';
 type Actor=Extract<MemoryOwner,{kind:'agent'|'user'}>;
@@ -26,9 +27,9 @@ interface Options {
   context:(o:Actor,officeId?:string)=>Promise<DomainReadContext|undefined>;
   get:(id:string,o:Actor)=>Promise<MemoryNode>;
   readWindow:(g:Guard)=>ReadWindow|undefined;
-  associationHooks:(o:Actor,g:Guard)=>MemoryWriteHooks;
+  associationHooks:(o:Actor,g:Guard,preview?:boolean)=>MemoryWriteHooks;
   authorizeIncidentAssociations:(id:string,o:Actor,g:Guard)=>Promise<void>;
-  assertWritable:(actor:Actor,target:MemoryOwner,nodeId?:string)=>Promise<void>;
+  assertWritable:(actor:Actor,target:MemoryOwner,nodeId?:string,preview?:boolean)=>Promise<void>;
   writeTarget:(o:Actor,officeId?:string)=>MemoryOwner;operatorAll:(o:Actor)=>boolean;stageHost:(o:Actor)=>string;
   write:any;related:z.ZodType;recallOptions:any;search:(a:any,o:Actor,guard:()=>Promise<void>)=>Promise<any>;instructions:string;
 }
@@ -122,26 +123,28 @@ export function registerOwnerMemoryActions(api:Options){
   action('memory_export','Export authorized complete Markdown records with versions and sources. Stable cursor; not a database backup.',{...scope,afterId:id.optional(),limit:page.limit,maxBytes:z.number().int().min(1024).max(2000000).optional(),includeEvents:z.boolean().optional()},async(a,o)=>graph.exportMemory(await context(o,a.officeId)??{}, {...a,operatorAll:api.operatorAll(o)&&!a.officeId}));
   action('memory_save_validate','Preview saving, anchors, possible duplicates and linkReview from recent task reads. No writes. Check originals before using a target in related[].',{...api.write,anchors:z.unknown().optional(),related:api.related,...scope,idempotencyKey:key.optional()},async(a,o,g)=>{
     const workingReads=api.readWindow(g)?.snapshot();
-    const target=api.writeTarget(o,a.officeId);await g();await api.assertWritable(o,target);
+    const target=api.writeTarget(o,a.officeId);await g();await api.assertWritable(o,target,undefined,true);
     const dimensions=a.dimensions??[(await graph.getDimensionPolicy()).defaultDimension];
     const {officeId,...input}=a;
-    const {domain,...preview}=await graph.validateMemorySave({...input,dimensions,domain:await graph.memoryOwners.domain(target,false),layeredAssociations:true,memberships:dimensions.map((memoryType:string)=>({spaceId:'memory',memoryType}))},{...associationHooks(o,g),workingReads});
+    const {domain,...preview}=await graph.validateMemorySave({...input,dimensions,domain:await graph.memoryOwners.domain(target,false),layeredAssociations:true,memberships:dimensions.map((memoryType:string)=>({spaceId:'memory',memoryType}))},{...associationHooks(o,g,true),workingReads});
     return {...preview,owner:target};
   });
   action('memory_improvement_list','Read pending correction/co-use suggestions in authorized knowledge; suggestions are not automatic edits.',{limit:page.limit},async(a,o)=>({signals:await graph.listImprovementSignals(await context(o),a.limit)}));
   action('memory_improvement_resolve','Record a reviewed/deferred/dismissed suggestion after checking its evidence. Does not edit knowledge.',{signalId:id,status:z.enum(['reviewed','deferred','dismissed']),reason},async(a,o,g)=>graph.resolveImprovementSignal({...a,context:await context(o)},g));
   const saveInput=z.object({...api.write,...scope,related:api.related}).strict();
   const updateInput=z.object({...api.write,content:api.write.content.optional(),expectedUpdatedAt:z.number().int(),reason}).strict();
-  action('memory_finish','Finish a milestone with at most 16 independent saves, versioned edits and use reports. Stable stageId/item IDs yield durable per-item receipts; partial success is explicit.',{
+  action('memory_finish','Batch up to 16 milestone saves, edits, use reports and scoped observations (kind observe with space and observation). Use stable stage and item IDs. Check each receipt. Pending reviews are unpublished.',{
     stageId:key,operations:z.array(z.discriminatedUnion('kind',[
       z.object({id:key,kind:z.literal('save'),input:saveInput}).strict(),
       z.object({id:key,kind:z.literal('update'),nodeId:id,input:updateInput}).strict(),
+      z.object({id:key,kind:z.literal('observe'),input:z.object({space:z.string().min(1).max(180),observation:fieldObservation}).strict()}).strict(),
       z.object({id:key,kind:z.literal('use_report'),input:z.object(memoryUseShape).strict()}).strict()
     ])).max(16)
   },async(a,o,g)=>{
     const hostId=api.stageHost(o),domain=await graph.memoryOwners.domain(api.writeTarget(o));
     return graph.finishMemoryStage({...a,hostId,runId:'layered',domains:[domain]},async(op,operationKey)=>{
       await g();const original=a.operations.find((r:any)=>r.id===op.id);
+      if(op.kind==='observe')return execute('memory_knowledge',{action:'observe',...op.input,key:operationKey},o,g);
       const name=op.kind==='save'?'memory_save':op.kind==='update'?'memory_update':'memory_use_report';
       // Invoke the same authorized handlers, even for a replay. Core writes
       // have durable idempotency and recheck current office/lock permissions.

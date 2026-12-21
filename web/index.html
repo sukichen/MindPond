@@ -4,15 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <link rel="stylesheet" href="./assets/workspace.css?v=production-0.2.0-workspace-2" />
-    <script src="./assets/workspace.js?v=production-0.2.0-workspace-3" defer></script>
+    <script src="./assets/workspace.js?v=production-0.2.0-workspace-4" defer></script>
     <script src="./assets/memory-activity.js?v=production-0.2.0-workspace-2" defer></script>
     <title>MindPond · 记忆工作台</title>
-    <link rel="stylesheet" href="./assets/app.css?v=production-0.2.0-workspace-3" />
+    <link rel="stylesheet" href="./assets/app.css?v=production-0.2.0-workspace-4" />
     <script src="./assets/marked.js" defer></script>
     <script src="./assets/ui.js?v=production-0.2.0-workspace-2" defer></script>
     <script src="./assets/memory-workspace.js?v=production-0.2.0-workspace-2" defer></script>
     <script src="./assets/memory-feedback.js?v=1" defer></script>
-    <script src="./assets/app.js?v=production-0.2.0-workspace-3" defer></script>
+    <script src="./assets/memory-review.js?v=1" defer></script>
+    <script src="./assets/app.js?v=production-0.2.0-workspace-4" defer></script>
   </head>
   <body class="mp-app" data-surface="memory">
     <aside class="mp-rail" id="workspaceNav" data-navigation></aside>
@@ -598,6 +599,7 @@
           <div class="row">
             <h2>辅助整理</h2>
             <button id="refreshCurator" class="smallbtn">刷新状态</button>
+            <button id="organizeToReview" class="text-btn">选择办公室、项目或角色资料</button>
           </div>
           <p class="muted">先领取一批记忆，再选择处理方式。角色和模型只提交方案，由你核对后写入。</p>
           <details>
@@ -682,6 +684,30 @@
             <div class="empty"><strong>待办和验收条件</strong><span>选择一个协作目标，在这里添加和跟进待办。</span></div>
           </div>
         </div>
+      </section>
+
+      <section id="view-review" class="view" hidden>
+        <div class="pagehead">
+          <div>
+            <h1>记忆审核</h1>
+            <p class="muted">先核对归属、来源和适用条件。办公室、项目和角色通用内容经你确认后发布。</p>
+          </div>
+          <button id="reviewRefresh" data-icon="refresh">刷新</button>
+        </div>
+        <section class="panel">
+          <div class="between">
+            <div class="review-modes" role="group" aria-label="审核视图">
+              <button id="reviewPending" aria-pressed="true">待审核</button>
+              <button id="reviewMaterials" aria-pressed="false">整理资料</button>
+              <button id="reviewHistory" aria-pressed="false">已处理</button>
+            </div>
+            <select id="reviewScope" aria-label="记忆归属"><option value="">全部范围</option></select>
+          </div>
+          <div id="reviewHint" aria-live="polite"></div>
+          <div id="reviewRows"></div>
+          <div id="reviewPager" class="row"></div>
+        </section>
+        <section class="panel" id="reviewDetail" tabindex="-1" hidden></section>
       </section>
 
       <section id="view-usage" class="view" hidden>

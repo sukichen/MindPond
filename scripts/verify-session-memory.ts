@@ -1,3 +1,4 @@
+import {approveKnowledge} from './helpers/knowledge-review.js';
 /** Actual HTTP/stdio identity transitions, office moves and activation management. Disposable data only. */
 import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
@@ -44,8 +45,8 @@ try{
  await room('room-a',0,[{id:'seat-a',roleId:approved.roleId,label:'Engineer',role:'member'}]);await room('room-b',0,[{id:'seat-b',roleId:peer.roleId,label:'Peer',role:'member'}]);
  const query='Where to find the current office procedure';
  const reminder=(room:string)=>({dimensions:['fact'],anchors:[{text:query,basis:'office '+room+' procedure',hint:'Use office '+room+' procedure',spaceId:'memory',memoryType:'fact'}]});
- const a=await ok(memory,'memory_save',{...reminder('A'),officeId:'room-a',content:'Shared keyword office A procedure',idempotencyKey:'a'});
- const b=await ok(memory,'memory_save',{...reminder('B'),officeId:'room-b',content:'Shared keyword office B procedure',idempotencyKey:'b'},'peer');
+ const a=await approveKnowledge(graph,admin,await ok(memory,'memory_save',{...reminder('A'),officeId:'room-a',content:'Shared keyword office A procedure',idempotencyKey:'a'}));
+ const b=await approveKnowledge(graph,admin,await ok(memory,'memory_save',{...reminder('B'),officeId:'room-b',content:'Shared keyword office B procedure',idempotencyKey:'b'},'peer'));
  assert(!(await call(memory,'memory_get',{nodeId:a.id})).r.isError);assert((await call(memory,'memory_get',{nodeId:b.id})).r.isError);
  const settings=await graph.reminders.page('pending',0);
  await graph.reminders.configure(settings.revision,{...settings.options,offices:true});
@@ -64,7 +65,7 @@ try{
  for(const c of [memory,stdio]){assert((await call(c,'memory_get',{nodeId:a.id})).r.isError,'office move removes old access immediately');assert.equal((await ok(c,'memory_get',{nodeId:b.id})).id,b.id);assert.equal((await ok(c,'memory_get',{nodeId:own.id})).id,own.id);}
  const directory=await ok(memory,'memory_directory',{limit:50});assert(directory.memories.some((m:any)=>m.id===b.id));assert(!directory.memories.some((m:any)=>[a.id,personal.id,peerMemory.id].includes(m.id)));
  for(const c of [memory,stdio]){for(const id of [personal.id,own.id,peerMemory.id,a.id,b.id])assert.equal((await ok(c,'memory_get',{nodeId:id},'human-chat')).id,id);const all=await ok(c,'memory_directory',{limit:50},'human-chat');assert([own.id,peerMemory.id,a.id,b.id].every(id=>all.memories.some((m:any)=>m.id===id)));const found=await ok(c,'memory_search',{query:'Shared keyword',limit:30},'human-chat');assert([own.id,peerMemory.id,a.id,b.id].every(id=>found.results.some((m:any)=>m.id===id)));}
- await graph.memoryOwners.setPolicy(b.id,true,0);const detail=await ok(memory,'memory_get',{nodeId:b.id},'human-chat');await ok(memory,'memory_update',{nodeId:b.id,expectedUpdatedAt:detail.updatedAt,content:'Shared keyword human corrected office B',reason:'Human management'},'human-chat');assert((await call(memory,'memory_update',{nodeId:b.id,expectedUpdatedAt:detail.updatedAt,content:'Disallowed',reason:'Role cannot edit lock'})).r.isError);
+ await graph.memoryOwners.setPolicy(b.id,true,0);const detail=await ok(memory,'memory_get',{nodeId:b.id},'human-chat');await approveKnowledge(graph,admin,await ok(memory,'memory_update',{nodeId:b.id,expectedUpdatedAt:detail.updatedAt,content:'Shared keyword human corrected office B',reason:'Human management'},'human-chat'));assert((await call(memory,'memory_update',{nodeId:b.id,expectedUpdatedAt:detail.updatedAt,content:'Disallowed',reason:'Role cannot edit lock'})).r.isError);
  // The actual native IDs must be available to humans and the calling chat.
  const sync=await ok(office,'role_sync',{},'ses_open_code_123','opencode');assert.equal(sync.activation.chat.id,'ses_open_code_123');assert.equal(sync.pondId,(await ok(memory,'memory_identity')).pondId);
  let registry=await graph.roles.registry(admin);const request=registry.connections.find(r=>r.id===sync.activation.id);assert(request);assert.equal(request.native_chat_id,'ses_open_code_123');assert.equal(request.chat_source,'opencode');assert.equal(registry.roles.find(r=>r.id===approved.roleId)?.connection?.chat?.id,'chat-a');

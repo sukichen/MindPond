@@ -16,7 +16,8 @@ const eligible = `SELECT r.id roleId,r.name,b.id binding,b.epoch,a.host,c.native
   FROM character_roles r JOIN role_bindings b ON b.role_id=r.id AND b.state='active' AND b.principal=r.principal
   JOIN office_agents a ON a.id=b.connector_id AND a.state='active' AND a.principal=b.principal
   JOIN role_chat_sessions c ON c.runtime_id=b.runtime_id AND c.connector_id=b.connector_id AND c.principal=b.principal
-  WHERE r.state='active' AND NOT EXISTS(SELECT 1 FROM role_clones WHERE role_id=r.id)
+  WHERE r.state='active' AND c.source IN ('opencode','codex')
+  AND NOT EXISTS(SELECT 1 FROM role_clones WHERE role_id=r.id)
   AND NOT EXISTS(SELECT 1 FROM office_account_access WHERE principal=b.principal AND access='collaborator')`;
 const knowledge = `FROM nodes n WHERE n.domain_kind='personal' AND n.superseded_by IS NULL AND n.layer!='L0'
   AND n.dimension!='event' AND EXISTS(SELECT 1 FROM memory_memberships m WHERE m.memory_id=n.id AND m.active=1)`;

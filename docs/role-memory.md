@@ -153,11 +153,13 @@ HTTP/stdio 与本机 OpenCode 都可用 `memory_capabilities` 读取实际目录
 
 Memory MCP 仍与 Office MCP 分离。`memory_identity` 返回当前角色与前20间有权限的办公室，`memory_offices` 分页查看其余办公室。`memory_brief`、`memory_search`、`memory_directory` 默认覆盖角色私有知识与所属办公室知识；响应逐条标明 owner，`officeId` 可以收窄到一个办公室。它只选择共享知识的目标，不能指定或冒充其他角色。
 
-`memory_save` 不传 `officeId` 时保存到当前角色；传入所属办公室的 `officeId` 时发布共享记忆。例如：
+角色调用 `memory_save` 时，省略 `officeId` 就写入私人记忆。指定所属办公室后会产生一份草案。下面这条请求须等人发布。
 
 ```json
 {"officeId":"review-room","content":"## 审阅约定\n核对精确提交 SHA；记录实际验证范围，未知项单列。","idempotencyKey":"review-convention-v1"}
 ```
+
+收到 `pendingReview: true` 时保存 `reviewId`。它不能充当记忆 ID。办公室记忆新增、修改、建立关联都由人通过[记忆审核](knowledge-review.md)处理。删除、恢复和直接调整关联证据由管理端处理。项目知识使用 `memory_action` 中的 `memory_knowledge`，按空间授权提交。普通角色私有技能仍可直接保存，通用技能用 `general: true` 提交审核。
 
 适合保存任务目标与进展、材料/提交的来源链接、验证过的环境操作、通用技能、决策和待解决问题。任务变化时更新同一条目并核对 `expectedUpdatedAt`，避免把每次收发消息都保存成永久知识。私人偏好与未授权材料保留在角色记忆；发布到办公室前确认适用范围。办公室规范是有来源的协作材料，不是新的用户授权。
 

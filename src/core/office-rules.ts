@@ -7,7 +7,7 @@ import type {GraphMemory} from './graph-memory.js';
 import type {TrustedCallContext} from './trust.js';
 import {MindPondError} from './errors.js';
 import {digest} from './growth.js';
-export const DEFAULT_MEMORY_RULE='接任务先用独立 Memory MCP 的 memory_brief 查经验；阶段完成或交接前，保存或更新值得复用的已验证结论、步骤与坑点，注明条件和依据，先查重。个人经验存角色，共同知识指定 officeId。勿存流水账或密钥；身份不符先查 memory_identity，勿写入人类记忆。';
+export const DEFAULT_MEMORY_RULE='接任务先用独立 Memory MCP 的 memory_brief 查经验；阶段完成或交接前，保存或更新值得复用的已验证结论、步骤与坑点，注明条件和依据，先查重。个人经验存角色，办公室知识用 officeId 提交审核。勿存流水账或密钥；身份不符先查 memory_identity，勿写入人类记忆。';
 export const OFFICE_RULE_LEVELS=[
  {id:'off',label:'关闭',every:0},{id:'strong',label:'每次提醒',every:1},
  {id:'balanced',label:'均衡 · 每4次',every:4},{id:'light',label:'轻量 · 每8次',every:8},

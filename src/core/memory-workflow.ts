@@ -2,9 +2,17 @@
  * canonical graph store; workflow retries never bypass its ownership checks. */
 import type { Database } from 'sqlite';
 import type { GraphMemory, MemoryQuery, MemoryFinishInput } from './graph-memory.js';
+import type {fieldObservation} from './knowledge-policy.js';
 import { OPEN_SESSION_SQL, READABLE_DOMAIN_SQL, resolveReadDomains, sameDomain, normalizeDomain, type DomainReadContext } from './domain.js';
 import { digest, stableJSON } from './growth.js';
 import { MindPondError, toStructuredError } from './errors.js';
+
+// A scoped observation is only available through the authenticated role
+// adapter. The standalone SDK and host contract retain MemoryFinishInput.
+type StageItem=MemoryFinishInput['operations'][number]|
+  {id:string,kind:'observe',input:{space:string,observation:ReturnType<typeof fieldObservation.parse>}};
+type Stage=Omit<MemoryFinishInput,'operations'>&{operations:StageItem[]};
+
 export class MemoryWorkflow {
   constructor(private graph:GraphMemory,private db:Database,private withWriteLock:<T>(work:()=>Promise<T>)=>Promise<T>) {}
   /** Small navigable directory; no arbitrary full bodies enter resident context. */
@@ -80,7 +88,7 @@ export class MemoryWorkflow {
 
   /** Per-item idempotency permits crash-safe partial completion. Not one giant
    * transaction: expensive embeddings and one invalid item never erase successes. */
-  async finishMemoryStage(input: MemoryFinishInput,execute?:(operation:MemoryFinishInput['operations'][number],operationKey:string)=>Promise<unknown>) {
+  async finishMemoryStage(input: Stage,execute?:(operation:StageItem,operationKey:string)=>Promise<unknown>) {
     const context={sessionId:input.sessionId,domains:input.domains};
     const domains=resolveReadDomains(context);
     const key='finish:'+digest({hostId:input.hostId,runId:input.runId,stageId:input.stageId,domains,sessionId:input.sessionId});
@@ -121,6 +129,8 @@ export class MemoryWorkflow {
           if(!node)throw new MindPondError('scope_denied','Updated memory unavailable in current scope');
           await this.graph.assertMemoryWriteDomain(node.domain,context,operation.input.teamAuthorization,'edit');
           receipt=cached?JSON.parse(cached.payload):await this.graph.editMemory(operation.nodeId,{...operation.input,context,idempotencyKey:operationKey});
+        } else if(operation.kind==='observe'){
+          throw new MindPondError('scope_denied','Observations require a bound Memory role.');
         } else {
           // Read-check observations even when an old recall receipt exists.
           for(const observation of operation.input.observations)

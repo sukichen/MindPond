@@ -1,3 +1,4 @@
+import {approveKnowledge} from './helpers/knowledge-review.js';
 import {toolJson} from './helpers/tool-json.js';
 import {approveRole,type ApprovedRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
@@ -34,7 +35,7 @@ try{
  await graph.roles.configureOffice({id:'allowed',title:'Allowed office',state:'active',expectedRevision:0,seats:[{id:'seat-a',roleId:roles[0].roleId,label:'Worker',role:'member'},{id:'seat-peer',roleId:roles[1].roleId,label:'Peer',role:'member'}]},admin);
  await seedHistoricalOffice(graph,{id:'restricted',title:'Restricted office',state:'active',expectedRevision:0,seats:[{id:'seat-b',roleId:roles[0].roleId,label:'Worker',role:'member'},{id:'seat-b-peer',roleId:roles[1].roleId,label:'Peer',role:'member'}]},admin);
  const own=await call(memory.client,'memory_save',{content:'Private reusable synthetic technique',idempotencyKey:'own'});
- const hidden=await call(memory.client,'memory_save',{officeId:'restricted',content:'Restricted office synthetic sentinel',idempotencyKey:'hidden'});
+ const hidden=await approveKnowledge(graph,admin,await call(memory.client,'memory_save',{officeId:'restricted',content:'Restricted office synthetic sentinel',idempotencyKey:'hidden'}));
  await call(office.client,'office_record',{officeId:'allowed',kind:'learning',title:'Synthetic source reference',memoryId:hidden.id,outcome:'used',evidence:'Synthetic unrestricted verification',key:'learning'});
  await call(memory.client,'memory_action',{tool:'memory_continuity_task',arguments:{officeId:'restricted',key:'task',reason:'Synthetic progress',task:{id:'hidden-task',expectedRevision:0,title:'Restricted task',status:'doing',progress:'Synthetic progress',nextSteps:[],blockers:[],sources:[]}}});
  {

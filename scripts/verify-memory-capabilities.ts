@@ -1,3 +1,4 @@
+import {approveKnowledge} from './helpers/knowledge-review.js';
 /** Actual HTTP Memory calls, complete capability accounting and runtime
  * semantics. A healthy library-only test is not a usable agent interface. */
 import {toolJson} from './helpers/tool-json.js';
@@ -74,7 +75,7 @@ try{
  const a=await save('Capability source A: verified fixture environment procedure','a',{sourceRefs:[source]});
  const b=await save('Capability source B: complementary verified fixture command','b',{sourceRefs:[source]});
  const foreign=await save('Private other role source with identical URI','other',{sourceRefs:[source]},'other');
- const shared=await save('Shared fixture office rule','shared',{officeId:'room',sourceRefs:[source]});
+ const shared=await approveKnowledge(graph,admin,await save('Shared fixture office rule','shared',{officeId:'room',sourceRefs:[source]}));
  const before=await graph.listNodes({operatorAll:true});
  const preview=await action('memory_save_validate',{content:'Independent useful preview',related:[{memoryId:a.id,score:0.8,reason:'Verified workflow',context:'Fixture environment only'}]});
  assert(preview.valid);assert.equal((await graph.listNodes({operatorAll:true})).total,before.total);
@@ -172,7 +173,15 @@ try{
  await failAction('memory_finish',{stageId:'spoof',operations:[{id:'save',kind:'save',input:{content:'Must not write',domain:{kind:'personal',id:'default'}}}]},'invalid_input');
  await graph.memoryOwners.setPolicy(shared.id,false,locked.revision);
  const officeStage={stageId:'office-milestone',operations:[{id:'save',kind:'save',input:{content:'Shared stage knowledge',officeId:'room'}}]};
- assert.equal((await action('memory_finish',officeStage)).status,'completed');
+ const officeReceipt=await action('memory_finish',officeStage);
+ assert.equal(officeReceipt.status,'completed');
+ assert(officeReceipt.receipts[0].receipt.pendingReview);
+ const observations={stageId:'office-note',operations:[{kind:'observe',id:'how',input:{space:'office:room',
+   observation:{topic:'tool',title:'Schedule',condition:'This test room',detail:'List slots before booking.'}}}]};
+ const observed=await action('memory_finish',observations);
+ assert.equal(observed.receipts[0].receipt.published,false);
+ assert.deepEqual((await action('memory_finish',observations)).receipts,observed.receipts);
+ assert.equal((await action('memory_knowledge',{action:'list',space:'office:room',query:'Schedule'})).assets.length,0);
  console.log('PASS milestone partial receipts, exact replay/CAS, changed-payload rejection and nested identity-selector rejection');
 
  const scopeIds=[a.memberships[0].id,b.memberships[0].id];
@@ -224,6 +233,7 @@ try{
  // Revocation affects progressive actions and receipt replay on the SAME MCP.
  await graph.roles.configureOffice({id:'room',title:'Fixture room',state:'active',expectedRevision:1,seats:[seats[1]]},admin);
  await failAction('memory_source_get',{nodeId:shared.id,uri:source.uri,context:source.context},'scope_denied');
+ assert.equal((await action('memory_finish',observations)).receipts[0].status,'failed');
  const replay=await action('memory_finish',officeStage);assert.equal(replay.status,'partial');assert.equal(replay.receipts[0].status,'failed');
  assert.equal((await graph.getNodeById(finish.receipts[0].receipt.id))!.content,'Durable milestone knowledge');
  const datedSource={...source,observedAt:'2024-01-02',effectiveFrom:'2024-02-01',effectiveUntil:'2024-03-01',lastVerifiedAt:'2024-02-06'};

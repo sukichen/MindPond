@@ -1,6 +1,6 @@
 /* Human-only knowledge panel. Use text nodes even for material from a trusted role. */
 window.MindPondKnowledge=(()=>{
-  const kinds={hint:'短提示',skill:'技能',memory:'记忆',native:'原生记忆',script:'脚本',prompt:'提示词',rule:'守则',case:'样例'};
+  const kinds={hint:'短提示',skill:'技能',knowledge:'原理与知识',memory:'记忆',native:'原生记忆',script:'脚本',prompt:'提示词',rule:'守则',case:'样例'};
   const scopes={role:'角色',office:'办公室',project:'项目',shared:'共享'};
   const stages={presented:'已展示',selected:'候选提示',delivered:'宿主报告送达',expanded:'展开',used:'报告采用',rejected:'报告拒绝',
     recalled:'已召回',unassessed:'未评价',verified:'用户核对'};
@@ -82,7 +82,9 @@ window.MindPondKnowledge=(()=>{
       const add=node('details');add.append(node('summary','新建共享空间'),row(create,button('创建空间',async v=>{
         const created=await call('create',{title:create.value.trim()});if(v())await load(v,created.space);
       })));
-      controls.replaceChildren(row(spaces,button('刷新',v=>load(v,spaces.value))),add);
+      const review=node('a','记忆审核');
+      review.href=window.MindPondWorkspace?.routes.get('review')?.href||'./#review';
+      controls.replaceChildren(row(spaces,button('刷新',v=>load(v,spaces.value)),review),add);
       if(state.clones.length){
         const clones=select('派遣分身',state.clones.map(c=>[c.roleId,c.name+(c.returnedAt?' · 待整理':'')]));
         const panel=node('details');panel.append(node('summary','分身授权与归还核对'),row(clones,button('预览并核对',v=>preview(v,clones.value))));
@@ -94,7 +96,7 @@ window.MindPondKnowledge=(()=>{
       const kind=select('类型',Object.entries(kinds).filter(([key])=>!['script','native','hint'].includes(key)&&
         (key!=='memory'||/^(shared|project):/.test(space))));
       if(origin){kind.value=origin.kind;kind.disabled=true;}
-      const title=field('标题',origin?.title),body=field('正文 · 技能请使用 Markdown',origin?.body,true);
+      const title=field('标题',origin?.title),body=field('正文 · 技能写步骤和验证方法，知识写原理和依赖',origin?.body,true);
       main.replaceChildren(card(row(kind,title),body,node('small','授权范围内的所有成员可查看。只发布获准共享的内容，附上可公开的来源。'),
         row(button('确认发布',async v=>{
           const item=await call('save',{space,id:origin?.id,kind:kind.value,title:title.value,body:body.value,expectedRevision:origin?.version??0});

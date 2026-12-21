@@ -1,3 +1,4 @@
+import {approveKnowledge} from './helpers/knowledge-review.js';
 import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import {seedHistoricalOffice} from './seed-historical-office.js';
@@ -37,8 +38,8 @@ try{
  const own=await call(memory,'memory_save',{content:'Private worker technique',idempotencyKey:'own'});
  const peer=await call(memory,'memory_save',{content:'Peer private sentinel',idempotencyKey:'peer'},'peer');
  const human=await call(memory,'memory_save',{content:'Human private sentinel',idempotencyKey:'human'},'unbound');
- const sharedA=await call(memory,'memory_save',{officeId:'a',content:'Office A rule',idempotencyKey:'a'});
- const sharedB=await call(memory,'memory_save',{officeId:'b',content:'Office B task',idempotencyKey:'b'});
+ const sharedA=await approveKnowledge(graph,admin,await call(memory,'memory_save',{officeId:'a',content:'Office A rule',idempotencyKey:'a'}));
+ const sharedB=await approveKnowledge(graph,admin,await call(memory,'memory_save',{officeId:'b',content:'Office B task',idempotencyKey:'b'}));
  await graph.memoryOwners.setPolicy(sharedA.id,true,0);
  const knowledge=async(chat='worker')=>{
   const identity=await call(memory,'memory_identity',{},chat);assert.equal(identity.owner.id,roles[0].roleId);assert.deepEqual(identity.offices.map((o:any)=>o.id),['a','b']);
@@ -56,14 +57,14 @@ try{
  await call(office,'office_discussion',{action:'join',id:roomA.room.id},'peer');
  await knowledge();
  const locked=await call(memory,'memory_get',{nodeId:sharedA.id});await deny(memory,'memory_update',{nodeId:sharedA.id,expectedUpdatedAt:locked.updatedAt,content:'Must preserve human rule',reason:'Forbidden change'});
- const b=await call(memory,'memory_get',{nodeId:sharedB.id});await call(memory,'memory_update',{nodeId:sharedB.id,expectedUpdatedAt:b.updatedAt,content:'Office B verified progress',reason:'Already authorized member knowledge'});
+ const b=await call(memory,'memory_get',{nodeId:sharedB.id});await approveKnowledge(graph,admin,await call(memory,'memory_update',{nodeId:sharedB.id,expectedUpdatedAt:b.updatedAt,content:'Office B verified progress',reason:'Already authorized member knowledge'}));
  await deny(office,'office_receive',{action:'take',key:'meeting-take'});
  await call(office,'office_message',{action:'finish',messageId:prior.messageId,result:'Verified before entering discussion; explicitly finished now',key:'prior-finish'});
  assert.equal((await call(office,'office_message',{action:'get',messageId:mail.messageId})).message.state,'pending');
  const feedback=await call(office,'office_receive',{action:'list',state:'pending'},'peer');assert(feedback.messages.some((r:any)=>r.kind==='completion'&&r.replyTo===prior.messageId));
  assert.equal((await call(office,'office_message',{action:'get',messageId:prior.messageId})).message.state,'archived');
  await call(office,'office_discussion',{action:'post',id:roomA.room.id,body:'Selected conclusion only',key:'a-post'});
- const selected=await call(memory,'memory_save',{officeId:'a',content:'Verified reusable conclusion independent of the room',idempotencyKey:'conclusion'});
+ const selected=await approveKnowledge(graph,admin,await call(memory,'memory_save',{officeId:'a',content:'Verified reusable conclusion independent of the room',idempotencyKey:'conclusion'}));
  await call(office,'office_discussion',{action:'export',id:roomA.room.id,memoryId:selected.id});
  await call(office,'office_discussion',{action:'leave',summary:'Regression summary: checked the current state; no additional notification.',key:randomUUID(),id:roomA.room.id});
  const left=await call(office,'office_discussion',{action:'get',id:roomA.room.id});assert.equal(left.invitation,'left');assert.deepEqual(left.posts,[]);

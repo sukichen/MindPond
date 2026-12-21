@@ -418,6 +418,12 @@ app.post('/api/memory/search', async (req, res) => {
 });
 
 // Human ratings, case history and exportable counts never enter the host API.
+app.post('/api/memory/knowledge-review', async (req,res)=>{
+  if(!requireMemoryManager(req,res))return;
+  try {ok(res,await graphMemory.knowledgeReview.manage(req.body,humanOperator));}
+  catch(err){failErr(res,err);}
+});
+
 app.post('/api/memory/usage', async (req,res)=>{
   if(!requireMemoryManager(req,res))return;
   try {ok(res,await graphMemory.manageUsage(req.body,humanOperator));}

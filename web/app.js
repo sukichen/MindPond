@@ -101,7 +101,7 @@ function memoryConnectionStatus(connected,message){
   $('memoryConnectionSettings').hidden=!connected;
   const holder=$(connected?'memoryConnectionSettings':'memoryAccess');
   if(!holder.contains($('memorySignIn')))holder.append($('memorySignIn'));
-  if(!connected){memoryUI.disconnect();usageUI.clear();}
+  if(!connected){memoryUI.disconnect();usageUI.clear();reviewUI.clear();}
   $('searchSubmit').disabled=!connected;
   $('roleMemoryConfig').disabled=!connected;
   if(!connected){
@@ -205,6 +205,7 @@ async function show(view, push=true) {
   if (view === 'work') await loadWorkContexts();
   if (view === 'log') await loadLog();
   if (view === 'usage') await usageUI.load();
+  if (view === 'review') await reviewUI.load();
   if (view === 'organize') {await refreshMemoryOwners();await refreshOrganizationScopes();await loadOrganizationRequests();await refreshCurator();}
 }
 const relationLabels = {
@@ -1127,7 +1128,7 @@ $('libraryOwner').onchange = $('libraryDimension').onchange = $('libraryType').o
 };
 async function connectMemory(initial=false){
   const issue=$('memoryAuthIssue');
-  usageUI.clear();
+  usageUI.clear();reviewUI.clear();
   issue.hidden=true;
   memoryKeys={apiKey:$('apiKey').value,operatorKey:$('operatorKey').value};
   $('apiKey').readOnly=$('operatorKey').readOnly=true;
@@ -1143,6 +1144,7 @@ async function connectMemory(initial=false){
     $('apiKey').readOnly=$('operatorKey').readOnly=false;
   }
   if(state.view!=='usage')void usageUI.attention();
+  if(state.view!=='review')void reviewUI.attention();
   if(state.view!=='search')await show(state.view,false);
   if(!initial)notice('已连接 MindPond');
 }
@@ -1310,6 +1312,8 @@ on('deleteMemory', async () => {
   if (state.view === 'library') await loadLibrary();
   if (state.view === 'search' && state.search) $('searchOwner').onchange();
 });
+const reviewUI=window.MindPondReview({$,api,run,show,empty,text,button,state,notice,when,
+  confirm:(message,options)=>memoryUI.confirm(message,options)});
 const usageUI=window.MindPondFeedback({$,api,run,show,openMemory,empty,text,button,state,notice,when,
   confirm:(message,options)=>memoryUI.confirm(message,options)});
 const memoryUI=window.MindPondMemoryWorkspace({
