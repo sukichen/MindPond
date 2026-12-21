@@ -20,6 +20,7 @@
     officeAgents: '<path d="M8 4v5m8-5v5M5 9h14v2a7 7 0 0 1-14 0Zm7 9v4"/>',
     officeSetup: '<path d="M3 6h4m6 0h8M3 12h10m6 0h2M3 18h4m6 0h8"/><circle cx="10" cy="6" r="2.4"/><circle cx="16" cy="12" r="2.4"/><circle cx="10" cy="18" r="2.4"/>',
     officeOperations: '<path d="M2 12h5l3-9 4 18 3-9h5"/>',
+    usage: '<path d="M8 19H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-5l-5 3ZM8 11l3 3 5-6"/>',
     log: '<path d="M3.5 10A9 9 0 1 1 5 17M3 4v6h6m3-3v6l3 2"/>',
     guide: '<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4 3c-1 .4-1 1-1 2m0 3h.02"/>',
     menu: '<path d="M3 6h18M3 12h18M3 18h18"/>',
@@ -73,7 +74,7 @@
     }
   },true);
   const groups = [
-    ['记忆空间', [['search','搜索记忆'],['library','记忆库'],['graph','记忆图谱'],['organize','整理记忆'],['auto','自动记忆'],['dimensions','维度与提示词']]],
+    ['记忆空间', [['search','搜索记忆'],['library','记忆库'],['graph','记忆图谱'],['organize','整理记忆'],['auto','自动记忆'],['usage','使用反馈'],['dimensions','维度与提示词']]],
     ['协作空间', [['officeRooms','办公室'],['officeCharacters','角色与申请'],['officeProjects','协作项目'],['officeInsights','效能中心'],['work','协作上下文']]],
     ['管理', [['officeAgents','宿主连接'],['officeSetup','连接设置'],['officeOperations','运行状态'],['log','操作日志']]],
     ['帮助', [['guide','使用说明']]]

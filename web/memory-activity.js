@@ -65,6 +65,8 @@
     ['memory_preview', '返回记忆片段'],
     ['memory_read', '返回记忆正文'],
     ['memory_recalled', '检索完成'],
+    ['memory_improvement_resolved', '复核改进建议'],
+    ['memory_use_reported', '提交使用报告'],
     ['memory_sources_updated', '更新来源引用'],
     ['node_created', '写入记忆'],
     ['node_deleted', '删除记忆'],

@@ -5,6 +5,7 @@ import { MindPondError } from './errors.js';
 import { readMemberships, storedDomain, type NodeRow } from './graph-records.js';
 import type { GraphMemory } from './graph-memory.js';
 import { type MemoryNode, type MemoryQuery, type MemoryUseReportInput, type RecallDisposition, type RecallFeedbackInput, type RecallFeedbackSummary, type SearchResult } from './graph-types.js';
+import { stampRecall, type RecallChannel } from './usage-receipt.js';
 import { digest, normalizeSources, stableJSON, textField, type SourceReference } from './growth.js';
 
 
@@ -20,7 +21,7 @@ interface RecallSource extends Pick<GraphMemory,'logAction'> {
 export class RecallHistory {
   constructor(private readonly db: Database, private readonly source: RecallSource) {}
 
-  async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];offsets?:(number|undefined)[];representation?:string;content?:unknown}>) {
+  async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];offsets?:(number|undefined)[];representation?:string;content?:unknown}>,channel:RecallChannel='api') {
     const recallId = crypto.randomUUID();
     const resultIds = results.map((result,i) => {
       const row=presented?.[i];
@@ -49,6 +50,7 @@ export class RecallHistory {
         'INSERT INTO memory_recalls(id,run_id,host_id,query_hash,result_ids,created_at) VALUES (?,?,?,?,?,?)',
         [recallId, query.runId ?? null, query.hostId ?? null, queryHash, stableJSON(resultIds), Date.now()]
       );
+      await stampRecall(this.db, recallId, query, channel, results.some(result=>result.depth>0));
       await this.source.logAction({ action: 'memory_recalled', reason: stableJSON({ recallId, runId: query.runId ?? null, resultCount: resultIds.length }) });
       // Log only delivered records, after the context budget has been applied.
       // The action log records ids and ranking metadata, never a second copy of
@@ -78,10 +80,13 @@ export class RecallHistory {
     if (!recall) throw new MindPondError(context?'scope_denied':'not_found', 'Recall unavailable in current scope');
     if (recall.run_id !== (input.runId ?? null)) throw new MindPondError('scope_denied', 'Recall run identity mismatch', {field:'runId',nextAction:'Use the runId recorded by the original recall.'});
     if (recall.host_id !== (input.hostId ?? null)) throw new MindPondError('scope_denied', 'Recall host identity mismatch', {field:'hostId',nextAction:'Use the hostId recorded by the original recall.'});
-    const rows = await this.db.all<FeedbackRow[]>(`SELECT json_extract(r.value,'$.id') AS id,
-      n.id AS present,n.domain_kind,n.domain_id,n.session_id,n.superseded_by,f.disposition,f.reason
-      FROM json_each(?) r LEFT JOIN nodes n ON n.id=json_extract(r.value,'$.id')
-      LEFT JOIN memory_recall_feedback f ON f.recall_id=? AND f.memory_id=json_extract(r.value,'$.id')`,
+    // Older receipts carry bare IDs. Keep the same scope and replay checks
+    // for both formats without inventing a delivered version or path.
+    const rows = await this.db.all<FeedbackRow[]>(`WITH targets AS (
+      SELECT CASE type WHEN 'object' THEN value->>'id' WHEN 'text' THEN value END id FROM json_each(?)
+    ) SELECT r.id,n.id AS present,n.domain_kind,n.domain_id,n.session_id,n.superseded_by,f.disposition,f.reason
+      FROM targets r LEFT JOIN nodes n ON n.id=r.id
+      LEFT JOIN memory_recall_feedback f ON f.recall_id=? AND f.memory_id=r.id`,
       [recall.result_ids, input.recallId]);
     if (context) {
       const checked = new Set<string>();

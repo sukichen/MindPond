@@ -212,6 +212,11 @@ try{
   assert.equal(await phone.el('#memoryContent').inputValue(),title+'\n'+note);
   await phone.click('[data-close=memoryDialog]');await phone.hidden('#memoryDialog');
   console.log('PASS owner selection, long text, draft cancellation, permission and content conflicts');
+  const usage=new URL('api/memory/usage',base);
+  const headers={'content-type':'application/json','x-api-key':apiKey};
+  const overview=JSON.stringify({action:'overview'});
+  assert.equal((await fetch(usage,{method:'POST',headers,body:overview})).status,403);
+  assert.equal((await fetch(usage,{method:'POST',headers:{...headers,'x-operator-key':operatorKey,origin:'https://example.invalid'},body:overview})).status,403);
   for(const client of [desktop,phone]){
     const {page,el,visible,click,hidden,fit,jump}=client;
     await jump('search');await visible('.recent-entry');
@@ -234,12 +239,69 @@ try{
     await visible('.dimension-row');
     assert.equal(await el('.dimension-row b').textContent(),'1');
     await el('#query').fill('蓝莓计划');await el('#query').press('Enter');
-    await visible('#searchResults .card');await click('#resetSearch');
+    await visible('#searchResults .card');await click('#searchFeedback button');
+    const localNote='private note '+randomUUID()+' <img src="x">';
+    await visible('#usageVerdict');
+    await el('#usageVerdict').selectOption('incomplete');
+    await el('#usageDetail textarea').fill(localNote);
+    await click('#usageDetail .primary');
+    await visible('#usageChange');
+    assert.equal(await el('.usage-history li p:not(.muted)').textContent(),localNote);
+    await el('#usageChange').selectOption('guidance');
+    await click('#usageDetail .primary');
+    await visible('#usageTitle:has-text("待复验")');
+    await hidden('#usageCandidate');
+    await click('[data-close=usageDialog]');
+    const delivered=page.waitForResponse(r=>r.url().endsWith('/api/memory/search')&&r.ok());
+    await click('#searchSubmit');await visible('#searchResults .card');
+    const received=(await (await delivered).json()).recallId;
+    await visible('#searchFeedback [data-recheck]');
+    await click('#searchFeedback [data-recheck]');await visible('#usageDetail .usage-chooser details');
+    await click('[data-close=usageDialog]');
+    await jump('usage');await visible('#usageQueue [data-filter=waiting]');
+    await click('#usageQueue [data-filter=waiting]');
+    await visible('#usageRows .usage-record:only-child');
+    await click('#usageRows button');await visible('#usageCandidate');
+    await el('#usageCandidate').selectOption({index:1});await visible('#usageDetail .usage-chooser details');
+    await fit('follow-up');
+    await el('#usageDetail .check input').check();
+    await click('#usageDetail .usage-chooser .primary');
+    await visible('#usageTitle:has-text("复验有帮助")');
+    await click('[data-close=usageDialog]');
+    await visible('#usageQueue [data-filter=waiting]:has-text("0")');
+    await click('#usageInbox summary');
+    await el('#usageId').fill(received);await click('#usageLookup button');
+    await visible('#usageTitle:has-text("复验有帮助")');
+    assert(!page.url().includes(received));
+    await click('[data-close=usageDialog]');await click('#usageInbox summary');
+    await el('#usageDays').selectOption('7');await visible('#usageMetrics:has-text("此前 7 天")');
+    await fit('usage');await click('#usageExport');await visible('#usagePreview');await fit('usage preview');
+    const content=await el('#usageJson').textContent();
+    const report=JSON.parse(content);
+    assert.equal(report.current.checks.helped,client===desktop?1:2);
+    assert.equal(report.current.host.nonempty,0,'manual workbench queries must not count as missing agent feedback');
+    assert.equal(report.current.channels.workbench,report.current.recalls);
+    for(const privateText of [localNote,'蓝莓计划',roomId,operatorKey,apiKey])assert(!content.includes(privateText));
+    const download=page.waitForEvent('download');await click('#usageDownload');
+    const file=await download,stream=await file.createReadStream(),chunks=[];
+    for await(const chunk of stream)chunks.push(chunk);
+    assert.equal(Buffer.concat(chunks).toString(),content);
+    await click('[data-close=usagePreview]');
+    await click('#usageGap');await visible('#usageOmission');
+    await el('#usageOmission').selectOption('not_saved');
+    await el('#usageDetail textarea').fill(localNote);
+    await click('#usageDetail .primary');await visible('#usageChange');
+    await click('[data-close=usageDialog]');await visible('#usageFollowups:has-text("未保存")');
+    await click('#usageExport');await visible('#usagePreview');
+    const gap=JSON.parse(await el('#usageJson').textContent());
+    assert.equal(report.current.recalls,gap.current.recalls);
+    assert.equal(gap.current.gaps.not_saved,client===desktop?1:2);
+    await click('[data-close=usagePreview]');await jump('search');await click('#resetSearch');
     await visible('.recent-entry');await click('.dimension-row');
     await visible('.library-entry');
     assert.equal(await el('#libraryOwner').inputValue(),'office:'+roomId);
     await click('#libraryFull');await visible('#libraryResults .card');await click('#libraryCompact');
-    for(const id of ['organize','auto','dimensions','work','log','search']){
+    for(const id of ['organize','auto','dimensions','work','usage','log','search']){
       await jump(id);await fit(id);
     }
     await page.keyboard.press('Control+k');await visible('.mp-palette');
@@ -303,6 +365,7 @@ try{
     }
   }
   assert.deepEqual(issues,[]);
+  console.log('PASS desktop and touch usage feedback, restricted API, real follow-up and reviewed JSON download');
   console.log('PASS desktop and touch search, scoped graph round trips, one-use login, shortcut, guide, viewport bounds and browser errors');
 }finally{
   await browser?.close();

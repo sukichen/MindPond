@@ -409,11 +409,19 @@ app.post('/api/memory/search', async (req, res) => {
       minScore,
       maxDepth,
       candidateLimit, queries, includeL0, includeEvents, useAnchors, sourceContext, runId, hostId, contextBudgetBytes,
-    }, async result=>({...recallEntry(result),...await graphMemory.memoryOwners.present(result.node)}));
+    }, async result=>({...recallEntry(result),...await graphMemory.memoryOwners.present(result.node)}),undefined,undefined,
+      req.body.workbench===true&&(!CONTEXT_SECRET||req.trusted?.operator)?'workbench':'search');
     ok(res, recall);
   } catch (err) {
     failErr(res, err);
   }
+});
+
+// Human ratings, case history and exportable counts never enter the host API.
+app.post('/api/memory/usage', async (req,res)=>{
+  if(!requireMemoryManager(req,res))return;
+  try {ok(res,await graphMemory.manageUsage(req.body,humanOperator));}
+  catch(err){failErr(res,err);}
 });
 
 app.post('/api/memory/recall-feedback', async (req, res) => {

@@ -44,6 +44,7 @@ npm run check              # 构建、契约、传播、整理与真实 HTTP/MCP
 
 - **记忆空间**提供搜索、记忆库、记忆图谱、整理、自动提醒和维度设置。搜索和 agent 共用检索逻辑，可比较直接命中和关联带出的结果。打开详情可编辑正文、核对关联依据、查看和恢复版本。
 - **协作空间**把办公室全景、控制台、任务和通信放在同一间办公室中。右上角「切换办公室」可以查找或新建办公室。角色、项目、效能中心和协作上下文各有独立入口。
+- **使用反馈**在记忆空间里跟进真实问题。可以评价一次检索，报告遗漏，记录已做的改动，再用之后的相似任务验证效果。开发反馈只能由用户预览并下载，服务不会自动上传。参见[使用反馈与回归复核](docs/usage-feedback.md)。
 - **管理**集中放置宿主连接、连接设置、运行状态和操作日志。管理登录与聊天所用的宿主令牌分开。
 
 ## 中心账户与局域网
@@ -147,6 +148,7 @@ sourceRefs 与 memory_source_observe 记录实际来源版本和内容指纹。�
 | 写入规范 | memory_save_policy | GET /api/memory/save-policy |
 | 搜索 / 写入 | memory_search / memory_save | POST /api/memory/search、/save |
 | 任务简报 / 使用反馈 | memory_brief / memory_use_report | POST /api/host/brief、/api/host/use-report |
+| 人工评价、复验、开发反馈汇总 | 管理工作台 | POST /api/memory/usage |
 | 正文 / 详情 | memory_get / memory_expand | GET /api/memory/node/:id；POST /api/memory/expand |
 | 空间 / 放置 | memory_spaces / memory_membership_add | GET /api/memory/spaces；POST /api/memory/membership |
 | 建立关联 | memory_association_upsert | POST /api/memory/association |

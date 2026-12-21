@@ -4,6 +4,7 @@ import { getErrorMessage } from './errors.js';
 import { createModuleLogger } from '../infra/logger.js';
 import type { GraphMemory } from './graph-memory.js';
 import { mirrorLegacyEdges } from './association-degree.js';
+import { usageSchema } from './usage-receipt.js';
 import { reviewSchema } from './incremental-review.js';
 import { reservePrivateBackup } from './sqlite-files.js';
 
@@ -130,6 +131,8 @@ export async function initializeGraphSchema(
     );
     CREATE INDEX IF NOT EXISTS idx_memory_improvement_pending
       ON memory_improvement_signals(domain_kind,domain_id,status,created_at);
+
+    ${usageSchema}
 
     -- Tiny KV store for scheduler state (last L3 distill time, edge-review cursor)
     CREATE TABLE IF NOT EXISTS memory_meta (

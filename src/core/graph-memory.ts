@@ -23,6 +23,8 @@ import { acceptsUnlabelledZhVectors, getZhEmbeddingService, isChineseText, legac
 import { acceptsUnlabelledLegacyVectors, getEmbeddingService, legacyEmbeddingIdentity } from './embedding.js';
 import { getErrorMessage, MindPondError } from './errors.js';
 import { asOfSchema, linkNotes, relationSchema, sourceWindows } from './evidence-context.js';
+import { UsageFeedback } from './usage-feedback.js';
+import type { RecallChannel } from './usage-receipt.js';
 import { RecallHistory } from './graph-recall-history.js';
 import { HUMAN_OWNED_NODE_SQL, bufferToVector, NODE_COLUMNS_NO_EMBEDDING, readMemberships, rowToEdge, rowToMembership, rowToNode, safeParse, storedDomain, type NodeRow } from './graph-records.js';
 import { GraphRetrieval } from './graph-retrieval.js';
@@ -3579,7 +3581,7 @@ export class GraphMemory {
     textField(task,'task',1000);
     const {sinceDimensionRevision,...queryOptions}=options;
     const result=await this.recallPresented({...queryOptions,view:options.view??'compact',query:options.query??task,limit:options.limit??8,
-      maxDepth:options.maxDepth??2},async hit=>recallEntry(hit),undefined,12000);
+      maxDepth:options.maxDepth??2},async hit=>recallEntry(hit),undefined,12000,'brief');
     return {directory:options.includeDirectory ? await this.memoryDirectory(options,12) : undefined,recallId:result.recallId,results:result.results,...(result.expansionHint?{expansionHint:result.expansionHint}:{}),nextCursor:result.nextCursor,remaining:result.remaining,suggestions:result.suggestions,contextBudget:result.contextBudget,retrieval:result.retrieval,...await this.dimensionPolicyDelta(sinceDimensionRevision)};
   }
 
@@ -3665,7 +3667,7 @@ export class GraphMemory {
     // are already in storage form, so adding indentation breaks offsets.
     const shown=brief.results.map(entry=>({offsets:entry.quotes.map(q=>offsets.get(q)),evidence:entry.quotes.map(q=>
       q.role==='note' ? q.text : q.text.replace(/\n/g,'\n  '))}));
-    const recallId=await this.history.recordRecall(request,visible,undefined,shown);
+    const recallId=await this.history.recordRecall(request,visible,undefined,shown,'conversation');
     return {...brief,recallId,retrieval:{...brief.retrieval,...(withheldProfiles?{withheldProfiles}: {})}};
   }
 
@@ -3684,6 +3686,7 @@ export class GraphMemory {
     present:(result:SearchResult)=>Promise<T>,
     authorize?:()=>Promise<void>,
     defaultBudget?:number,
+    channel:RecallChannel='api',
   ) {
     const {cursor,contextBudgetBytes,...scope}=query;
     const budget=contextBudgetBytes??defaultBudget;
@@ -3692,7 +3695,7 @@ export class GraphMemory {
       {cursor,scope:digest(scope),excerpts:query.view==='excerpts',cards:query.view==='compact'?await this.anchors.recallCards(candidates):undefined,
        query:[query.query,...(query.queries??[])].join(' '),softLimit:contextBudgetBytes===undefined&&defaultBudget!==undefined});
     const suggestions=evidenceNotes(selected);
-    const recallId=await this.history.recordRecall(query,selected,authorize,results);
+    const recallId=await this.history.recordRecall(query,selected,authorize,results,channel);
     return {recallId,results,...(results.some(r=>r.representation==='summary'||r.representation==='excerpts')?{expansionHint:EXPANSION_HINT}:{}),
       nextCursor,remaining,retrieval:candidates.retrieval,...(suggestions.length?{suggestions}:{}),...(contextBudget?{contextBudget}:{})};
   }
@@ -3729,6 +3732,14 @@ export class GraphMemory {
   async resolveImprovementSignal(input:{signalId:string;status:'reviewed'|'deferred'|'dismissed';reason:string;context:DomainReadContext|undefined},authorize?:()=>Promise<void>) {
     if (!this.db) throw new Error('Database not initialized');
     return this.history.resolveImprovementSignal(input, authorize);
+  }
+
+  /** A management view, deliberately absent from agent and host tool catalogs. */
+  async manageUsage(input:unknown, actor:import('./trust.js').TrustedCallContext) {
+    if(!actor?.operator)throw new MindPondError('scope_denied','Usage feedback requires human management access.');
+    if(!this.db)throw new Error('Database not initialized');
+    return new UsageFeedback(this.db,this,work=>this.coordinator.transaction(this.db!,work,'read'),
+      work=>this.growthWrite(work)).run(input);
   }
 
   async recallFeedbackSummary(): Promise<RecallFeedbackSummary> {

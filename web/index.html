@@ -4,14 +4,15 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <link rel="stylesheet" href="./assets/workspace.css?v=production-0.2.0-workspace-2" />
-    <script src="./assets/workspace.js?v=production-0.2.0-workspace-2" defer></script>
+    <script src="./assets/workspace.js?v=production-0.2.0-workspace-3" defer></script>
     <script src="./assets/memory-activity.js?v=production-0.2.0-workspace-2" defer></script>
     <title>MindPond · 记忆工作台</title>
-    <link rel="stylesheet" href="./assets/app.css?v=production-0.2.0-workspace-2" />
+    <link rel="stylesheet" href="./assets/app.css?v=production-0.2.0-workspace-3" />
     <script src="./assets/marked.js" defer></script>
     <script src="./assets/ui.js?v=production-0.2.0-workspace-2" defer></script>
     <script src="./assets/memory-workspace.js?v=production-0.2.0-workspace-2" defer></script>
-    <script src="./assets/app.js?v=production-0.2.0-workspace-2" defer></script>
+    <script src="./assets/memory-feedback.js?v=1" defer></script>
+    <script src="./assets/app.js?v=production-0.2.0-workspace-3" defer></script>
   </head>
   <body class="mp-app" data-surface="memory">
     <aside class="mp-rail" id="workspaceNav" data-navigation></aside>
@@ -208,6 +209,7 @@
             <button type="button" id="assignSelected" disabled>批量添加给角色</button>
           </div>
           <p id="assignmentLastResult" role="status" hidden></p>
+          <div id="searchFeedback" class="row" hidden></div>
           <div id="searchResults" class="cards"></div>
           <p id="noReview" class="empty" hidden>这批结果里没有待复核的记忆。</p>
           <details id="searchRaw">
@@ -216,6 +218,7 @@
           </details>
         </section>
         <div class="memory-tools">
+          <button class="text-btn" id="usageAttention" hidden></button>
           <button class="text-btn" id="openRetrieval" data-icon="screen">模型与计算设备</button>
           <button class="text-btn" id="openRecallHelp" data-icon="guide">如何检索</button>
         </div>
@@ -681,6 +684,74 @@
         </div>
       </section>
 
+      <section id="view-usage" class="view" hidden>
+        <div class="pagehead">
+          <div>
+            <h1>使用反馈</h1>
+            <p class="muted">核对实际使用，记录改动，等下一次相似任务来验证。仅管理用户可见。</p>
+          </div>
+          <div class="row">
+            <button id="usageGap" class="primary">报告遗漏</button>
+            <button id="usageRefresh" data-icon="refresh">刷新</button>
+            <button id="usageExport" disabled>预览开发反馈</button>
+          </div>
+        </div>
+        <section class="panel">
+          <div class="between">
+            <h2>实际使用</h2>
+            <div class="row">
+              <select id="usageBuild" aria-label="统计构建版本"><option value="all">全部版本</option></select>
+              <select id="usageDays" aria-label="统计周期">
+                <option value="7">近 7 天</option>
+                <option value="30" selected>近 30 天</option>
+                <option value="90">近 90 天</option>
+              </select>
+            </div>
+          </div>
+          <div id="usageMetrics" aria-live="polite"></div>
+          <h3>改动后的实际效果</h3>
+          <div id="usageFollowups"></div>
+          <details>
+            <summary>查看反馈分布和统计口径</summary>
+            <div id="usageBreakdown"></div>
+            <p class="muted">按检索回执统计，每页单独计一次。包括工作台、宿主和接口的检索，不等于任务数。仅统计使用回执的操作，不会观察全部工作。</p>
+            <p class="muted">Agent 判断与采用只看有版本记录的宿主入口，排除工作台搜索。用户有帮助占比只看首次评价，排除「无需这条记忆」。关联路径不直接证明效果。</p>
+            <p class="muted">反馈随原检索计入，迟到的报告会补到原周期。改动按登记时间统计。不同周期的任务、用户和反馈意愿可能不同，不能据此判断改动的因果效果。</p>
+          </details>
+        </section>
+        <section id="usageInbox" class="panel">
+          <div class="between">
+            <div>
+              <h2>跟进问题</h2>
+              <p class="muted">跨版本保留全部待办，包含统计周期之前的问题。</p>
+            </div>
+            <select id="usageFilter" aria-label="筛选反馈">
+              <option value="recent">全部记录</option>
+              <option value="unrated">待用户评价</option>
+              <option value="empty">未返回结果</option>
+              <option value="suggested">Agent 提醒</option>
+              <option value="open">待处理</option>
+              <option value="waiting">待复验</option>
+              <option value="ready">已有新检索可核对</option>
+              <option value="verified">复验有帮助</option>
+              <option value="rated">有帮助或无需记忆</option>
+              <option value="dismissed">已搁置</option>
+            </select>
+          </div>
+          <div class="row" id="usageQueue"></div>
+          <details>
+            <summary>按回执编号定位</summary>
+            <form class="row" id="usageLookup">
+              <input id="usageId" type="text" required maxlength="36" autocomplete="off" placeholder="粘贴检索返回的 recallId" aria-label="检索回执编号" />
+              <button type="submit">查看回执</button>
+            </form>
+          </details>
+          <p class="muted" id="usageInboxHint"></p>
+          <div id="usageRows" aria-live="polite"></div>
+          <button id="usageMore" hidden>更早记录</button>
+        </section>
+      </section>
+
       <section id="view-log" class="view" hidden>
         <div class="pagehead">
           <div>
@@ -759,6 +830,27 @@
         <p id="retrievalStatus" class="muted" aria-live="polite"></p>
         <div id="retrievalProfiles" class="cards"></div>
         <pre id="retrievalDevices" hidden></pre>
+      </div>
+    </dialog>
+    <dialog id="usageDialog" aria-labelledby="usageTitle">
+      <div class="modalhead">
+        <h2 id="usageTitle">使用反馈</h2>
+        <button type="button" data-close="usageDialog">关闭</button>
+      </div>
+      <div class="modalbody" id="usageDetail"></div>
+    </dialog>
+    <dialog id="usagePreview" aria-labelledby="usagePreviewTitle">
+      <div class="modalhead">
+        <h2 id="usagePreviewTitle">开发反馈预览</h2>
+        <button type="button" data-close="usagePreview">关闭</button>
+      </div>
+      <div class="modalbody">
+        <p>下方是将要下载的全部内容。只包含统计日期、周期、构建版本和汇总数量。小样本或定制版本仍可能被识别，请核对后自行决定是否分享。</p>
+        <pre id="usageJson" tabindex="0"></pre>
+        <div class="row">
+          <button id="usageDownload" class="primary">下载 JSON</button>
+          <span class="muted">保存在本机，不会自动上传。</span>
+        </div>
       </div>
     </dialog>
     <dialog id="recallHelp" aria-labelledby="recallHelpTitle">

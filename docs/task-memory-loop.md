@@ -26,4 +26,8 @@ Example task feedback:
 
 No feedback call is needed when the brief returns no memories or none was evaluated. A report may contain `unassessed` if the host intentionally accounts for a delivered memory; absence of a report never implies adoption. Do not upload hidden reasoning, credentials, or full transcripts into task/context fields.
 
+## Following up in the management workspace
+
+An operator can inspect delivered items, handle each suggestion, and independently record whether a recall helped. Report omissions without creating a fake recall. Register an applied change and confirm its effect on a later comparable task in the same scope. Include relapses. The [usage feedback guide](usage-feedback.md) explains local storage, user-reviewed aggregate downloads and the separate LongMemEval-S comparison. Human judgments are never exposed as agent tools.
+
 Measure the workflow using authorized task traces kept outside the public repository. Compare material use, completed corrections, unsupported co-use suggestions, duplicate saves and source-verified outcomes under comparable budgets. Contract tests do not establish a universal quality gain.

@@ -101,7 +101,7 @@ function memoryConnectionStatus(connected,message){
   $('memoryConnectionSettings').hidden=!connected;
   const holder=$(connected?'memoryConnectionSettings':'memoryAccess');
   if(!holder.contains($('memorySignIn')))holder.append($('memorySignIn'));
-  if(!connected)memoryUI.disconnect();
+  if(!connected){memoryUI.disconnect();usageUI.clear();}
   $('searchSubmit').disabled=!connected;
   $('roleMemoryConfig').disabled=!connected;
   if(!connected){
@@ -204,6 +204,7 @@ async function show(view, push=true) {
   }
   if (view === 'work') await loadWorkContexts();
   if (view === 'log') await loadLog();
+  if (view === 'usage') await usageUI.load();
   if (view === 'organize') {await refreshMemoryOwners();await refreshOrganizationScopes();await loadOrganizationRequests();await refreshCurator();}
 }
 const relationLabels = {
@@ -268,7 +269,7 @@ async function search() {
   if($('searchOwner').selectedOptions?.[0]?.disabled)throw Error('请选择可用的记忆归属。');
   const revision=++searchRevision;
   assignmentSelection.clear();$('assignSelected').disabled=true;$('assignmentCount').textContent='勾选记忆后可分配独立副本';
-  const request = { retrievalProfile:$('searchProfile').value||undefined,vectorAlgorithm:$('searchAlgorithm').value||undefined,reranker:$('searchReranker').value||undefined,dimension:$('searchDimension').value||undefined, query: $('query').value.trim(), limit: +$('searchLimit').value, maxDepth: +$('searchDepth').value,
+  const request = { workbench:true,retrievalProfile:$('searchProfile').value||undefined,vectorAlgorithm:$('searchAlgorithm').value||undefined,reranker:$('searchReranker').value||undefined,dimension:$('searchDimension').value||undefined, query: $('query').value.trim(), limit: +$('searchLimit').value, maxDepth: +$('searchDepth').value,
     minScore: $('searchScore').value===''?undefined:+$('searchScore').value,ownerRoleId:$('searchOwner').value.startsWith('office:')?undefined:$('searchOwner').value||undefined,ownerOfficeId:$('searchOwner').value.startsWith('office:')?$('searchOwner').value.slice(7):undefined, sourceContext: $('sourceContext').value.trim() || undefined, includeL0: $('includeL0').checked };
   if (!request.query)throw new Error('请输入要搜索的内容');
   memoryUI.setSearching(true);
@@ -279,6 +280,7 @@ async function search() {
     request.preferTime={from:+start,until:start.setDate(start.getDate()+1),field:$('preferField').value};
   }
   state.search=null;
+  usageUI.search([]);
   $('searchResults').replaceChildren(empty('正在搜索…','请稍候'));$('copySearch').disabled=true;$('searchRaw').hidden=true;
   $('searchSummary').textContent = '正在搜索…';
   const started = performance.now();
@@ -307,6 +309,7 @@ async function search() {
         $('searchSummary').textContent+=' ｜'+reasons.join('；');
       }
 
+      usageUI.search(pages);
       $('searchResults').replaceChildren(...hits.map(h => {
         const c = card(h, true), p = text('div', '', 'path'); p.append(text('span', '召回路径'));
         (h.path || []).forEach((id, i) => { if (i) p.append(text('span', '→')); p.append(button((names.get(id) || id.slice(0, 12)).replace(/^#+\s*/,''), () => openMemory(id))); });
@@ -1124,6 +1127,7 @@ $('libraryOwner').onchange = $('libraryDimension').onchange = $('libraryType').o
 };
 async function connectMemory(initial=false){
   const issue=$('memoryAuthIssue');
+  usageUI.clear();
   issue.hidden=true;
   memoryKeys={apiKey:$('apiKey').value,operatorKey:$('operatorKey').value};
   $('apiKey').readOnly=$('operatorKey').readOnly=true;
@@ -1138,6 +1142,7 @@ async function connectMemory(initial=false){
   } finally {
     $('apiKey').readOnly=$('operatorKey').readOnly=false;
   }
+  if(state.view!=='usage')void usageUI.attention();
   if(state.view!=='search')await show(state.view,false);
   if(!initial)notice('已连接 MindPond');
 }
@@ -1305,6 +1310,8 @@ on('deleteMemory', async () => {
   if (state.view === 'library') await loadLibrary();
   if (state.view === 'search' && state.search) $('searchOwner').onchange();
 });
+const usageUI=window.MindPondFeedback({$,api,run,show,openMemory,empty,text,button,state,notice,when,
+  confirm:(message,options)=>memoryUI.confirm(message,options)});
 const memoryUI=window.MindPondMemoryWorkspace({
   $,api,run,show,openMemory,empty,text,button,state,ownerLabel,dimensionLabel,dimensionDefinition,
   selectionChanged,types,connected:()=>memoryConnected,
@@ -1444,6 +1451,7 @@ function clearAssignmentSelection(){assignmentSelection.clear();for(const box of
 $('searchOwner').onchange=()=>{
   ++searchRevision;
   clearAssignmentSelection();
+  usageUI.search([]);
   $('searchResults').replaceChildren();$('searchSummary').textContent='尚未搜索当前范围';
   $('searchInsights').replaceChildren();$('searchJson').textContent='';
   $('assignmentLastResult').hidden=true;

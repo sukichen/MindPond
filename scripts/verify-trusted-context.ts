@@ -249,6 +249,11 @@ try {
   await deny('T10 completed extraction receipt stays scoped',await post('/api/extract/commit',{jobId:extraction.id,reply:extractionReply,expectedAttempt:extraction.attempts},{token:tokBeta}));
   ok('T10 HTTP lifecycle capture and extraction use trusted current session without parameter claims');
 
+  await deny('agent cannot access operator usage',await post('/api/memory/usage',{action:'overview'},ALPHA));
+  await deny('agent cannot rate even by claiming operator',await post('/api/memory/usage',{action:'rate',scope:'operator'},ALPHA));
+  assert.equal((await post('/api/memory/usage',{action:'overview'},OP)).status,200);
+  ok('management can review usage under strict context');
+
   // ---- T10.c operator scope cannot be claimed by a model parameter ----
   await deny('T10 scope=operator param denied for agent token', await post('/api/memory/expand', { nodeId: personal.id, scope: 'operator' }, ALPHA));
   await deny('T10 list operatorAll denied for agent token', await get('/api/memory/list?scope=operator', ALPHA));

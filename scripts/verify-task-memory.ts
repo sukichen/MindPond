@@ -45,6 +45,10 @@ try {
   assert.equal(receipt.feedback.recorded,2);
   assert.equal(receipt.signals.length,2);
   assert.deepEqual(await run('memory_use_report',input),receipt,'same report must replay exactly');
+  const usage=await graph.manageUsage({action:'overview'},{v:1,operator:true,principal:'human',issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER});
+  assert('report' in usage);
+  assert.deepEqual(usage.report.current.host,{nonempty:1,assessed:1,withUse:1});
+  assert.deepEqual([usage.report.current.channels.brief,usage.report.current.signals.incomplete,usage.report.current.signals.association],[1,1,1]);
   await assert.rejects(run('memory_use_report',{...input,task:'Changed task'}),/idempotency_conflict/);
   await assert.rejects(run('memory_use_report',{...input,reportId:'bad-id',observations:[{memoryId:'not-returned',disposition:'used',reason:'fake'}],coUses:[]}),/returned memories/);
   const neighborhood=()=>graph.graphNeighborhood(a.id,{domains:[{kind:'personal',id:'default'}]});
