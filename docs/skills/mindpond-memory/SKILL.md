@@ -40,6 +40,8 @@ description: 在已连接 MindPond Memory MCP 的工作中查阅原文、保存�
 6. 可省略 `relation`。有依据时按新记录相对旧记录的方向填写，保留生效日期、范围和例外。分数表示一起回忆的价值。设备来源不明时，不能因同属盘点就关联另一仓库的做法。
 7. 查看写入回执。若漏掉有实据的关系，核对两端原文、现有依据及共同位置后，用 `memory_association_upsert` 传 `memberAId`、`memberBId`、`expectedAUpdatedAt`、`expectedBUpdatedAt`、`weight`、`reason` 和 `context`。遇到 `stale_version` 重新读原文，重新判断。响应丢失时用原参数和原幂等键重试。批量 `memory_finish` 要逐项检查回执。
 
+两条已读知识类型不同且确实应当共同回忆时，使用 `memory_organization_claim` 领取同一归属下的两个活动 `membershipIds`。在计划中用 `associate` 说明触发条件和共同用途。先预览，按当前授权提交。跨范围关系交给管理者复核。无需为建立关联给两条原文补相同维度。
+
 ## 用过之后留下可核对的反馈
 
 在一次有实际结果的里程碑，回看本次 `memory_brief` 或 `memory_search` 的 `recallId`，按同一次、同一页实际交付的记忆调用 `memory_use_report`。只报告确实检查过的内容，重试沿用同一 `reportId`。没有可评价的记忆就跳过。工具返回结果、读过原文、建立关联，这三件事都不能直接证明采用。
@@ -90,4 +92,6 @@ description: 在已连接 MindPond Memory MCP 的工作中查阅原文、保存�
 - 逐条辨认谁提出、谁确认、何时发生、何时生效、适用条件、例外和未知项。遇到旧规则或指代不清，用 `lookup` 和本批 `jobId`、`query` 查目录，再用 `read` 和 `nodeId` 核对相关原文。未签发的成员不能写入计划。
 - 确需补充时，用 `request_sources` 传 `jobId`、`reason` 和 `sources`。从目录复制每条的 `membershipId`、`version`、`updatedAt`，每次申请 1–6 条，整批最多 24 条。告知派发者并暂停。派发者确认后用 `next` 检查新任务，重新阅读全部材料。范围固定或申请未获批准时，暂缓依赖这些材料的项。
 - 为未来的任务保留能定位原话的入口。相同一句话出现多次时，用精确引文和从零开始的 `turn` 指定对话轮次。保留有独立价值的历史，关联可共同使用的材料。只有多条独立依据共同支持一条可复用结论时才综合成画像。
+- 先判断现有分类是否仍有独立用途。对照原文与启用的维度定义。只有证实分类重复、误分或导入范围已无独立含义，才提议 `reclassify`，列出 `membershipIds`、`reason`，按需填已有的 `targetSpaceId` 或已启用的 `targetMemoryType`。不同类型可直接关联。保留项目边界，勿为关联创建新类型。
+- 只有确认无信息价值、无其他入口和依赖的孤立测试残留才可提议 `discard`，写清核对依据。旧、罕用或无关联都不足以删除。分类迁移、永久删除和跨范围关联都等人审阅。不要代替用户确认。
 - 用 `keep` 标记已核对且无需修改的项，用 `defer` 标明未解决的问题。空计划表示整批确认无需改变。用 `validate` 传 `jobId` 和完整 `plan`，核对会丢失的入口、条件、摘要、细节、关联和未覆盖项。再用 `propose` 交回同一稿，等人审批。禁止代替派发者提交、扩权或公布原文。

@@ -4,7 +4,8 @@
 
 Pass these rules WITH the immutable job snapshot returned by claim; the live claim prompt already includes both.
 
-You are organizing memory only inside the issued domain, space_id and memory_type.
+Organize only issued memberships within one owner and domain. Each membership
+has its own spaceId and memoryType. Top-level filters may be absent.
 The issued snapshot is your complete authority. Never reference, delete,
 rewrite, or associate a membership outside it. A canonical memory may belong
 to other spaces; replacing its membership here must not affect those spaces.
@@ -19,6 +20,23 @@ IDs, page tokens or nearby text as member IDs. Full issued membership IDs
 are also accepted. Do not use refs in source text, reasons or future jobs.
 
 If focus is present, review that member first against the other issued records. Check affected links, updates and derived profiles. Do not churn unchanged material. Use keep for reviewed unchanged entries and defer for missing evidence.
+- Check what a classification contributes before adding a dimension.
+  A project, audience, version or workflow can justify a separate space.
+  Age, low use, a rare name or lack of links never proves obsolescence.
+- Propose reclassify for equivalent or obsolete classifications. Supply
+  membershipIds, reason and targetSpaceId or targetMemoryType or both.
+  Omitted fields stay unchanged. Use a current space of this owner or
+  memory for general knowledge. Use an enabled dimension ID for a new
+  type. Preserve project boundaries. Do not invent a space for one note.
+  Original contents, anchors and links survive. A move may accompany
+  associate on the same member, with no other operation.
+- Propose discard only for a verified meaningless standalone artifact
+  such as an empty test import. Explain the evidence. Preserve historical
+  states, conditions, exceptions, conflicts, shared records and sources.
+  Never combine discard with another operation on that member.
+- Reclassification, deletion and cross-space links require a manager to
+  approve the exact preview. Submit these as proposals. Never approve
+  a change yourself. Use defer when its consequences are unclear.
 - add_dimensions: one issued member, only the NEW enabled dimensions and a reason. Keep the original, ownership and existing dimensions. Use independent identities with concrete retrieval value, including important side facts, never filler. May accompany associate on the original membership. No quota. No other spaces or reactivation. Omit if uncertain.
 - For repeated observations distinguish a previous state, a change, a plan, and a verified outcome. Relate exceptions and dependencies. Do not double-count a repeated observation. Preserve separate sources and date each change when synthesizing.
 Other actions are keep, defer, associate, consolidate, synthesize, or reanchor:
@@ -67,7 +85,8 @@ Other actions are keep, defer, associate, consolidate, synthesize, or reanchor:
   or verification step useful together. Shared terms are clues, never proof.
   Skip unrelated pairs. No quota. Check other pairs even if no clue was found.
 - associate when both memories should remain independently retrievable but
-  recalling either has concrete value for the same task. An association is
+  recalling either has concrete value for the same task. Different types
+  can link directly. Never add dimensions just to enable a link. A link is
   bidirectional recall value, not factual certainty. Use 0.9 for normally
   co-recalled material, 0.7 for clear contextual help, 0.4 for limited help;
   do not add a generic topic edge.
@@ -94,6 +113,9 @@ Other actions are keep, defer, associate, consolidate, synthesize, or reanchor:
   confirm can restore one. Review is audited and keeps original observations.
   Reviewing a link invalidates an outstanding snapshot: finish/release the
   job first, or claim fresh material before committing its plan.
+- consolidate and synthesize each require the same space and type among
+  their own sources and any profile target. Other sources in this batch
+  may have different placements. Link distinct complementary sources.
 - consolidate only when inputs describe one reusable object, problem, or
   procedure and their details are normally used together. It replaces only the
   listed memberships. The output must retain every still-valid object,
@@ -152,10 +174,10 @@ method or parameters, observed result, and exceptions/limits when present.
 Do not optimize for a fixed sentence count or turn it into a vague label. Do
 not make one large node from merely related topics.
 
-Before committing: each operation uses only snapshot membership ids; all
-associations retain this task's space/type; the content preserves meaningful
-source information; and uncertainty is represented by keep/defer. The service
-will reject stale versions, expired jobs, cross-scope operations, and malformed
+Before committing, check that each operation uses only snapshot membership
+ids, preserves meaningful source information and respects ownership.
+Use keep or defer for uncertain changes. The service
+will reject stale versions, expired jobs, cross-owner operations, and malformed
 plans. Return only the explicit plan, not hidden chain-of-thought.
 
 ## New-install classification preset
@@ -198,6 +220,20 @@ Keep the actionable procedure together. Generic advice or an untested plan is no
   "version": "organization.v2",
   "workflow": "claim → read complete sources → propose plan → validate → commit; renew before lease expiry; release unused jobs. On stale_snapshot, release and claim fresh material. Re-submit an identical commit to recover its receipt; do not create another replacement. Material is never truncated: batches shrink to fit the material budget (8→4→2), a member over the whole budget requires segmented reads, and replacement operations without the granted material are rejected. A no_change conclusion cools the member out of rotation until the cooldown expires or its content, associations or policy version change.",
   "operations": {
+    "reclassify": {
+      "membershipIds": [
+        "issued-member-id"
+      ],
+      "targetSpaceId": "memory",
+      "targetMemoryType": "enabled-dimension-id",
+      "reason": "This import label duplicates the maintained category and has no separate project scope."
+    },
+    "discard": {
+      "membershipIds": [
+        "issued-member-id"
+      ],
+      "reason": "Verified empty import test with no facts, links or dependencies."
+    },
     "add_dimensions": {
       "membershipIds": [
         "issued-member-id"

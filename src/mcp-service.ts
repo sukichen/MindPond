@@ -367,7 +367,7 @@ if (toolProfile !== 'office') {
 
   tool(
     'memory_association_upsert',
-    'Create or reweight one bidirectional ripple association. Both membership ids must already be active in the exact same space and memory type; cross-space links are rejected. Provide a concrete reason and self-contained applicability context; preserve earlier situational bases.',
+    'Create or reweight one bidirectional ripple association. Both membership IDs must already be active in the same space and type. Use memory_organization_claim for mixed types or spaces. Provide a concrete reason and self-contained applicability context; preserve earlier situational bases.',
     { relation:relationSchema, memberAId: z.string(), memberBId: z.string(), expectedAUpdatedAt:z.number().int().optional(), expectedBUpdatedAt:z.number().int().optional(), spaceId: z.string(), memoryType: z.string(), weight: z.number().min(0).max(1), reason: z.string().trim().min(1).max(2000), context: z.string().trim().min(1).max(2000), teamAuthorization:z.string().optional() },
     async ({ memberAId, memberBId, spaceId, memoryType, weight, reason, context, relation, teamAuthorization, expectedAUpdatedAt, expectedBUpdatedAt }) =>
       ({ association: await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context, relation }, teamAuthorization, callerContext(), {expectedAUpdatedAt,expectedBUpdatedAt}) }),
@@ -389,10 +389,10 @@ if (toolProfile !== 'office') {
 
   tool(
     'memory_organization_claim',
-    'Lease a bounded organization snapshot for a host LLM. Set pageSizeChars for long material and use memory_organization_page until complete. Commit only an explicit, evidence-backed plan.',
-    { pageSizeChars:pageSizeSchema, domain:domainSchema.optional(), spaceId: z.string(), memoryType: z.string(), reviewMode:z.enum(['incremental','maintenance']).optional(), maxMembers: z.number().min(2).max(24).optional(), membershipIds: z.array(z.string()).min(1).max(24).optional() },
+    'Lease memories across types for one owner. Optional spaceId and memoryType narrow the selection. Use classification to review old labels. For long sources set pageSizeChars and read memory_organization_page to completion. Leave cleanup and cross-space proposals for human review.',
+    { pageSizeChars:pageSizeSchema, domain:domainSchema.optional(), spaceId: z.string().min(1).max(128).optional(), memoryType: z.string().min(1).max(128).optional(), reviewMode:z.enum(['incremental','maintenance','classification']).optional(), maxMembers: z.number().min(2).max(24).optional(), membershipIds: z.array(z.string()).min(1).max(24).optional() },
     async (params) => {
-      const job = await graphMemory.claimOrganizationJob(bound(params));
+      const job = await graphMemory.claimOrganizationJob({...bound(params),requireAll:!!params.membershipIds});
       return organizationTask(job);
     },
   );

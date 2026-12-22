@@ -23,6 +23,7 @@ import type {OrganizationPlan} from './graph-types.js';
 import { reviewBatch } from './link-review.js';
 import { randomUUID } from 'node:crypto';
 import { MindPondError } from './errors.js';
+import {availableForOrganization, classificationRank, organizationScopeSql, placementRank} from './organization-scope.js';
 import { stableJSON, textField, digest } from './growth.js';
 import { normalizeDomain, domainKey, READABLE_DOMAIN_SQL, resolveReadDomains, type DomainReadContext } from './domain.js';
 import { ORGANIZATION_POLICY_VERSION } from './organization-policy.js';
@@ -52,7 +53,7 @@ export interface OrganizationRequestReceipt {
 
 /** O04: statistics are named per category instead of one opaque number —
  * `mutations` (the headline) counts only what actually landed:
- * createdContents + modifiedItems. Proposals never count. */
+ * createdContents + modifiedItems + deletedContents. Proposals never count. */
 export interface OrganizationRequestStats {
   /** New unique memory bodies created by consolidate/synthesize. */
   createdContents: number;
@@ -62,9 +63,12 @@ export interface OrganizationRequestStats {
   candidateGroups: number;
   /** Synthesized profiles. */
   profiles: number;
-  /** Existing memories updated in place (reanchor / synthesize targets). */
+  /** Existing memories updated in place, including classification changes. */
   modifiedItems: number;
-  /** createdContents + modifiedItems — server-derived, host reports ignored. */
+  /** Subset of modifiedItems. Older receipts omit these breakdowns. */
+  reclassifiedMembers?: number;
+  deletedContents?: number;
+  /** Server-derived from the durable receipt, host reports ignored. */
   mutations: number;
 }
 
@@ -73,8 +77,9 @@ export interface OrganizationRequestProgress {
   status: OrganizationRequestStatus;
   waitReason?: string;
   domain: MemoryDomainRef;
-  spaceId: string;
-  memoryType: string;
+  spaceId?: string;
+  memoryType?: string;
+  reviewMode?:'classification';
   total: number;
   pending: number;
   inFlight: number | null;
@@ -107,8 +112,8 @@ export function organizationPlanOutcome(plan: { operations: Array<{ kind: string
 
 export interface RequestGraph {
   claimOrganizationJob(options: {
-    domain?: MemoryDomainRef; spaceId: string; memoryType: string;
-    maxMembers?: number; leaseMs?: number; membershipIds?: string[];
+    domain?: MemoryDomainRef; spaceId?: string; memoryType?: string;
+    maxMembers?: number; leaseMs?: number; membershipIds?: string[]; reviewMode?:'classification';
   },authorize?:()=>Promise<void>): Promise<OrganizationJob | null>;
   getOrganizationJob(jobId: string): Promise<OrganizationJob | null>;
 }
@@ -133,7 +138,7 @@ export class OrganizationRequestStore {
         id TEXT PRIMARY KEY, domain_kind TEXT NOT NULL, domain_id TEXT NOT NULL,
         space_id TEXT NOT NULL, memory_type TEXT NOT NULL,
         status TEXT NOT NULL, wait_reason TEXT, batch_size INTEGER NOT NULL,
-        mutations INTEGER NOT NULL DEFAULT 0, stats TEXT,
+        mutations INTEGER NOT NULL DEFAULT 0, stats TEXT, classification_review INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, receipt TEXT);
       CREATE TABLE IF NOT EXISTS organization_request_members (
         request_id TEXT NOT NULL REFERENCES organization_requests(id) ON DELETE CASCADE,
@@ -146,6 +151,8 @@ export class OrganizationRequestStore {
     // O04: additive migration — databases created before the stats column.
     const cols = await this.db.all<any[]>('PRAGMA table_info(organization_requests)');
     if (!cols.some(c => c.name === 'stats')) await this.db.exec('ALTER TABLE organization_requests ADD COLUMN stats TEXT');
+    if(!cols.some(c=>c.name==='classification_review'))
+      await this.db.exec('ALTER TABLE organization_requests ADD COLUMN classification_review INTEGER NOT NULL DEFAULT 0');
     // O04/T17: append-only event stream. One row per transition, written in the
     // SAME transaction as the state change; hosts resume by monotonic seq.
     await this.db.exec(`
@@ -168,14 +175,15 @@ export class OrganizationRequestStore {
       [requestId, randomUUID(), type, stableJSON(payload), ts]);
   }
 
-  /** Capture the fixed watermark: every active, non-superseded, non-L0
-   * membership in the scope at creation time, oldest-reviewed first. */
+  /** Capture a bounded watermark of active knowledge. Issue one placement
+   * per body per pass, with the least recently reviewed entries first. */
   async createRequest(options: {
-    domain?: MemoryDomainRef; spaceId: string; memoryType: string; batchSize?: number; limit?: number; idempotencyKey?: string;
+    domain?: MemoryDomainRef; spaceId?: string; memoryType?: string; reviewMode?:'classification'; batchSize?: number; limit?: number; idempotencyKey?: string;
   },authorize?:()=>Promise<void>): Promise<OrganizationRequestProgress> {
     await authorize?.();
-    textField(options.spaceId, 'spaceId', 128);
-    textField(options.memoryType, 'memoryType', 128);
+    const filter=organizationScopeSql(options);
+    const classification=options.reviewMode==='classification';
+    if(options.reviewMode!==undefined&&!classification)throw new MindPondError('invalid_input','Use classification or omit reviewMode for a fixed request.');
     const domain = normalizeDomain(options.domain, options.domain?.kind === 'session' ? options.domain.id : undefined);
     const batchSize = options.batchSize ?? 8;
     if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 24) throw new MindPondError('invalid_input', 'batchSize must be 1–24', { field: 'batchSize', retryable: false, nextAction: '每批领取 1–24 个成员；默认 8' });
@@ -183,14 +191,17 @@ export class OrganizationRequestStore {
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new MindPondError('invalid_input', 'limit must be 1–500', { field: 'limit', retryable: false, nextAction: '一次请求最多固定 500 个候选；更大范围请分多次请求' });
     const now = this.clock();
     const rows = await this.db.all<any>(
-      "SELECT m.id FROM memory_memberships m JOIN nodes n ON n.id = m.memory_id WHERE m.space_id = ? AND m.memory_type = ? AND n.domain_kind = ? AND n.domain_id = ? AND m.active = 1 AND n.superseded_by IS NULL AND n.layer != 'L0' " +
+      `SELECT id FROM (SELECT m.id,m.last_reviewed_at,m.updated_at,${classification?classificationRank:placementRank} placement_rank
+       ${classification?',m.space_id,m.memory_type,COUNT(*) OVER (PARTITION BY m.space_id,m.memory_type) class_size':''}
+       FROM memory_memberships m JOIN nodes n ON n.id=m.memory_id WHERE ${filter.sql}
+       AND n.domain_kind=? AND n.domain_id=? AND m.active=1 AND n.superseded_by IS NULL AND n.layer!='L0' AND n.dimension!='event' ` +
       "AND NOT EXISTS (SELECT 1 FROM memory_domains d WHERE d.kind = 'session' AND d.kind = n.domain_kind AND d.id = n.domain_id AND d.status != 'active') " +
       "AND NOT EXISTS (SELECT 1 FROM session_tombstones t WHERE t.session_id = n.domain_id AND n.domain_kind = 'session') " +
-      'ORDER BY COALESCE(m.last_reviewed_at, 0), m.updated_at, m.id LIMIT ?', [options.spaceId, options.memoryType, domain.kind, domain.id, limit]);
+      `) WHERE placement_rank=1 ORDER BY COALESCE(last_reviewed_at,0),${classification?'class_size,space_id,memory_type,':''} updated_at,id LIMIT ?`, [...filter.params,domain.kind,domain.id,limit]);
     const requestId = randomUUID();
     const key = options.idempotencyKey === undefined ? undefined :
       `organization-request:${domainKey(domain)}:${textField(options.idempotencyKey, 'idempotencyKey', 256)}`;
-    const hash = digest({ domain, spaceId: options.spaceId, memoryType: options.memoryType, batchSize, limit });
+    const hash = digest({ domain, spaceId: options.spaceId, memoryType: options.memoryType, batchSize, limit,...(classification?{reviewMode:options.reviewMode}:{}) });
     await this.db.exec('BEGIN IMMEDIATE');
     try {
       await authorize?.();
@@ -204,8 +215,8 @@ export class OrganizationRequestStore {
         }
       }
       await this.db.run(
-        'INSERT INTO organization_requests (id, domain_kind, domain_id, space_id, memory_type, status, batch_size, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        [requestId, domain.kind, domain.id, options.spaceId, options.memoryType, rows.length ? 'queued' : 'completed', batchSize, now, now]);
+        'INSERT INTO organization_requests (id, domain_kind, domain_id, space_id, memory_type, status, batch_size, created_at, updated_at,classification_review) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [requestId, domain.kind, domain.id, options.spaceId??'', options.memoryType??'', rows.length ? 'queued' : 'completed', batchSize, now, now,classification?1:0]);
       for (const [position, row] of rows.entries()) await this.db.run(
         'INSERT INTO organization_request_members (request_id, membership_id, position, status, updated_at) VALUES (?, ?, ?, ?, ?)',
         [requestId, row.id, position, 'pending', now]);
@@ -238,7 +249,8 @@ export class OrganizationRequestStore {
     for (const r of await this.db.all<any>('SELECT status, COUNT(*) AS n FROM organization_request_members WHERE request_id = ? GROUP BY status', [requestId])) counts[r.status] = (counts[r.status] ?? 0) + r.n;
     const domain = { kind: row.domain_kind as MemoryDomainRef['kind'], id: row.domain_id };
     const progress: OrganizationRequestProgress = {
-      requestId, status: row.status, domain, spaceId: row.space_id, memoryType: row.memory_type,
+      requestId, status: row.status, domain, spaceId: row.space_id||undefined, memoryType: row.memory_type||undefined,
+      ...(row.classification_review?{reviewMode:'classification' as const}:{}),
       ...(row.wait_reason ? { waitReason: row.wait_reason } : {}),
       total: counts.pending + counts.in_flight + counts.reviewed + counts.no_change + counts.deferred + counts.failed + counts.uncovered,
       pending: counts.pending, inFlight: counts.in_flight,
@@ -282,21 +294,21 @@ export class OrganizationRequestStore {
     await this.db.run("UPDATE organization_requests SET status = 'running', wait_reason = NULL, updated_at = ? WHERE id = ? AND status IN ('queued','running','waiting')", [now, requestId]);
     // Vanished watermark members (deleted/superseded/inactive since creation)
     // become explicit uncovered entries — never silently skipped.
+    const filter=organizationScopeSql({spaceId:row.space_id||undefined,memoryType:row.memory_type||undefined});
     const vanished = await this.db.all<any>(
-      "SELECT rm.membership_id FROM organization_request_members rm LEFT JOIN memory_memberships m ON m.id = rm.membership_id AND m.active = 1 LEFT JOIN nodes n ON n.id = m.memory_id AND n.superseded_by IS NULL WHERE rm.request_id = ? AND rm.status = 'pending' AND (m.id IS NULL OR n.id IS NULL OR m.space_id!=? OR m.memory_type!=? OR n.domain_kind!=? OR n.domain_id!=?)",
-      [requestId,row.space_id,row.memory_type,row.domain_kind,row.domain_id]);
+      "SELECT rm.membership_id FROM organization_request_members rm LEFT JOIN memory_memberships m ON m.id = rm.membership_id AND m.active = 1 LEFT JOIN nodes n ON n.id = m.memory_id AND n.superseded_by IS NULL WHERE rm.request_id = ? AND rm.status = 'pending' AND (m.id IS NULL OR n.id IS NULL OR NOT ("+filter.sql+") OR n.layer='L0' OR n.dimension='event' OR n.domain_kind!=? OR n.domain_id!=?)",
+      [requestId,...filter.params,row.domain_kind,row.domain_id]);
     for (const v of vanished) await this.db.run(
       "UPDATE organization_request_members SET status = 'uncovered', reason = 'vanished', updated_at = ? WHERE request_id = ? AND membership_id = ? AND status = 'pending'", [now, requestId, v.membership_id]);
     // Pending members currently held by an active organization job elsewhere
     // are claimable again only after that lease ends — the request waits.
     const queue = await this.db.all<Array<{membership_id:string;candidate_content:string}>>(
       "SELECT rm.membership_id,n.content AS candidate_content FROM organization_request_members rm JOIN memory_memberships m ON m.id = rm.membership_id AND m.active = 1 JOIN nodes n ON n.id = m.memory_id AND n.superseded_by IS NULL WHERE rm.request_id = ? AND rm.status = 'pending' " +
-      'AND m.space_id=? AND m.memory_type=? AND n.domain_kind=? AND n.domain_id=? ' +
-      'AND NOT EXISTS (SELECT 1 FROM organization_job_members jm JOIN organization_jobs j ON j.id = jm.job_id WHERE jm.membership_id = m.id AND j.status = ? AND j.lease_expires_at >= ?) ' +
+      `AND ${filter.sql} AND n.domain_kind=? AND n.domain_id=? AND ${availableForOrganization} ` +
       // O03/T16: claim-filter parity — no_change-cooled members are not claimable.
       'AND NOT EXISTS (SELECT 1 FROM organization_cooldowns c WHERE c.membership_id = m.id AND c.cooled_until > ? AND c.policy_version = ? AND c.member_version = m.version ' +
       "AND c.assoc_stamp = (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) FROM memory_associations WHERE member_a_id = m.id OR member_b_id = m.id)) " +
-      'ORDER BY rm.position LIMIT ?', [requestId,row.space_id,row.memory_type,row.domain_kind,row.domain_id,'leased',now,now,ORGANIZATION_POLICY_VERSION,row.batch_size===1 ? 1 : Math.min(64,row.batch_size*4)]);
+      'ORDER BY rm.position LIMIT ?', [requestId,...filter.params,row.domain_kind,row.domain_id,now,now,ORGANIZATION_POLICY_VERSION,row.batch_size===1 ? 1 : Math.min(64,row.batch_size*4)]);
     const available=reviewBatch(queue,row.batch_size);
     const pendingLeft = await this.db.get<any>(
       "SELECT COUNT(*) AS n FROM organization_request_members WHERE request_id = ? AND status = 'pending'", [requestId]);
@@ -310,8 +322,8 @@ export class OrganizationRequestStore {
     const membershipIds = available.map((a: any) => a.membership_id);
     let claimWaitReason = 'claim raced with another organization job';
     const job = await this.graph.claimOrganizationJob({
-      domain: { kind: row.domain_kind, id: row.domain_id }, spaceId: row.space_id, memoryType: row.memory_type,
-      membershipIds, leaseMs: options.leaseMs,
+      domain: { kind: row.domain_kind, id: row.domain_id }, spaceId: row.space_id||undefined, memoryType: row.memory_type||undefined,
+      membershipIds, leaseMs: options.leaseMs, ...(row.classification_review?{reviewMode:'classification' as const}:{}),
     },authorize).catch(async error => {
       if(['scope_denied','identity_required'].includes(error?.code))throw error;
       // Raced away between the availability check and the claim, or every
@@ -385,13 +397,16 @@ export class OrganizationRequestStore {
       const receipt = saved?.receipt ? JSON.parse(saved.receipt) : {};
       const created = Array.isArray(receipt.createdMemoryIds) ? receipt.createdMemoryIds.length : 0;
       const updated = Array.isArray(receipt.updatedMemoryIds) ? receipt.updatedMemoryIds.length : 0;
+      const deleted = Array.isArray(receipt.deletedMemoryIds) ? receipt.deletedMemoryIds.length : 0;
       const planOps = plan?.operations??[];
-      let groups = 0, replaced = 0, profiles = 0;
+      let groups = 0, replaced = 0, profiles = 0, reclassified = 0;
       for (const op of planOps) {
         if (op?.kind === 'consolidate') { groups += 1; replaced += Array.isArray(op.membershipIds) ? op.membershipIds.length : 0; }
         if (op?.kind === 'synthesize') profiles += 1;
+        if (op?.kind === 'reclassify') reclassified += op.membershipIds.length;
       }
-      statsDelta = { createdContents: created, replacedMembers: replaced, candidateGroups: groups, profiles, modifiedItems: updated, mutations: created + updated };
+      statsDelta = { createdContents: created, replacedMembers: replaced, candidateGroups: groups, profiles, modifiedItems: updated,
+        reclassifiedMembers:reclassified, deletedContents:deleted, mutations:created+updated+deleted };
     }
     const conclusions=inFlight.map((m:{membership_id:string})=>({
       ...m,status:plan?memberOutcome(plan,m.membership_id):'failed'
@@ -417,13 +432,15 @@ export class OrganizationRequestStore {
       if (unchanged.length) {
         cooledUntil = this.clock() + this.cooldownMs;
         for (const m of unchanged) {
-          const version = (await this.db.get<any>('SELECT version FROM memory_memberships WHERE id = ?', [m.membership_id]))?.version ?? 0;
+          const current=await this.db.get('SELECT version,space_id,memory_type FROM memory_memberships WHERE id=?',[m.membership_id]);
+          if(!current)continue;
           await this.db.run(
             `INSERT INTO organization_cooldowns (membership_id, space_id, memory_type, member_version, assoc_stamp, policy_version, cooled_until, updated_at)
              VALUES (?, ?, ?, ?, (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) FROM memory_associations WHERE member_a_id = ? OR member_b_id = ?), ?, ?, ?)
-             ON CONFLICT(membership_id) DO UPDATE SET member_version = excluded.member_version, assoc_stamp = excluded.assoc_stamp,
+             ON CONFLICT(membership_id) DO UPDATE SET space_id=excluded.space_id,memory_type=excluded.memory_type,
+               member_version = excluded.member_version, assoc_stamp = excluded.assoc_stamp,
                policy_version = excluded.policy_version, cooled_until = excluded.cooled_until, updated_at = excluded.updated_at`,
-            [m.membership_id, row.space_id, row.memory_type, version, m.membership_id, m.membership_id, ORGANIZATION_POLICY_VERSION, cooledUntil, this.clock()]);
+            [m.membership_id, current.space_id, current.memory_type, current.version, m.membership_id, m.membership_id, ORGANIZATION_POLICY_VERSION, cooledUntil, this.clock()]);
         }
       }
       if (statsDelta) {
@@ -434,6 +451,8 @@ export class OrganizationRequestStore {
           candidateGroups: prior.candidateGroups + statsDelta.candidateGroups,
           profiles: prior.profiles + statsDelta.profiles,
           modifiedItems: prior.modifiedItems + statsDelta.modifiedItems,
+          reclassifiedMembers: (prior.reclassifiedMembers??0) + (statsDelta.reclassifiedMembers??0),
+          deletedContents: (prior.deletedContents??0) + (statsDelta.deletedContents??0),
           mutations: prior.mutations + statsDelta.mutations,
         };
         await this.db.run('UPDATE organization_requests SET stats = ? WHERE id = ?', [stableJSON(merged), requestId]);

@@ -57,6 +57,9 @@ export function anchorIssueField(issue: AnchorIssue): string {
 
 export interface AnchorIssue { index: number; constraint: string; fix: string }
 
+/** Save and classification changes must agree on trigger uniqueness. */
+export const anchorTriggerKey=(text:string)=>text.normalize('NFKC').toLowerCase().replace(/\s+/g,' ');
+
 /** A02: indexed anchor diagnosis for the validate preview — never throws.
  * Mirrors every constraint normalizeAnchors enforces (which keeps its throwing
  * shape for the save path) but reports the array index, the exact constraint
@@ -126,7 +129,7 @@ export function diagnoseAnchors(input: unknown, content: string, placements: Arr
         fix: `use one of: ${placements.map(p => `${p.spaceId}/${p.memoryType}`).join(', ') || 'the resolved placements in this preview'}` });
       return;
     }
-    const key = JSON.stringify([anchor.spaceId,anchor.memoryType,anchor.text.normalize('NFKC').toLowerCase().replace(/\s+/g,' ')]);
+    const key = JSON.stringify([anchor.spaceId,anchor.memoryType,anchorTriggerKey(anchor.text)]);
     if (seen.has(key)) {
       issues.push({ index, constraint: 'Duplicate anchor in the same placement', fix: 'remove the duplicate or make the trigger text distinct' });
       return;

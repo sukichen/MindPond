@@ -5,6 +5,7 @@
  * This test never connects to an existing instance.
  */
 import assert from 'node:assert/strict';
+import {verifyOrganizationWorkspace} from './helpers/verify-organization-workspace.mjs';
 import {verifyKnowledgeWorkspace} from './helpers/verify-knowledge-workspace.mjs';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -336,8 +337,14 @@ try{
     await jump('organize');
     await el('#orgOwner').selectOption('user');
     await el('#orgSpace option:nth-child(2)').waitFor({state:'attached'});
+    assert.equal(await el('#orgSpace').inputValue(),'');
+    assert.equal(await el('#orgType').inputValue(),'');
+    assert(await el('#orgSpace').isHidden());
+    await click('#orgFilters summary');
     await el('#orgSpace').selectOption({index:1});
     await el('#orgType').selectOption({index:1});
+    await click('#clearOrgFilters');
+    await click('#orgFilters summary');
     await el('#reviewMode').selectOption('incremental');
     await el('#pagedReview').check();
     await click('#claim');await visible('#orgReading');
@@ -366,6 +373,7 @@ try{
     }
   }
   await verifyKnowledgeWorkspace({root,dir,base,headers,operatorKey,roomId,desktop,phone});
+  await verifyOrganizationWorkspace({base,headers,operatorKey,makeClient});
   assert.deepEqual(issues,[]);
   console.log('PASS desktop and touch usage feedback, restricted API, real follow-up and reviewed JSON download');
   console.log('PASS desktop and touch search, scoped graph round trips, one-use login, shortcut, guide, viewport bounds and browser errors');

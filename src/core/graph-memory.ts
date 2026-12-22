@@ -33,6 +33,9 @@ import { initializeGraphSchema } from './graph-schema.js';
 import { type AssociationBasis, type AssociationEvidence, type Dimension, type ExtractionCaptureContext, type ExtractionJob, type MemoryAssociation, type MemoryEdge, type MemoryEditPatch, type MemoryLayer, type MemoryMembership, type MemoryNode, type MemoryQuery, type MemoryUseReportInput, type MemoryWriteHooks, type OrganizationJob, type OrganizationOperation, type OrganizationPlan, type RecallFeedbackInput, type RecallFeedbackSummary, type RecallResult, type RelatedMemory, type SaveOptions, type SavePreview, type SearchResult, type SearchResults, type WorkContext, type WorkTask, type WorkTaskStatus } from './graph-types.js';
 import { GraphViews } from './graph-views.js';
 import { digest, GrowthStore, normalizeSources, sourceObservationContext, stableJSON, textField, type CheckpointInput, type SourceObservation, type SourceReference, type SynthesizeOperation } from './growth.js';
+import {classificationContext,classificationImpact,movePlacement} from './organization-classification.js';
+import {associationPlacement,edgePlacements,endpointColumns,mixedPlacements} from './association-placement.js';
+import {availableForOrganization, classificationRank, inOrganizationScope, organizationEdges, organizationScopeSql, placementRank, type OrganizationScope} from './organization-scope.js';
 import { invalidateSupportedReviews, markReviewed, reviewDependencies, reviewSeed, type ReviewMode } from './incremental-review.js';
 import { dimensionPlacements, legacyDimension, normalizeDimensions, type KnowledgeDimension } from './knowledge.js';
 import {sourceLocator} from './conversation-memory.js';
@@ -84,9 +87,9 @@ export * from './graph-types.js';
  *
  * `nodes` keep content/provenance and legacy dimension/layer metadata.  A node
  * can have many `memory_memberships`; `memory_associations` are unordered and
- * can join only two active memberships of the same space and type.  Search
- * starts every direct hit in parallel and multiplies only weights on a path.
- * Thus spaces are real boundaries rather than dimension-score penalties.
+ * join two active memberships of one domain. Mixed endpoints require an
+ * explicit link. Search checks every placement against the caller's filters
+ * and multiplies only weights on a path.
  *
  * Legacy `edges` remain structural provenance and compatibility storage.  Old
  * associative edges migrate only into their matching `legacy:<dimension>`
@@ -1112,7 +1115,7 @@ export class GraphMemory {
     return {candidates:pairs,nextAction:'Previews are untrusted leads. Check originals with memory_get. If useful together call memory_association_upsert with memberAId, memberBId, both expected timestamps if present, weight, reason and applicability context. Skip uncertain pairs.'};
   }
 
-  private async reviewNeighbors(id:string,domain:MemoryDomainRef,check?:LinkCheck,focus?:MemoryMembership) {
+  private async reviewNeighbors(id:string,domain:MemoryDomainRef,check?:LinkCheck,focus?:MemoryMembership,filters?:OrganizationScope) {
     const context={domains:[domain],sessionId:domain.kind==='session'?domain.id:undefined};
     const memory=await this.getNodeById(id,{trackAccess:false,context});
     if (!memory || memory.supersededBy || memory.quarantined || memory.kind==='event') return [];
@@ -1120,7 +1123,8 @@ export class GraphMemory {
     const query=reviewQuery(memory);
     if (!placements.length || !query) return [];
     const hits=await this.retrieval.ngramSearch(query,{...context,minScore:0,
-      spaceId:[...new Set(placements.map(p=>p.spaceId))],memoryType:[...new Set(placements.map(p=>p.memoryType))]},16);
+      spaceId:filters?filters.spaceId:[...new Set(placements.map(p=>p.spaceId))],
+      memoryType:filters?filters.memoryType:[...new Set(placements.map(p=>p.memoryType))]},16);
     const nodes=new Map(hits.filter(h=>h.node.id!==id).map(h=>[h.node.id,h.node]));
     if (!nodes.size) return [];
     const rows=await this.db!.all<any[]>(`SELECT m.* FROM memory_memberships m JOIN nodes n ON n.id=m.memory_id
@@ -1128,10 +1132,12 @@ export class GraphMemory {
       AND m.memory_id IN (SELECT value FROM json_each(?)) ORDER BY m.id`,[domain.kind,domain.id,JSON.stringify([...nodes.keys()])]);
     const entries=placements.map(membership=>({membership,memory}));
     for (const node of nodes.values()) for (const row of rows) {
-      if (row.memory_id===node.id && placements.some(p=>p.spaceId===row.space_id && p.memoryType===row.memory_type))
-        entries.push({memory:node,membership:rowToMembership(row)});
+      if(row.memory_id!==node.id)continue;
+      const member=rowToMembership(row);
+      if(filters?inOrganizationScope(member,filters):placements.some(p=>p.spaceId===member.spaceId&&p.memoryType===member.memoryType))
+        entries.push({memory:node,membership:member});
     }
-    return linkCandidates(this.db!,this.maxAssociationDegree,entries,check,id);
+    return linkCandidates(this.db!,this.maxAssociationDegree,entries,{check,focusId:id,allowMixed:filters!==undefined});
   }
 
   /** A02: side-effect-free save validation preview. Mirrors saveMemory's
@@ -1336,8 +1342,9 @@ export class GraphMemory {
   }
   async claimHostWork(spaceId:string,memoryType:string,domain:MemoryDomainRef={kind:'personal',id:'default'}) {return this.growthWrite(() => this.growth.workClaim(spaceId,memoryType,domain));}
   async finishHostWork(input:Parameters<GrowthStore['workFinish']>[0]) {return this.growthWrite(() => this.growth.workFinish(input));}
-  async listHostWork(spaceId:string,memoryType:string,domain:MemoryDomainRef={kind:'personal',id:'default'}) {
-    const rows=await this.db!.all<{id:string;status:string;attempts:number;available_at:number;lease_until:number|null;payload:string;receipt:string|null}[]>('SELECT id,status,attempts,available_at,lease_until,payload,receipt FROM host_work WHERE domain_kind=? AND domain_id=? AND space_id=? AND memory_type=? ORDER BY available_at DESC LIMIT 100',[domain.kind,domain.id,spaceId,memoryType]);
+  async listHostWork(spaceId?:string,memoryType?:string,domain:MemoryDomainRef={kind:'personal',id:'default'}) {
+    const filter=organizationScopeSql({spaceId,memoryType});
+    const rows=await this.db!.all<{id:string;status:string;attempts:number;available_at:number;lease_until:number|null;payload:string;receipt:string|null}[]>(`SELECT id,status,attempts,available_at,lease_until,payload,receipt FROM host_work m WHERE domain_kind=? AND domain_id=? AND ${filter.sql} ORDER BY available_at DESC LIMIT 100`,[domain.kind,domain.id,...filter.params]);
     return rows.map(r=>({...r,payload:JSON.parse(r.payload),receipt:r.receipt ? {...JSON.parse(r.receipt),leaseToken:undefined} : null}));
   }
   /** References belong to the private source. No mutation or backlink is made
@@ -1651,11 +1658,11 @@ export class GraphMemory {
         return { memberAId: first.id, memberBId: second.id, spaceId: 'memory', memoryType };
       }
       if (types.length > 1) throw new MindPondError('invalid_input', 'The memories share multiple active types across different spaces', {
-        nextAction: 'Choose one shared type. Use memory_membership_add to place both memories in the same space and type, then link the returned membership IDs.'
+        nextAction: 'Read both records with memory_get. Select two active memberships for memory_organization_claim and propose associate. Cross-space links need human review.'
       });
     }
     if (!matches.length) throw new MindPondError('invalid_input', 'The two endpoints have no shared active space and memory type', {
-      nextAction: 'Read both memories with memory_get and compare their memberships. Link only within a shared space and type.'
+      nextAction: 'Use memory_get to read both memories. Claim their active membership IDs together with memory_organization_claim and propose associate. Cross-space links need human review.'
     });
     if (matches.length > 1) throw new MindPondError('invalid_input', 'The memories share more than one active space and type', {
       nextAction: 'Use memory_get on both memories. For the intended spaceId and memoryType, pass the matching memberships[].id values.'
@@ -1674,10 +1681,29 @@ export class GraphMemory {
       await this.db!.exec('BEGIN IMMEDIATE');
       try {
         await hooks.authorize?.();
-        if (spaceId === undefined || memoryType === undefined) {
+        if(hooks.existingAssociation){
+          // The workbench can maintain an approved mixed link. Resolve both
+          // placements from its revision while holding the writer lock. Never
+          // fall back to creating a link or adding a membership on mismatch.
+          if(spaceId!==undefined||memoryType!==undefined)
+            throw new MindPondError('invalid_input','An existing link already determines the two placements.');
+          if(context){
+            await this.assertMembershipReadable(memberAId,context);
+            await this.assertMembershipReadable(memberBId,context);
+          }
+          const [a,b]=[memberAId,memberBId].sort();
+          const {id,updatedAt}=hooks.existingAssociation;
+          const link=await this.db!.get<{space_id:string;memory_type:string}>(
+            'SELECT space_id,memory_type FROM memory_associations WHERE id=? AND member_a_id=? AND member_b_id=? AND updated_at=?',
+            [id,a,b,updatedAt]);
+          if(!link)throw new MindPondError('stale_version','关联或分类已经变化，请重新打开记忆核对。');
+          spaceId=link.space_id;memoryType=link.memory_type;
+        }else if (spaceId === undefined || memoryType === undefined) {
           if (spaceId !== undefined || memoryType !== undefined)
             throw new MindPondError('invalid_input', 'Explicit membership links require both spaceId and memoryType');
           ({ memberAId, memberBId, spaceId, memoryType } = await this.resolveAssociationPair(memberAId, memberBId, context, hooks.authorizeAssociation));
+        } else if (!spaceId.trim() || !memoryType.trim()) {
+          throw new MindPondError('invalid_input','Explicit association filters must be nonempty');
         } else if (context) {
           await this.assertMembershipReadable(memberAId, context);
           await this.assertMembershipReadable(memberBId, context);
@@ -1765,10 +1791,11 @@ export class GraphMemory {
       this.db.get<any>(`SELECT * FROM memory_memberships WHERE id = ? AND active = 1`, [memberAId]),
       this.db.get<any>(`SELECT * FROM memory_memberships WHERE id = ? AND active = 1`, [memberBId]),
     ]);
-    if (!a || !b || a.space_id !== spaceId || b.space_id !== spaceId ||
-      a.memory_type !== memoryType || b.memory_type !== memoryType) {
-      throw new Error('Associations require two active members in the same space and memory type');
-    }
+    if(!a||!b||a.memory_id===b.memory_id)throw new Error('Associations require two distinct active memories');
+    const first=rowToMembership(a),second=rowToMembership(b);
+    const placement=associationPlacement(first,second);
+    if(placement.spaceId!==spaceId||placement.memoryType!==memoryType)
+      throw new Error('Association endpoints do not match the specified space and memory type');
     const domains = await this.db.all<any>('SELECT n.domain_kind,n.domain_id FROM memory_memberships m JOIN nodes n ON n.id=m.memory_id WHERE m.id IN (?,?)',[memberAId,memberBId]);
     if (domains.length !== 2 || domains[0].domain_kind !== domains[1].domain_kind || domains[0].domain_id !== domains[1].domain_id)
       throw new Error('Associations cannot cross memory domains');
@@ -1801,15 +1828,17 @@ export class GraphMemory {
     await this.logAction({ action: existing ? 'association_reweighted' : 'association_created', edgeId: id,
       fromId: a.memory_id, toId: b.memory_id, weight: clamped, reason: JSON.stringify({ spaceId, memoryType, basis }) });
     return { id, spaceId, memoryType, memberAId: memberA, memberBId: memberB, weight: clamped,
+      ...(memberA===first.id?mixedPlacements(first,second):mixedPlacements(second,first)),
       createdAt: existing?.created_at ?? now, updatedAt: now, ...await this.associationEvidence(id, memberA, memberB) };
   }
 
 
-  async listSpaces(context?: DomainReadContext, humanOnly = false): Promise<any[]> {
+  async listSpaces(context?: DomainReadContext, humanOnly = false, organization = false): Promise<any[]> {
     const readable = context ? resolveReadDomains(context) : undefined;
     if (readable && !readable.length) return [];
     const where: string[] = [];
     if (humanOnly) where.push(HUMAN_OWNED_NODE_SQL);
+    if (organization) where.push("m.active=1 AND n.superseded_by IS NULL AND n.layer!='L0' AND n.dimension!='event'");
     if (readable) where.push(READABLE_DOMAIN_SQL);
     return this.db!.all('SELECT m.space_id AS spaceId, m.memory_type AS memoryType, SUM(m.active) AS active, COUNT(*) AS total FROM memory_memberships m JOIN nodes n ON n.id = m.memory_id '
       + (where.length ? 'WHERE ' + where.join(' AND ') : '') + ' GROUP BY m.space_id, m.memory_type ORDER BY m.space_id, m.memory_type',
@@ -2028,8 +2057,8 @@ export class GraphMemory {
     // Both endpoint domain columns are constrained equal above.
     if (readable) { where.push(READABLE_DOMAIN_SQL); params.push(JSON.stringify(readable)); }
     const rows = await this.db!.all<any>(
-      'SELECT a.*, x.version AS version_a, y.version AS version_b, (SELECT json_group_array(json(e.payload)) FROM association_evidence e WHERE e.association_id = a.id) AS evidence_json, n.id AS memory_a_id, n.content AS content_a, ny.id AS memory_b_id, ny.content AS content_b FROM memory_associations a JOIN memory_memberships x ON x.id = a.member_a_id JOIN memory_memberships y ON y.id = a.member_b_id JOIN nodes n ON n.id = x.memory_id JOIN nodes ny ON ny.id = y.memory_id WHERE ' + where.join(' AND '), params);
-    return rows.map((r: any) => ({ id: r.id, spaceId: r.space_id, memoryType: r.memory_type,
+      'SELECT a.*, '+endpointColumns+', x.version AS version_a, y.version AS version_b, (SELECT json_group_array(json(e.payload)) FROM association_evidence e WHERE e.association_id = a.id) AS evidence_json, n.id AS memory_a_id, n.content AS content_a, ny.id AS memory_b_id, ny.content AS content_b FROM memory_associations a JOIN memory_memberships x ON x.id = a.member_a_id JOIN memory_memberships y ON y.id = a.member_b_id JOIN nodes n ON n.id = x.memory_id JOIN nodes ny ON ny.id = y.memory_id WHERE ' + where.join(' AND '), params);
+    return rows.map((r: any) => ({ id: r.id, spaceId: r.space_id, memoryType: r.memory_type,...edgePlacements(r),
       memberAId: r.member_a_id, memberBId: r.member_b_id, weight: r.weight, createdAt: r.created_at, updatedAt: r.updated_at,
       memoryA: { id: r.memory_a_id, content: r.content_a }, memoryB: { id: r.memory_b_id, content: r.content_b },
       ...this.describeEvidence(JSON.parse(r.evidence_json), new Map([[r.member_a_id, r.version_a], [r.member_b_id, r.version_b]]),r.member_a_id,r.member_b_id) }));
@@ -2052,30 +2081,33 @@ export class GraphMemory {
   }
 
   /** Claim and snapshot selection happen under SQLite's writer lock. */
-  async organizationCandidates(options:{domain?:MemoryDomainRef;spaceId:string;memoryType:string;query?:string;limit?:number;membershipId?:string},check?:LinkCheck) {
-    textField(options.spaceId,'spaceId',128);textField(options.memoryType,'memoryType',128);
-    const domain=normalizeDomain(options.domain);
+  async organizationCandidates(options:OrganizationScope & {domain?:MemoryDomainRef;query?:string;limit?:number;membershipId?:string},check?:LinkCheck) {
+    const filter=organizationScopeSql(options);
+    const domain=normalizeDomain(options.domain,options.domain?.kind==='session'?options.domain.id:undefined);
     const limit=options.limit ?? 8;
     if(!Number.isInteger(limit)||limit<2||limit>24)throw new Error('candidate limit must be 2–24');
-    const focus=options.membershipId ? await this.getMembershipById(options.membershipId,{domains:[domain]}) : undefined;
-    if (focus && (focus.spaceId!==options.spaceId || focus.memoryType!==options.memoryType))
+    const context={domains:[domain],sessionId:domain.kind==='session'?domain.id:undefined};
+    const focus=options.membershipId ? await this.getMembershipById(options.membershipId,context) : undefined;
+    if (focus && !inOrganizationScope(focus,options))
       throw new MindPondError('invalid_input','Focus membership must belong to this space and type');
-    const nearby=focus ? await this.reviewNeighbors(focus.memoryId,domain,check,focus) : [];
-    const hits=options.query ? await this.search({query:options.query,domains:[domain],spaceId:options.spaceId,memoryType:options.memoryType,limit:Math.ceil(limit/2)}) : [];
-    const rows=await this.db!.all<any>("SELECT m.* FROM memory_memberships m JOIN nodes n ON n.id=m.memory_id WHERE m.space_id=? AND m.memory_type=? AND n.domain_kind=? AND n.domain_id=? AND m.active=1 AND n.layer!='L0' AND n.superseded_by IS NULL " +
+    const nearby=focus ? await this.reviewNeighbors(focus.memoryId,domain,check,focus,options) : [];
+    const hits=options.query ? await this.search({query:options.query,...context,spaceId:options.spaceId,memoryType:options.memoryType,limit:Math.ceil(limit/2)}) : [];
+    const rows=await this.db!.all<any>(`SELECT * FROM (SELECT m.*, ${placementRank} placement_rank FROM memory_memberships m JOIN nodes n ON n.id=m.memory_id WHERE ${filter.sql} AND n.domain_kind=? AND n.domain_id=? AND m.active=1 AND n.layer!='L0' AND n.dimension!='event' AND n.superseded_by IS NULL ` +
       // O03/T16: cooled members are not re-surfaced while unchanged (claim filter parity).
       "AND NOT EXISTS (SELECT 1 FROM organization_cooldowns c WHERE c.membership_id = m.id AND c.cooled_until > ? AND c.policy_version = ? AND c.member_version = m.version " +
       "AND c.assoc_stamp = (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) FROM memory_associations WHERE member_a_id = m.id OR member_b_id = m.id)) " +
-      "ORDER BY COALESCE(m.last_reviewed_at,0),m.updated_at,m.id LIMIT ?",[options.spaceId,options.memoryType,domain.kind,domain.id,this.now(),ORGANIZATION_POLICY_VERSION,limit]);
+      ") WHERE placement_rank=1 ORDER BY COALESCE(last_reviewed_at,0),updated_at,id LIMIT ?",[...filter.params,domain.kind,domain.id,this.now(),ORGANIZATION_POLICY_VERSION,limit]);
     const ids=[...new Set([...(focus?[focus.id]:[]),
       ...hits.map(h=>h.membershipPath?.at(-1)).filter((id):id is string=>!!id),
-      ...nearby.map(pair=>pair.memberBId),...rows.map((r:any)=>r.id)])].slice(0,limit);
-    const candidates=[];
+      ...nearby.map(pair=>pair.memberBId),...rows.map((r:any)=>r.id)])];
+    const candidates=[],seen=new Set<string>();
     for (const id of ids) {
-      const row=await this.db!.get<any>('SELECT * FROM memory_memberships WHERE id=? AND active=1 AND space_id=? AND memory_type=?',[id,options.spaceId,options.memoryType]);
-      if (!row) continue;
-      const memory=await this.getNodeById(row.memory_id,{trackAccess:false,context:{domains:[domain]}});
-      if (!memory || memory.supersededBy || memory.layer==='L0') continue;
+      if(candidates.length>=limit)break;
+      const row=await this.db!.get<any>(`SELECT m.* FROM memory_memberships m WHERE m.id=? AND m.active=1 AND ${filter.sql}`,[id,...filter.params]);
+      if (!row||seen.has(row.memory_id)) continue;
+      seen.add(row.memory_id);
+      const memory=await this.getNodeById(row.memory_id,{trackAccess:false,context});
+      if (!memory || memory.supersededBy || memory.layer==='L0'||memory.kind==='event') continue;
       candidates.push({membership:rowToMembership(row),memory:{...memory,embedding:[]},freshness:await this.growth.freshness(id),classes:[] as string[]});
     }
     // O03: cheap pre-LLM eligibility labels — why each candidate surfaced.
@@ -2096,11 +2128,11 @@ export class GraphMemory {
       if(j>=0.6){if(!a.classes.includes('duplicate'))a.classes.push('duplicate');}
       else if(j>=0.2){if(!a.classes.includes('complementary'))a.classes.push('complementary');}
     }
-    const pairs=await linkCandidates(this.db!,this.maxAssociationDegree,candidates,check,focus?.memoryId);
+    const pairs=await linkCandidates(this.db!,this.maxAssociationDegree,candidates,{check,focusId:focus?.memoryId,allowMixed:true});
     return {candidates,linkCandidates:pairs,leased:false};
   }
 
-  private async planReview(options:{domain?:MemoryDomainRef;spaceId:string;memoryType:string},mode:ReviewMode,authorize?:()=>Promise<void>){
+  private async planReview(options:OrganizationScope & {domain?:MemoryDomainRef},mode:ReviewMode,authorize?:()=>Promise<void>){
     await authorize?.();
     const domain=normalizeDomain(options.domain,options.domain?.kind==='session'?options.domain.id:undefined);
     const policy=ORGANIZATION_POLICY_VERSION+':'+(await this.getDimensionConfiguration()).revision;
@@ -2117,17 +2149,18 @@ export class GraphMemory {
   }
 
   async claimOrganizationJob(options: {
-    reviewMode?:ReviewMode;pageSizeChars?:number;
-    domain?: MemoryDomainRef; teamAuthorization?: string; spaceId: string; memoryType: string; maxMembers?: number; leaseMs?: number; membershipIds?: string[];
+    reviewMode?:ReviewMode|'classification';pageSizeChars?:number;requireAll?:boolean;
+    domain?: MemoryDomainRef; teamAuthorization?: string; spaceId?: string; memoryType?: string; maxMembers?: number; leaseMs?: number; membershipIds?: string[];
   },authorize?:()=>Promise<void>,retainedFocus?:OrganizationJob['focus']): Promise<OrganizationJob | null> {
-    const mode=options.reviewMode;
+    const filter=organizationScopeSql(options);
+    const classification=options.reviewMode==='classification';
+    const mode=options.reviewMode==='classification'?undefined:options.reviewMode;
     const pageSizeChars=pageSize(options.pageSizeChars,this.materialBudgetChars);
     if(mode!==undefined && (!['incremental','maintenance'].includes(mode)||options.membershipIds!==undefined))
       throw new MindPondError('invalid_input','Specify incremental or maintenance without explicit membershipIds.');
     const review=mode?await this.planReview(options,mode,authorize):null;
     if(mode&&!review)return null;
     return this.withWriteLock(async () => {
-      if (!options.spaceId?.trim() || !options.memoryType?.trim()) throw new Error('spaceId and memoryType required');
       // A session domain must resolve against its own session id; without the
       // hint normalizeDomain rejects every session-domain claim outright.
       const domain = normalizeDomain(options.domain, options.domain?.kind === 'session' ? options.domain.id : undefined);
@@ -2139,7 +2172,7 @@ export class GraphMemory {
         if (tomb || (state?.status && state.status !== 'active')) return null;
       }
       const requested = options.membershipIds;
-      if (requested && (requested.length < 1 || requested.length > 24 || new Set(requested).size !== requested.length ||
+      if (requested!==undefined && (!Array.isArray(requested) || requested.length < 1 || requested.length > 24 || new Set(requested).size !== requested.length ||
         requested.some(id => typeof id !== 'string'))) throw new Error('Choose 1–24 distinct memberships');
       const max = requested?.length ?? Math.min(24, Math.max(2, Math.floor(options.maxMembers ?? 8)));
       if (!Number.isFinite(max)) throw new Error('Invalid maxMembers');
@@ -2155,20 +2188,34 @@ export class GraphMemory {
         }
         const selection=review?.ids??requested;
         let rows = await this.db!.all<any>(
-          "SELECT m.*, n.content AS candidate_content FROM memory_memberships m JOIN nodes n ON n.id = m.memory_id WHERE m.space_id = ? AND m.memory_type = ? AND n.domain_kind=? AND n.domain_id=? AND m.active = 1 AND n.superseded_by IS NULL AND n.layer != 'L0' " +
+          `SELECT candidates.*, (SELECT content FROM nodes WHERE id=candidates.memory_id) candidate_content FROM (
+           SELECT m.*, ${classification?classificationRank:placementRank} placement_rank
+           ${classification?',COUNT(*) OVER (PARTITION BY m.space_id,m.memory_type) class_size':''}
+           FROM memory_memberships m JOIN nodes n ON n.id=m.memory_id WHERE ${filter.sql}
+           AND n.domain_kind=? AND n.domain_id=? AND m.active=1 AND n.superseded_by IS NULL AND n.layer!='L0' AND n.dimension!='event' ` +
           (selection ? 'AND m.id IN (' + selection.map(() => '?').join(',') + ') ' : '') +
-          "AND NOT EXISTS (SELECT 1 FROM organization_job_members jm JOIN organization_jobs j ON j.id = jm.job_id WHERE jm.membership_id = m.id AND j.status = 'leased' AND j.lease_expires_at >= ?) " +
+          `AND ${availableForOrganization} ` +
           // O03/T16: no_change-cooled members whose content, associations and
           // policy versions are all unchanged stay out of rotation until the
           // cooldown expires or any version moves.
           (review ? "" : "AND NOT EXISTS (SELECT 1 FROM organization_cooldowns c WHERE c.membership_id = m.id AND c.cooled_until > ? AND c.policy_version = ? AND c.member_version = m.version " +
           "AND c.assoc_stamp = (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) FROM memory_associations WHERE member_a_id = m.id OR member_b_id = m.id)) ") +
-          "ORDER BY COALESCE(m.last_reviewed_at, 0), m.updated_at, m.id LIMIT ?",
-          [options.spaceId, options.memoryType, domain.kind, domain.id, ...(selection ?? []), now, ...(review?[]:[now, ORGANIZATION_POLICY_VERSION]), selection?.length??Math.min(192, max * 12)]);
-        if(review)rows=rows.sort((a:{id:string},b:{id:string})=>review.ids.indexOf(a.id)-review.ids.indexOf(b.id)).slice(0,max);
-        else if (!requested) rows=reviewBatch(rows,max);
-        if (requested && rows.length !== requested.length) throw new Error('Selected members are unavailable, leased, or outside this space/type');
-        if (rows.length < (review||requested?.length===1?1:2))return null;
+          `) candidates ${selection?'':'WHERE placement_rank=1'} ORDER BY COALESCE(last_reviewed_at,0),
+          ${classification?'class_size,space_id,memory_type,':''} updated_at, id LIMIT ?`,
+          [...filter.params, domain.kind, domain.id, ...(selection ?? []), now, ...(review?[]:[now, ORGANIZATION_POLICY_VERSION]), selection?.length??Math.min(192, max * 12)]);
+        if(selection){
+          // Keep the focus/dependency (or the user's chosen entrance) even
+          // when search also found a different placement of the same body.
+          const seen=new Set<string>();
+          rows.sort((a:{id:string},b:{id:string})=>selection.indexOf(a.id)-selection.indexOf(b.id));
+          rows=rows.filter((r:{memory_id:string})=>{
+            if(seen.has(r.memory_id))return false;
+            seen.add(r.memory_id);
+            return true;
+          }).slice(0,max);
+        }else rows=reviewBatch(rows,max);
+        if(requested && rows.length!==requested.length)throw new Error('Selected members are unavailable, leased, or outside this space/type or owner. Choose one membership per memory.');
+        if(!rows.length)return null;
         const members: OrganizationJob['members'] = [];
         for (const row of rows) {
           const memory = await this.getNodeById(row.memory_id, { trackAccess: false });
@@ -2177,9 +2224,11 @@ export class GraphMemory {
             ? await this.growth.profileGet(row.id, { limit: 100 }) : undefined;
           members.push({ membership: rowToMembership(row), memory: { ...memory, embedding: [] }, ...(profileDetails ? { profileDetails } : {}) });
         }
-        const allAssociations = await this.listAssociations(undefined, { membershipIds: members.map(m => m.membership.id) });
+        const allAssociations=organizationEdges(await this.listAssociations(undefined,
+          {membershipIds:members.map(m=>m.membership.id)}),options);
         const job: OrganizationJob = {
           id: crypto.randomUUID(), domain, spaceId: options.spaceId, memoryType: options.memoryType,
+          ...(classification?{classificationReview:true}:{}),
           ...(review?{focus:review.focus}:retainedFocus&&requested?.includes(retainedFocus.membershipId)?{focus:retainedFocus}:{}),
           status: 'leased', attempts: 1, createdAt: now,
           leaseExpiresAt: now + Math.max(10_000, Math.min(1_800_000, options.leaseMs ?? 300_000)),
@@ -2205,17 +2254,27 @@ export class GraphMemory {
             job.members=next;
             job.associations=associations;
           }
+          if(requested&&options.requireAll&&job.members.length!==requested.length)
+            throw new MindPondError('material_over_budget','无法完整放入全部已选记忆。请勾选「分页阅读长材料」或减少选择。');
           if(!job.members.length)throw new MindPondError('material_over_budget','Selected material exceeds the single-call budget.',
             {nextAction:'Use an interactive claim or review with pageSizeChars and acknowledge the complete material, or choose fewer members.'});
-          const pairs=await linkCandidates(this.db!,this.maxAssociationDegree,job.members);
+          const pairs=await linkCandidates(this.db!,this.maxAssociationDegree,job.members,{allowMixed:true});
           if(pairs.length&&JSON.stringify(organizationInput({...job,linkCandidates:pairs})).length<=this.materialBudgetChars)
             job.linkCandidates=pairs;
+        }
+        if(classification){
+          // Guidance uses only spare capacity. Never drop a source to fit it.
+          const context=await classificationContext(this.db!,job);
+          const full={...job,classificationContext:context};
+          if(pageSizeChars?JSON.stringify(organizationMaterial(full)).length<=4_000_000
+            :JSON.stringify(organizationInput(full)).length<=this.materialBudgetChars)
+            job.classificationContext=context;
         }
         const kept=job.members;
         const ids=new Set(kept.map(m=>m.membership.id));
         await this.db!.run(
           "INSERT INTO organization_jobs (id, domain_kind, domain_id, space_id, memory_type, status, created_at, updated_at, lease_expires_at, attempts) VALUES (?, ?, ?, ?, ?, 'leased', ?, ?, ?, 1)",
-          [job.id, domain.kind, domain.id, job.spaceId, job.memoryType, now, now, job.leaseExpiresAt]);
+          [job.id, domain.kind, domain.id, job.spaceId??'', job.memoryType??'', now, now, job.leaseExpiresAt]);
         for (let i = 0; i < kept.length; i++) await this.db!.run(
           'INSERT INTO organization_job_members (job_id, membership_id, version, position) VALUES (?, ?, ?, ?)',
           [job.id, kept[i].membership.id, kept[i].membership.version, i]);
@@ -2274,7 +2333,7 @@ export class GraphMemory {
           return { status: 'completed' as const, ...(payload?.receipt ? { receipt: JSON.parse(payload.receipt) } : {}) };
         }
         if (!row.cancelled_at) {
-          await this.db!.run("UPDATE organization_jobs SET cancelled_at = ?, updated_at = ? WHERE id = ? AND status = 'leased' AND cancelled_at IS NULL",
+          await this.db!.run("UPDATE organization_jobs SET cancelled_at = ?, lease_expires_at = 0, updated_at = ? WHERE id = ? AND status = 'leased' AND cancelled_at IS NULL",
             [this.now(), this.now(), jobId]);
           await this.logAction({ action: 'organization_job_cancelled', reason: 'job=' + jobId });
         }
@@ -2325,45 +2384,51 @@ export class GraphMemory {
       const body = await this.getNodeById(memory.id, { trackAccess: false });
       if (!current || !current.active || current.version !== membership.version || !body ||
         body.content !== memory.content || body.updatedAt!==memory.updatedAt || body.supersededBy || !sameDomain(body.domain,job.domain) ||
-        current.space_id !== job.spaceId || current.memory_type !== job.memoryType)
+        current.memory_id!==memory.id || current.space_id!==membership.spaceId || current.memory_type!==membership.memoryType || !inOrganizationScope(membership,job))
         throw new Error('stale_snapshot: memory changed; claim fresh material');
     }
     const replaced = new Set<string>();
     for (const op of plan.operations) {
-      if (!op || !['keep', 'defer', 'associate', 'consolidate', 'synthesize','reanchor','add_dimensions'].includes(op.kind) ||
+      if (!op || !['keep','defer','associate','consolidate','synthesize','reanchor','add_dimensions','reclassify','discard'].includes(op.kind) ||
         !Array.isArray(op.membershipIds) || !op.membershipIds.length ||
         new Set(op.membershipIds).size !== op.membershipIds.length ||
         op.membershipIds.some(id => typeof id !== 'string' || !byId.has(id)))
         throw new Error('Invalid operation or membership outside issued snapshot');
       if (op.reason !== undefined && typeof op.reason !== 'string') throw new Error('reason must be text');
+      const {spaceId,memoryType}=byId.get(op.membershipIds[0])!.membership;
+      if(op.kind==='consolidate'||op.kind==='synthesize'){
+        const ids=op.kind==='synthesize'&&op.targetMembershipId?[...op.membershipIds,op.targetMembershipId]:op.membershipIds;
+        if(ids.some(id=>!byId.has(id)||!inOrganizationScope(byId.get(id)!.membership,{spaceId,memoryType})))
+          throw new MindPondError('invalid_input','合并正文和生成画像需要同一分类范围及类型。不同分类可直接关联，或先迁移分类后再合并。');
+      }
       if(op.kind==='add_dimensions'){
         const id=op.membershipIds[0],memory=byId.get(id)!.memory;
         const previous=memory.dimensions??[memory.dimension];
         if(op.membershipIds.length!==1||!op.reason?.trim()||op.reason.length>2000||
-           !Array.isArray(op.dimensions)||!op.dimensions.length||!previous.includes(job.memoryType)||
+           !Array.isArray(op.dimensions)||!op.dimensions.length||!previous.includes(memoryType)||
            previous.length+op.dimensions.length>10||plan.operations.filter(x=>x.kind==='add_dimensions'&&x.membershipIds.includes(id)).length!==1)
           throw new MindPondError('invalid_input','Add only new configured dimensions to one issued knowledge member, with a reason (10 total).');
         normalizeDimensions([...previous,...op.dimensions],memory.dimension);
         await this.assertDimensions(op.dimensions);
         const memberships=await this.getMemberships(memory.id);
-        if(memberships.some(m=>m.active&&m.spaceId!==job.spaceId || m.spaceId===job.spaceId&&op.dimensions.includes(m.memoryType)))
+        if(memberships.some(m=>m.active&&m.spaceId!==spaceId || m.spaceId===spaceId&&op.dimensions.includes(m.memoryType)))
           throw new MindPondError('invalid_input','Cannot alter shared bodies or reactivate a previous membership through organization.');
       }
       if(op.kind==='reanchor' || op.kind==='consolidate' || op.kind==='synthesize') {
         if(op.kind==='reanchor' && (op.membershipIds.length!==1 || !op.reason?.trim() || !Array.isArray(op.anchors)))throw new Error('reanchor requires one member, anchors and a reason');
         const memory=byId.get(op.membershipIds[0])!.memory;
-        normalizeAnchors(op.anchors,op.kind==='reanchor'?memory.content:op.content,[{spaceId:job.spaceId,memoryType:job.memoryType}]);
+        normalizeAnchors(op.anchors,op.kind==='reanchor'?memory.content:op.content,[{spaceId:spaceId,memoryType:memoryType}]);
         if(op.kind!=='reanchor' && op.dimensions!==undefined) {
           const dimensions=normalizeDimensions(op.dimensions,memory.dimension);
           await this.assertDimensions(dimensions,memory.dimensions);
-          if ((await this.getDimensionConfiguration()).definitions.some(d=>d.id===job.memoryType) && !dimensions.includes(job.memoryType as KnowledgeDimension))throw new Error('Output dimensions must retain the issued dimension');
+          if ((await this.getDimensionConfiguration()).definitions.some(d=>d.id===memoryType) && !dimensions.includes(memoryType as KnowledgeDimension))throw new Error('Output dimensions must retain the issued dimension');
           if(op.kind==='synthesize' && op.targetMembershipId) {
             const target=byId.get(op.targetMembershipId);
             if(target && JSON.stringify([...dimensions].sort())!==JSON.stringify([...(target.memory.dimensions??[])].sort()))throw new Error('Edit profile dimensions separately before claiming organization');
           }
         }
         const target=op.kind==='reanchor'?op.membershipIds[0]:op.kind==='synthesize'?op.targetMembershipId:undefined;
-        if(op.anchors!==undefined && target && (byId.get(target)!.memory.anchors??[]).filter(a=>a.spaceId!==job.spaceId || a.memoryType!==job.memoryType).length+op.anchors.length>6)throw new Error('anchors exceed the memory-wide limit of 6');
+        if(op.anchors!==undefined && target && (byId.get(target)!.memory.anchors??[]).filter(a=>a.spaceId!==spaceId || a.memoryType!==memoryType).length+op.anchors.length>6)throw new Error('anchors exceed the memory-wide limit of 6');
       }
       if (op.kind === 'associate' && (op.membershipIds.length !== 2 || !Number.isFinite(op.weight) || op.weight < 0 || op.weight > 1))
         throw new Error('associate requires two distinct members and weight 0–1');
@@ -2398,21 +2463,22 @@ export class GraphMemory {
     const before = job.associations ?? [];
     const signature = (edges: MemoryAssociation[]) => JSON.stringify(edges.map(e => [e.id, e.weight, e.updatedAt]).sort());
     if (signature(before) !== signature(currentAssociations)) throw new Error('stale_snapshot: associations changed; claim fresh material');
-    return { job, replaced, dropped, resolved:plan };
+    const classification=await classificationImpact(this.db!,job,plan);
+    return { job, replaced, dropped, resolved:plan,classification };
   }
 
   async validateOrganizationPlan(jobId: string, plan: OrganizationPlan,authorize?:()=>Promise<void>) {
     return this.withWriteLock(async () => {
       await authorize?.();
-      const { job, replaced, dropped,resolved } = await this.checkOrganizationPlan(jobId, plan);
+      const { job, replaced, dropped,resolved,classification } = await this.checkOrganizationPlan(jobId, plan);
       const impact=organizationImpact(job,resolved);
       if(dropped.length)impact.warnings.push('外部关联及依据会迁移到新记忆并标为待复核。合并后指向自身的关联归入来源记录。权重取最大值，不累加。');
       return { valid: true, spaceId: job.spaceId, memoryType: job.memoryType,
-        operations: resolved.operations, replacedMembershipIds: [...replaced], removedAssociations: dropped,...impact };
+        operations: resolved.operations, replacedMembershipIds: [...replaced], removedAssociations:organizationEdges(dropped,job),...impact,...(classification?{classification}:{}) };
     });
   }
 
-  async commitOrganizationPlan(jobId: string, plan: OrganizationPlan, teamAuthorization?: string, execution?: { deadlineAt: number; signal?: AbortSignal },hooks:MemoryWriteHooks={}): Promise<{ createdMemoryIds: string[]; updatedMemoryIds?: string[] }> {
+  async commitOrganizationPlan(jobId: string, plan: OrganizationPlan, teamAuthorization?: string, execution?: { deadlineAt: number; signal?: AbortSignal },hooks:MemoryWriteHooks={}): Promise<{ createdMemoryIds: string[]; updatedMemoryIds?: string[]; deletedMemoryIds?:string[] }> {
     const prepared=new Map<OrganizationOperation,Awaited<ReturnType<AnchorStore['prepare']>>>();
     const snapshot=await this.getOrganizationJob(jobId);
     // Resolve before preparation and receipt checks. Durable plans and receipts
@@ -2423,9 +2489,11 @@ export class GraphMemory {
     if(snapshot?.pageSizeChars&&snapshot.status==='leased')await requireOrganizationPages(this.db!,snapshot);
     if(snapshot && Array.isArray(plan?.operations))for(const op of plan.operations) {
       if((op.kind==='reanchor' || op.kind==='consolidate' || op.kind==='synthesize') && op.anchors!==undefined) {
-        const content=op.kind==='reanchor'?snapshot.members.find(m=>m.membership.id===op.membershipIds[0])?.memory.content:op.content;
+        const source=snapshot.members.find(m=>m.membership.id===op.membershipIds[0]);
+        if(!source)throw new Error('Missing anchor source');
+        const content=op.kind==='reanchor'?source.memory.content:op.content;
         if(typeof content!=='string')throw new Error('Missing anchor source content');
-        prepared.set(op,await this.anchors.prepare(normalizeAnchors(op.anchors,content,[{spaceId:snapshot.spaceId,memoryType:snapshot.memoryType}])));
+        prepared.set(op,await this.anchors.prepare(normalizeAnchors(op.anchors,content,[source.membership])));
       }
     }
     return this.withWriteLock(async () => {
@@ -2449,10 +2517,13 @@ export class GraphMemory {
         }
         if (execution && (execution.signal?.aborted || this.now() >= execution.deadlineAt))
           throw new MindPondError('stale_lease', 'execution cancelled or deadline expired before commit', { nextAction: '释放未提交批次；查看请求进度，不重投迟到结果' });
-        const { job, dropped } = await this.checkOrganizationPlan(jobId, plan);
+        const { job, dropped,classification } = await this.checkOrganizationPlan(jobId, plan);
+        if(classification&&hooks.reviewedImpact!==classification.reviewId)
+          throw new MindPondError('scope_denied','分类迁移、清理和跨范围关联需要管理员核对本次预览后确认。');
         await this.assertTeamWrite(job.domain, teamAuthorization, 'organization');
+        if(classification?.changes.some(c=>c.kind==='discard'))await this.assertTeamWrite(job.domain,teamAuthorization,'delete');
         if(job.dimensionPolicy?.revision!==(await this.getDimensionConfiguration()).revision)throw new Error('stale_snapshot: dimension policy changed; claim fresh material');
-    const byId = new Map(job.members.map(m => [m.membership.id, m]));
+        const byId = new Map(job.members.map(m => [m.membership.id, m]));
         const now = this.now();
         const createdMemoryIds: string[] = [];
         const updatedMemoryIds: string[] = [];
@@ -2461,6 +2532,10 @@ export class GraphMemory {
         // where the host listed them. Keep the original plan for exact retry.
         const ordered=[...plan.operations.filter(o=>o.kind==='reanchor'),...plan.operations.filter(o=>o.kind!=='reanchor')];
         for (const op of ordered) {
+          const firstPlacement=byId.get(op.membershipIds[0])!.membership;
+          const {spaceId,memoryType}=op.kind==='associate'
+            ? associationPlacement(firstPlacement,byId.get(op.membershipIds[1])!.membership)
+            : firstPlacement;
           if (op.kind === 'consolidate') {
             const sources = op.membershipIds.map(id => byId.get(id)!.memory);
             const memoryId = crypto.randomUUID();
@@ -2471,7 +2546,7 @@ export class GraphMemory {
             const replacementMemberId = crypto.randomUUID();
             await this.db!.run(
               'INSERT INTO memory_memberships (id, memory_id, space_id, memory_type, active, version, created_at, updated_at, last_reviewed_at) VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?)',
-              [replacementMemberId, memoryId, job.spaceId, job.memoryType, now, now, now]);
+              [replacementMemberId, memoryId, spaceId, memoryType, now, now, now]);
             for (const memberId of op.membershipIds) {
               replacements.set(memberId, replacementMemberId);
               await this.db!.run('UPDATE memory_memberships SET active = 0, version = version + 1, updated_at = ?, last_reviewed_at = ? WHERE id = ?', [now, now, memberId]);
@@ -2483,7 +2558,7 @@ export class GraphMemory {
             createdMemoryIds.push(memoryId);
             const dimensions=op.dimensions??sources[0].dimensions??normalizeDimensions(undefined,sources[0].dimension);
             await this.db!.run('UPDATE nodes SET dimensions=?,primary_dimension=? WHERE id=?',[JSON.stringify(dimensions),dimensions[0],memoryId]);
-            for(const placement of dimensionPlacements([{spaceId:job.spaceId,memoryType:job.memoryType}],dimensions,job.memoryType))await this.addMembershipLocked(memoryId,placement.spaceId,placement.memoryType);
+            for(const placement of dimensionPlacements([{spaceId,memoryType}],dimensions,memoryType))await this.addMembershipLocked(memoryId,placement.spaceId,placement.memoryType);
             if(prepared.has(op))await this.anchors.replace(memoryId,op.content.trim(),prepared.get(op)!);
           } else if (op.kind === 'synthesize') {
             const first = byId.get(op.membershipIds[0])!.memory;
@@ -2498,32 +2573,32 @@ export class GraphMemory {
               await this.db!.run("INSERT INTO nodes(id,dimension,layer,content,importance,tags,source,domain_kind,domain_id,session_id,created_at,updated_at) VALUES (?,?,'L1',?,?,?,'synthesis',?,?,?,?,?)",
                 [memoryId,legacyDimension(first.dimension),op.content.trim(),op.importance ?? 5,JSON.stringify(op.tags ?? []),job.domain.kind,job.domain.id,first.sessionId ?? null,now,now]);
               await this.db!.run('INSERT INTO memory_memberships(id,memory_id,space_id,memory_type,active,version,created_at,updated_at,last_reviewed_at) VALUES (?,?,?,?,1,1,?,?,?)',
-                [memberId,memoryId,job.spaceId,job.memoryType,now,now,now]);
+                [memberId,memoryId,spaceId,memoryType,now,now,now]);
               createdMemoryIds.push(memoryId);
             }
             await this.growth.recordProfile(memberId,op,byId);
             const dimensions=op.dimensions??target?.memory.dimensions??first.dimensions??normalizeDimensions(undefined,first.dimension);
             await this.db!.run('UPDATE nodes SET dimensions=?,primary_dimension=? WHERE id=?',[JSON.stringify(dimensions),dimensions[0],memoryId]);
-            if(!target)for(const placement of dimensionPlacements([{spaceId:job.spaceId,memoryType:job.memoryType}],dimensions,job.memoryType))await this.addMembershipLocked(memoryId,placement.spaceId,placement.memoryType);
-            if(prepared.has(op))await this.anchors.replace(memoryId,op.content.trim(),prepared.get(op)!,{spaceId:job.spaceId,memoryType:job.memoryType});
+            if(!target)for(const placement of dimensionPlacements([{spaceId,memoryType}],dimensions,memoryType))await this.addMembershipLocked(memoryId,placement.spaceId,placement.memoryType);
+            if(prepared.has(op))await this.anchors.replace(memoryId,op.content.trim(),prepared.get(op)!,{spaceId,memoryType});
           } else if(op.kind==='add_dimensions'){
             const memory=byId.get(op.membershipIds[0])!.memory;
             const dimensions=normalizeDimensions([...(memory.dimensions??[memory.dimension]),...op.dimensions],memory.dimension);
             await this.db!.run('UPDATE nodes SET dimensions=?,updated_at=? WHERE id=?',
               [JSON.stringify(dimensions),Math.max(now,memory.updatedAt+1),memory.id]);
-            for(const dimension of op.dimensions)await this.addMembershipLocked(memory.id,job.spaceId,dimension);
+            for(const dimension of op.dimensions)await this.addMembershipLocked(memory.id,spaceId,dimension);
             updatedMemoryIds.push(memory.id);
           } else if(op.kind==='reanchor') {
             const memory=byId.get(op.membershipIds[0])!.memory;
-            await this.anchors.replace(memory.id,memory.content,prepared.get(op)!,{spaceId:job.spaceId,memoryType:job.memoryType});
+            await this.anchors.replace(memory.id,memory.content,prepared.get(op)!,{spaceId,memoryType});
             await this.db!.run('UPDATE nodes SET updated_at=? WHERE id=?',[Math.max(now,memory.updatedAt+1),memory.id]);updatedMemoryIds.push(memory.id);
           } else if (op.kind === 'associate') {
-            await this.upsertAssociationLocked(op.membershipIds[0], op.membershipIds[1], job.spaceId, job.memoryType, op.weight, op,hooks.authorizeAssociation);
+            await this.upsertAssociationLocked(op.membershipIds[0], op.membershipIds[1], spaceId, memoryType, op.weight, op,hooks.authorizeAssociation);
           }
           for (const id of op.membershipIds) await this.db!.run('UPDATE memory_memberships SET last_reviewed_at = ? WHERE id = ?', [now, id]);
           // M03.c: audit rows must not carry full bodies — content/profile
           // payloads are stripped so the log API can never re-serve purged text.
-          const opMeta: Record<string, unknown> = { jobId, spaceId: job.spaceId, memoryType: job.memoryType };
+          const opMeta: Record<string, unknown> = {jobId,spaceId,memoryType};
           for (const [key, value] of Object.entries(op)) {
             if (key !== 'content' && key !== 'profile' && key!=='anchors') opMeta[key] = value;
           }
@@ -2556,14 +2631,30 @@ export class GraphMemory {
           await this.db!.run('INSERT INTO memory_action_log (ts, action, edge_id, reason) VALUES (?, ?, ?, ?)',
             [now, 'association_deleted', edge.id, JSON.stringify({ jobId, reason: 'endpoint consolidated', ...edge })]);
         }
+        // All other plan operations refer to the original issued endpoints.
+        // Move them last, so the order of association and migration proposals
+        // never changes which edges survive. SQLite rolls back the whole plan.
+        const deletedMemoryIds:string[]=[];
+        for(const change of classification?.changes??[]){
+          if(change.kind==='reclassify'){
+            await movePlacement(this.db!,change,now);
+            updatedMemoryIds.push(change.memoryId);
+          }else{
+            const op=plan.operations.find(o=>o.kind==='discard'&&o.membershipIds.includes(change.membershipId))!;
+            await this.deleteMemoryRows({nodeId:change.memoryId},op.reason,deletedMemoryIds);
+          }
+          await this.db!.run('INSERT INTO memory_action_log(ts,action,node_id,domain_kind,domain_id,reason) VALUES(?,?,?,?,?,?)',
+            [now,'organization_classification_applied',change.memoryId,job.domain.kind,job.domain.id,stableJSON({jobId,...change})]);
+        }
         const reviewed=new Set(plan.operations.length ? plan.operations.flatMap(op=>op.kind==='defer'?[]:op.membershipIds) : job.members.map(m=>m.membership.id));
         for(const op of plan.operations) if(op.kind==="synthesize" && op.targetMembershipId) reviewed.add(op.targetMembershipId);
         await markReviewed(this.db!,job,reviewed,ORGANIZATION_POLICY_VERSION+':'+job.dimensionPolicy?.revision,now);
-        const receipt = { createdMemoryIds, ...(updatedMemoryIds.length ? {updatedMemoryIds:[...new Set(updatedMemoryIds)]} : {}) };
+        const receipt = { createdMemoryIds, ...(updatedMemoryIds.length ? {updatedMemoryIds:[...new Set(updatedMemoryIds)]} : {}),...(deletedMemoryIds.length?{deletedMemoryIds}:{}) };
         await this.db!.run("UPDATE organization_jobs SET status = 'completed', updated_at = ?, lease_expires_at = NULL WHERE id = ?", [now, jobId]);
         await this.db!.run('UPDATE organization_payloads SET plan = ?, receipt = ? WHERE job_id = ?', [JSON.stringify(plan), JSON.stringify(receipt), jobId]);
         await this.db!.run("UPDATE memory_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'index_generation'");
         await this.db!.exec('COMMIT');
+        for(const id of deletedMemoryIds){this.vectorIndex.remove(id);this.zhVectorIndex?.remove(id);}
         if (createdMemoryIds.length || updatedMemoryIds.length) this.scheduleEmbeddingBackfill();
         return receipt;
       } catch (error) { await this.db!.exec('ROLLBACK'); throw error; }
@@ -3107,7 +3198,7 @@ export class GraphMemory {
   }
 
   /** The caller owns the write transaction. A source session_id is not ownership. */
-  private async deleteMemoryRows(target: {nodeId:string}|{sessionId:string}, reason?: string) {
+  private async deleteMemoryRows(target: {nodeId:string}|{sessionId:string}, reason?: string,afterCommit?:string[]) {
     const db=this.db!, now=Date.now();
     const [where,key]='nodeId' in target ? ['id=?',target.nodeId] : ["domain_kind='session' AND domain_id=?",target.sessionId];
     const selected=`SELECT id FROM nodes WHERE ${where}`;
@@ -3133,10 +3224,11 @@ export class GraphMemory {
       SELECT ?,'node_deleted',id,domain_kind,domain_id,? FROM nodes WHERE ${where}`,[now,reason??null,key]);
     const deleted=await db.all<{id:string}[]>(`DELETE FROM nodes WHERE ${where} RETURNING id`,[key]);
     for(const {id} of deleted) {
+      if(afterCommit){afterCommit.push(id);continue;}
       this.vectorIndex.remove(id);
       this.zhVectorIndex?.remove(id);
     }
-    if(deleted.length)await this.bumpIndexGeneration();
+    if(deleted.length&&!afterCommit)await this.bumpIndexGeneration();
     return deleted.length;
   }
 

@@ -21,6 +21,10 @@ export function checkCombinedOperations(plan:OrganizationPlan){
       const prior=uses.get(id)??[];
       for(const j of prior){
         const other=plan.operations[j];
+        if(op.kind==='discard'||other.kind==='discard'||
+           (op.kind==='reclassify'&&other.kind!=='associate')||
+           (other.kind==='reclassify'&&op.kind!=='associate'))
+          throw new MindPondError('invalid_input','删除的记忆不能同时做其他操作。每条来源只能迁移一次，可同时提出关联。');
         const defer=op.kind==='defer'||other.kind==='defer';
         const duplicate=op.kind==='reanchor'&&other.kind==='reanchor';
         if(!defer&&!duplicate)continue;
@@ -45,7 +49,8 @@ export function organizationImpact(job:OrganizationJob,plan:OrganizationPlan){
     if(op.kind!=='reanchor')continue;
     const id=op.membershipIds[0];
     const n=job.members.findIndex(r=>r.membership.id===id);
-    const old=(job.members[n].memory.anchors??[]).filter(a=>a.spaceId===job.spaceId&&a.memoryType===job.memoryType);
+    const {membership}=job.members[n];
+    const old=(job.members[n].memory.anchors??[]).filter(a=>a.spaceId===membership.spaceId&&a.memoryType===membership.memoryType);
     const missing=old.filter(a=>!op.anchors.some(b=>b.text.trim()===a.text&&b.basis.trim()===a.basis&&b.turn===a.turn));
     const lostDetails=old.flatMap(a=>(a.details??[]).flatMap((d,i)=>
       op.anchors.some(b=>b.details?.some(v=>v.topic.trim()===d.topic&&v.basis.trim()===d.basis&&v.turn===d.turn))?[]:[a.id+'.'+i]));

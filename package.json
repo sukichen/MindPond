@@ -53,7 +53,7 @@
     "verify:errors": "tsx scripts/verify-errors.ts",
     "verify:trusted-context": "tsx scripts/verify-trusted-context.ts",
     "verify:legacy-consolidation": "tsx scripts/verify-legacy-consolidation.ts",
-    "verify:organize-request": "tsx scripts/verify-organization-request.ts && tsx scripts/verify-incremental-review.ts && tsx scripts/verify-organization-pages.ts && tsx scripts/verify-organization-impact.ts",
+    "verify:organize-request": "tsx scripts/verify-organization-request.ts && tsx scripts/verify-incremental-review.ts && tsx scripts/verify-organization-classification.ts && tsx scripts/verify-organization-pages.ts && tsx scripts/verify-organization-impact.ts",
     "eval:anchors": "tsx scripts/eval-anchors.ts",
     "prepack": "node scripts/prepare-package.mjs",
     "verify:save-preview": "tsx scripts/verify-save-preview.ts",

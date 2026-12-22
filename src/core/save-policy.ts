@@ -100,8 +100,11 @@ without evidence. Credentials and irrelevant personal details are not memory.
 Inspect memory_spaces when choosing a placement. Reuse exact existing spaceId
 and memoryType names; do not invent synonyms or one new space per conversation.
 A space is an independent perspective; memoryType groups compatible memories
-inside it. A body may have multiple deliberate placements. Never create a
-cross-space or cross-type relation, even for the same situation.
+inside it. A body may have multiple deliberate placements. Use related[]
+only when the two memories have a compatible placement. If they have
+different types, save the useful body, then review the two originals in
+memory_organization_claim and propose associate. Cross-space proposals
+need human approval. Never add a type solely to link two records.
 New integrations should supply memberships explicitly. Omitted memberships
 use the legacy:<dimension> compatibility placement; this is not automatic
 semantic classification. Scope names are case-sensitive.

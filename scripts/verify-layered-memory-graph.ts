@@ -70,8 +70,25 @@ try {
   const chosen=aMemory.memberships.find((m:any)=>m.memoryType===otherType);
   assert.equal((await call('memory_action',action(chosen.id,cMemory.id))).association.memoryType,otherType);
   const dMemory=await save('Different classification','direct-d',{dimensions:[otherType]});
-  await denied('memory_action',action(bMemory.id,dMemory.id),'worker','invalid_input');
+  const incompatible=await denied('memory_action',action(bMemory.id,dMemory.id),'worker','invalid_input');
+  assert.match(incompatible.error.nextAction,/memory_organization_claim/);
   assert.equal((await connections(dMemory.id)).total,0);
+  // A role can propose a cleanup, but cannot approve it, even with a valid
+  // preview. An evidence-backed cross-type link can be committed directly.
+  const memberIds=[bMemory.memberships[0].id,dMemory.memberships[0].id];
+  const organize=(tool:string,args:unknown)=>({tool:'memory_organization_'+tool,arguments:args});
+  const {job}=await call('memory_action',organize('claim',{membershipIds:memberIds}));
+  const cleanup={jobId:job.id,plan:{operations:[{kind:'discard',membershipIds:[memberIds[1]],reason:'Isolated fixture'}]}};
+  const proposal=await call('memory_action',organize('validate',cleanup));
+  assert(proposal.classification.reviewId);
+  await denied('memory_action',organize('commit',cleanup),'worker','scope_denied');
+  assert.equal((await get(dMemory.id)).id,dMemory.id);
+  const mixed={jobId:job.id,plan:{operations:[{kind:'associate',membershipIds:memberIds,weight:.75,relation:'complements',...basis}]}};
+  await call('memory_action',organize('commit',mixed));
+  const crossType=(await connections(dMemory.id)).connections[0];
+  assert.equal(crossType.neighbor.id,bMemory.id);
+  assert.deepEqual(new Set([crossType.placementA.memoryType,crossType.placementB.memoryType]),new Set([type,otherType]));
+  assert.equal((await get(dMemory.id)).memberships.length,1);
   const linked=await save('Fixture graph companion: complementary troubleshooting steps','linked',{related:[{memoryId:seed.id,score:0.8,...basis}]});
   assert.equal(linked.edgesCreated,1);
   const edge=(await connections(seed.id)).connections[0];assert.equal(edge.weight,0.8);assert.equal(edge.neighbor.id,linked.id);assert.equal(edge.evidenceCount,1);

@@ -115,7 +115,7 @@ export class GraphViews {
         .slice(0,limit).sort((a,b)=>b.created_at-a.created_at);
     }
     const ids=JSON.stringify(rows.map(r=>r.id));
-    const edges=await this.db.all<any[]>(`SELECT a.*,m.memory_id from_id,t.memory_id to_id FROM memory_associations a
+    const edges=await this.db.all<any[]>(`SELECT a.*,m.memory_id from_id,t.memory_id to_id,m.memory_type type_a,t.memory_type type_b FROM memory_associations a
       JOIN memory_memberships m ON m.id=a.member_a_id JOIN memory_memberships t ON t.id=a.member_b_id
       JOIN nodes ax ON ax.id=m.memory_id JOIN nodes bx ON bx.id=t.memory_id
       WHERE ax.domain_kind=bx.domain_kind AND ax.domain_id=bx.domain_id AND m.active=1 AND t.active=1 AND m.memory_id IN (SELECT value FROM json_each(?)) AND t.memory_id IN (SELECT value FROM json_each(?))
@@ -131,7 +131,7 @@ export class GraphViews {
       logger.debug('Layout vectors unavailable',getErrorMessage(error));
       return undefined;
     }) : undefined;
-    return {nodes,...(similarity?{similarity}:{}),edges:[...edges.map(r=>({...rowToEdge({...r,label:r.memory_type}),kind:'semantic' as const,spaceId:r.space_id})),...references.map(r=>({...rowToEdge({...r,label:'team-reference'}),kind:'semantic' as const,directed:true,spaceId:r.space_id}))],
+    return {nodes,...(similarity?{similarity}:{}),edges:[...edges.map(r=>({...rowToEdge({...r,label:r.memory_type||r.type_a+' ↔ '+r.type_b}),kind:'semantic' as const,spaceId:r.space_id})),...references.map(r=>({...rowToEdge({...r,label:'team-reference'}),kind:'semantic' as const,directed:true,spaceId:r.space_id}))],
       edgeSource:'memory_associations',...(matchIds ? {matchIds} : {}),window:{limit,returned:rows.length,neighborsOnDemand:true}};
   }
 
@@ -146,7 +146,7 @@ export class GraphViews {
       const node=await this.source.getNodeById(id,{trackAccess:false});if(!node)continue;
       if(context && !await this.source.isNodeReadable(node,{...context,includeEvents:true,includeL0:true},false))continue;
       total++;if(neighbors.size>limit)continue;
-      neighbors.set(id,node);edges.push({id:a.id,fromId:nodeId,toId:id,label:a.memoryType,weight:a.weight,createdAt:a.createdAt,kind:'semantic'});
+      neighbors.set(id,node);edges.push({id:a.id,fromId:nodeId,toId:id,label:a.memoryType||a.placementA?.memoryType+' ↔ '+a.placementB?.memoryType,weight:a.weight,createdAt:a.createdAt,kind:'semantic'});
     }
     const references=scope.associationsOnly ? [] : await this.db.all<any[]>(`SELECT r.*,t.memory_id FROM memory_team_references r JOIN memory_memberships m ON m.id=r.source_member_id JOIN memory_memberships t ON t.id=r.target_member_id WHERE m.memory_id=? AND m.active=1 AND t.active=1 ${scope.spaceId?' AND m.space_id=?':''} ${scope.memoryType?' AND m.memory_type=?':''}`,[nodeId,...(scope.spaceId?[scope.spaceId]:[]),...(scope.memoryType?[scope.memoryType]:[])]);
     for(const reference of references) {

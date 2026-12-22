@@ -394,6 +394,12 @@
 .auto-plugin{border-top:1px solid var(--line);padding-top:8px}
 #hintRows>*{margin:0}
 #view-organize .filters{align-items:end}
+.org-controls #orgFilters{border-top:1px solid var(--line);padding-top:12px}
+#orgFilterSummary{margin-inline-start:10px;font-weight:400;overflow-wrap:anywhere}
+#orgSources .org-placement,#view-organize #jobSummary,#planPreview{overflow-wrap:anywhere}
+#orgFilters select,#migrationFields select,.org-controls select{min-width:0;max-width:100%}
+#migrationFields .filters>label{min-width:0}
+#planPreview .org-impact{border-left:3px solid var(--deep);padding:5px 12px}
 #view-organize:has(#orgEditor[hidden]) :is(#release,#renew,#seeAssist),
 #view-organize:has(#orgEditor:not([hidden])) :is(#claim,#showWork,#reviewHelp),
 .recall-actions:has(#assignSelected:disabled) :is(#assignmentCount,#assignSelected){display:none}
@@ -527,6 +533,9 @@
   .modalbody details{padding-inline:10px}
   .modalhead button{min-height:38px}
   .reading-meta small{margin-left:0}
+}
+@media(max-width:540px){
+  .org-controls>.filters>label:not(.check),#migrationFields .filters>label:not(.check){flex-basis:100%}
 }
 @media(max-width:380px){
   #newMemory{padding-inline:8px}

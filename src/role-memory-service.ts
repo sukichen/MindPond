@@ -290,12 +290,12 @@ export function createOwnerMemoryServer(graph: GraphMemory, options: {
         const offset=a.offset??0,rows=all.slice(offset,offset+(a.limit??10));
         return {nodeId:a.nodeId,total:all.length,nextOffset:offset+rows.length<all.length?offset+rows.length:null,connections:await Promise.all(rows.map(async edge=>{
             const neighbor=edge.memoryA!.id===a.nodeId?edge.memoryB!:edge.memoryA!;
-            return {id:edge.id,memberAId:edge.memberAId,memberBId:edge.memberBId,spaceId:edge.spaceId,memoryType:edge.memoryType,weight:edge.weight,updatedAt:edge.updatedAt,evidenceStatus:edge.evidenceStatus,...relativeRelations(edge,a.nodeId),evidenceCount:edge.evidence?.length??0,neighbor:{id:neighbor.id,owner:await graph.memoryOwners.owner(await get(neighbor.id,o)),preview:neighbor.content.slice(0,240),bodyAvailable:neighbor.content.length>240}};
+            return {id:edge.id,memberAId:edge.memberAId,memberBId:edge.memberBId,spaceId:edge.spaceId,memoryType:edge.memoryType,placementA:edge.placementA,placementB:edge.placementB,weight:edge.weight,updatedAt:edge.updatedAt,evidenceStatus:edge.evidenceStatus,...relativeRelations(edge,a.nodeId),evidenceCount:edge.evidence?.length??0,neighbor:{id:neighbor.id,owner:await graph.memoryOwners.owner(await get(neighbor.id,o)),preview:neighbor.content.slice(0,240),bodyAvailable:neighbor.content.length>240}};
         }))};
     });
     tool('memory_association_get','Read one authorized association with its full original evidence and review history. Read both endpoint memories before changing it.',{id},async(a,o)=>association(a.id,o));
     const endpoint=id.describe('Full memory_get id, or memberships[].id to select one active placement.');
-    tool('memory_association_upsert','Link two memories you have read. Use their full memory IDs; if multiple placements match, select memberships[].id from the same space/type. Both memories must have the same owner.',{memberAId:endpoint,memberBId:endpoint,expectedAUpdatedAt:z.number().int().optional(),expectedBUpdatedAt:z.number().int().optional(),weight:z.number().min(0).max(1),...basis},async(a,o,guard)=>{
+    tool('memory_association_upsert','Link two memories you have read. Use their full memory IDs; if multiple placements match, select memberships[].id from the same space/type. Both memories must have the same owner. For different types use memory_organization_claim and propose associate.',{memberAId:endpoint,memberBId:endpoint,expectedAUpdatedAt:z.number().int().optional(),expectedBUpdatedAt:z.number().int().optional(),weight:z.number().min(0).max(1),...basis},async(a,o,guard)=>{
         const ctx=await context(o);
         const target=await graph.officeAssociationTarget(a.memberAId,a.memberBId,ctx);
         if(target)return graph.knowledgeReview.office(target.officeId,{action:'link',

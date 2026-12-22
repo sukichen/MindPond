@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import {associationPlacement,edgePlacements,endpointColumns} from './association-placement.js';
 import { type Database } from 'sqlite';
 import { createModuleLogger } from '../infra/logger.js';
 import { AnchorStore, type AnchorMatch } from './anchors.js';
@@ -218,9 +219,11 @@ export class GraphRetrieval {
         // Ordinary historical associations must obey the same domain rule as new writes.
         // Only an explicit one-way team reference may cross that boundary.
         if(!sameDomain(current.node.domain,neighbor.domain) && !row.source_member_id)continue;
-        // The DB constraints and this guard make crossing dimensions/types
-        // impossible even if a future migration writes a malformed row.
-        if (membership.spaceId !== current.membership.spaceId || membership.memoryType !== current.membership.memoryType) continue;
+        // An ordinary or malformed historical edge cannot become a bridge.
+        // Both endpoints have already passed the caller's scope filters.
+        const placement=associationPlacement(current.membership,membership);
+        if(row.source_member_id ? (!placement.spaceId||!placement.memoryType)
+          : (row.space_id!==placement.spaceId||row.memory_type!==placement.memoryType))continue;
         const neighborScore = current.score * row.weight;
         if (neighborScore < minScore) continue;
         const prior = bestByMembership.get(stateKey(membership.id,current.depth+1)) ?? -1;
@@ -269,10 +272,12 @@ export class GraphRetrieval {
       hit.associationPath = [];
       for (let i = 1; i < (hit.membershipPath?.length ?? 0); i++) {
         const [a, b] = [hit.membershipPath![i - 1], hit.membershipPath![i]].sort();
-        const r = await this.db.get<any>('SELECT * FROM memory_associations WHERE member_a_id = ? AND member_b_id = ?', [a, b]);
+        const r = await this.db.get<any>(`SELECT a.*,${endpointColumns} FROM memory_associations a
+          JOIN memory_memberships x ON x.id=a.member_a_id JOIN memory_memberships y ON y.id=a.member_b_id
+          WHERE a.member_a_id=? AND a.member_b_id=?`, [a, b]);
         if (r) hit.associationPath.push({ id: r.id, spaceId: r.space_id, memoryType: r.memory_type,
           memberAId: a, memberBId: b, weight: r.weight, createdAt: r.created_at, updatedAt: r.updated_at,
-          ...await this.source.associationEvidence(r.id, a, b) });
+          ...edgePlacements(r), ...await this.source.associationEvidence(r.id, a, b) });
         else {
           const reference=await this.db.get<any>('SELECT r.*,m.space_id,m.memory_type,m.version current_source_version,t.version current_target_version FROM memory_team_references r JOIN memory_memberships m ON m.id=r.source_member_id JOIN memory_memberships t ON t.id=r.target_member_id WHERE r.source_member_id=? AND r.target_member_id=?',[hit.membershipPath![i-1],hit.membershipPath![i]]);
           if(reference)hit.associationPath.push({id:reference.id,spaceId:reference.space_id,memoryType:reference.memory_type,memberAId:reference.source_member_id,memberBId:reference.target_member_id,weight:reference.weight,createdAt:reference.created_at,updatedAt:reference.created_at,evidenceStatus:reference.source_version===reference.current_source_version && reference.target_version===reference.current_target_version?'supported':'needs_review',evidence:[{id:reference.id,reason:reference.reason,context:reference.context,createdAt:reference.created_at,memberAId:reference.source_member_id,memberBId:reference.target_member_id,versionA:reference.source_version??0,versionB:reference.target_version??0}]});

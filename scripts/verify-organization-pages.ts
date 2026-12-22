@@ -64,6 +64,8 @@ try{
   const c=await g.saveMemory(body,options);
   const third=c.memberships[0].id;
   const claim={...scope,membershipIds:[first,second,third],pageSizeChars:2741};
+  await assert.rejects(g.claimOrganizationJob({...scope,membershipIds:[first,third],requireAll:true}),
+    e=>e instanceof MindPondError&&e.code==='material_over_budget');
   await assert.rejects(g.claimOrganizationJob({...scope,membershipIds:[third]}),
     e=>e instanceof MindPondError&&e.code==='material_over_budget');
   await assert.rejects(g.claimOrganizationJob({...claim,pageSizeChars:800}),invalid);

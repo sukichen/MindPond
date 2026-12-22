@@ -52,14 +52,16 @@ export class Curation {
   private async sources(jobId:string,targets:SourceVersion[]){
     const rows=await this.db.all<Array<SourceVersion&{preview:string;memoryId:string}>>(
       `SELECT m.id membershipId,m.version,n.id memoryId,n.updated_at updatedAt,substr(n.content,1,220) preview
-       FROM organization_jobs j JOIN memory_memberships m ON m.space_id=j.space_id AND m.memory_type=j.memory_type
+       FROM organization_jobs j JOIN memory_memberships m ON (j.space_id='' OR m.space_id=j.space_id)
+         AND (j.memory_type='' OR m.memory_type=j.memory_type)
        JOIN nodes n ON m.memory_id=n.id AND n.domain_kind='personal' AND n.domain_id=j.domain_id
        WHERE j.id=? AND j.domain_kind='personal' AND j.status='leased' AND j.cancelled_at IS NULL AND j.lease_expires_at>?
        AND m.id IN (SELECT value FROM json_each(?)) AND m.active=1 AND n.superseded_by IS NULL
        AND n.dimension!='event' AND n.layer!='L0'
-       AND NOT EXISTS(SELECT 1 FROM organization_job_members r WHERE r.job_id=j.id AND r.membership_id=m.id)`,
+       AND NOT EXISTS(SELECT 1 FROM organization_job_members r JOIN memory_memberships peer ON peer.id=r.membership_id
+         WHERE r.job_id=j.id AND peer.memory_id=m.memory_id)`,
       [jobId,this.now(),JSON.stringify(targets.map(t=>t.membershipId))]);
-    if(rows.length!==targets.length||!targets.every(t=>rows.some(r=>r.membershipId===t.membershipId&&
+    if(new Set(rows.map(r=>r.memoryId)).size!==targets.length||!targets.every(t=>rows.some(r=>r.membershipId===t.membershipId&&
       r.version===t.version&&r.updatedAt===t.updatedAt)))return null;
     return rows;
   }
@@ -122,6 +124,7 @@ export class Curation {
       const membershipIds=[...old.members.map(m=>m.membership.id),...ask.sources.map(s=>s.membershipId)];
       await this.graph.releaseOrganizationJob(jobId);
       const job=await this.graph.claimOrganizationJob({domain:old.domain,spaceId:old.spaceId,memoryType:old.memoryType,
+        ...(old.classificationReview?{reviewMode:'classification'}:{}),
         membershipIds,pageSizeChars:old.pageSizeChars??48000},undefined,old.focus);
       if(!job||job.members.length!==membershipIds.length)throw changed();
       const transferred=await this.assign((await this.current()).revision,job.id);

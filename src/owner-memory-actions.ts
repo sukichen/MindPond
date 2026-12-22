@@ -155,12 +155,13 @@ export function registerOwnerMemoryActions(api:Options){
   const members=async(ids:string[],o:Actor)=>{
     const rows=await Promise.all(ids.map(id=>graph.getMembershipById(id)));
     const nodes=await Promise.all(rows.map(m=>get(m.memoryId,o)));
-    if(rows.some(m=>m.spaceId!==rows[0].spaceId||m.memoryType!==rows[0].memoryType)||nodes.some(n=>!sameDomain(n.domain,nodes[0].domain)))throw new MindPondError('invalid_input','Organization requires one owner, space and memory type');
+    if(nodes.some(n=>!sameDomain(n.domain,nodes[0].domain)))throw new MindPondError('invalid_input','Organization requires a single owner and memory domain');
     return {rows,nodes};
   };
-  action('memory_organization_candidates','Start at this membership. Find same-owner/type link candidates for joint recall and other unreviewed material. Use directory=true for short previews.',{directory:z.boolean().optional(),membershipId:id,query:z.string().min(1).max(10000).optional(),limit:z.number().int().min(2).max(24).optional()},async(a,o,g)=>{
-    const {rows,nodes}=await members([a.membershipId],o);
-    const found=await graph.organizationCandidates({domain:nodes[0].domain,spaceId:rows[0].spaceId,memoryType:rows[0].memoryType,membershipId:a.membershipId,query:a.query,limit:a.limit},associationHooks(o,g).authorizeAssociation);
+  const filters={spaceId:z.string().trim().min(1).max(128).optional(),memoryType:z.string().trim().min(1).max(128).optional()};
+  action('memory_organization_candidates','Start at this membership. Find same-owner link candidates across types. Optionally narrow by spaceId or memoryType. Use directory=true for short previews.',{...filters,directory:z.boolean().optional(),membershipId:id,query:z.string().min(1).max(10000).optional(),limit:z.number().int().min(2).max(24).optional()},async(a,o,g)=>{
+    const {nodes}=await members([a.membershipId],o);
+    const found=await graph.organizationCandidates({domain:nodes[0].domain,spaceId:a.spaceId,memoryType:a.memoryType,membershipId:a.membershipId,query:a.query,limit:a.limit},associationHooks(o,g).authorizeAssociation);
     await g();
     return a.directory?organizationDirectory(found):found;
   });
@@ -175,20 +176,20 @@ export function registerOwnerMemoryActions(api:Options){
     await g();
     return {...job,linkCandidates};
   }
-  action('memory_organization_review','Use one readable membership to select its owner, space and type. Claim changed knowledge and relevant prior memories, or review aging isolated memories. Set pageSizeChars for complete paged material. Release or commit the returned job.',{
-    pageSizeChars:pageSizeSchema,membershipId:id,reviewMode:z.enum(['incremental','maintenance']).default('incremental'),maxMembers:z.number().int().min(2).max(24).optional()
+  action('memory_organization_review','Use one readable membership to select its owner. Search across types by default. Optional spaceId or memoryType filters narrow the review. Use classification for a cleanup proposal. Set pageSizeChars for complete paged material. Release or commit the returned job.',{
+    ...filters,pageSizeChars:pageSizeSchema,membershipId:id,reviewMode:z.enum(['incremental','maintenance','classification']).default('incremental'),maxMembers:z.number().int().min(2).max(24).optional()
   },async(a,o,g)=>{
-    const {rows,nodes}=await members([a.membershipId],o);
+    const {nodes}=await members([a.membershipId],o);
     const authorize=async()=>{await g();await members([a.membershipId],o);};
-    const job=await graph.claimOrganizationJob({domain:nodes[0].domain,spaceId:rows[0].spaceId,memoryType:rows[0].memoryType,reviewMode:a.reviewMode,maxMembers:a.maxMembers,pageSizeChars:a.pageSizeChars},authorize);
+    const job=await graph.claimOrganizationJob({domain:nodes[0].domain,spaceId:a.spaceId,memoryType:a.memoryType,reviewMode:a.reviewMode,maxMembers:a.maxMembers,pageSizeChars:a.pageSizeChars},authorize);
     await authorize();
     if(job)for(const m of job.members)await get(m.memory.id,o);
     return organizationTask(await visibleJob(job,o,g));
   });
-  action('memory_organization_claim','Claim bounded complete material from 1–24 actual-read memberships of one owner/type. Set pageSizeChars for a directory and mandatory memory_organization_page reads before one validation and commit.',{pageSizeChars:pageSizeSchema,membershipIds:z.array(id).min(1).max(24)},async(a,o,g)=>{
+  action('memory_organization_claim','Claim bounded complete material from 1–24 actual-read memberships of one owner, including different types. Set pageSizeChars for a directory and mandatory memory_organization_page reads before one validation and commit.',{pageSizeChars:pageSizeSchema,membershipIds:z.array(id).min(1).max(24)},async(a,o,g)=>{
     const selected=await members(a.membershipIds,o);
     const authorize=async()=>{await g();await members(a.membershipIds,o);};
-    const job=await graph.claimOrganizationJob({domain:selected.nodes[0].domain,spaceId:selected.rows[0].spaceId,memoryType:selected.rows[0].memoryType,membershipIds:a.membershipIds,pageSizeChars:a.pageSizeChars},authorize);
+    const job=await graph.claimOrganizationJob({domain:selected.nodes[0].domain,membershipIds:a.membershipIds,requireAll:true,pageSizeChars:a.pageSizeChars},authorize);
     await authorize();
     return organizationTask(await visibleJob(job,o,g));
   });
@@ -202,7 +203,7 @@ export function registerOwnerMemoryActions(api:Options){
       for(const memberId of ids){
         const m=job.members.find(m=>m.membership.id===memberId);
         if(!m)throw new MindPondError('invalid_input','Plan references a member outside the claimed snapshot');
-        await writable(m.memory.id,o,g,op.kind==='consolidate'||op.kind==='add_dimensions');
+        await writable(m.memory.id,o,g,['consolidate','add_dimensions','reclassify','discard'].includes(op.kind));
       }
     }
     return job;
@@ -224,10 +225,10 @@ export function registerOwnerMemoryActions(api:Options){
     return request;
   };
   action('memory_organization_requests','List authorized durable organization requests and their honest coverage receipts.',{limit:page.limit},async(a,o)=>graph.organizationRequests.listRequests(await context(o),a.limit));
-  action('memory_organization_request_start','Start a bounded organization pass over the fixed candidate watermark of one authorized membership’s owner/space/type.',{membershipId:id,batchSize:z.number().int().min(1).max(24).optional(),limit:z.number().int().min(1).max(500).optional(),idempotencyKey:key},async(a,o,g)=>{
-    const {rows,nodes}=await members([a.membershipId],o);
+  action('memory_organization_request_start','Start a bounded organization pass for a readable membership’s owner. Optional spaceId and memoryType narrow its fixed candidate watermark. Use reviewMode=classification for category cleanup.',{...filters,membershipId:id,reviewMode:z.literal('classification').optional(),batchSize:z.number().int().min(1).max(24).optional(),limit:z.number().int().min(1).max(500).optional(),idempotencyKey:key},async(a,o,g)=>{
+    const {nodes}=await members([a.membershipId],o);
     const authorize=async()=>{await g();await members([a.membershipId],o);};
-    return graph.organizationRequests.createRequest({domain:nodes[0].domain,spaceId:rows[0].spaceId,memoryType:rows[0].memoryType,batchSize:a.batchSize,limit:a.limit,idempotencyKey:a.idempotencyKey},authorize);
+    return graph.organizationRequests.createRequest({domain:nodes[0].domain,spaceId:a.spaceId,memoryType:a.memoryType,reviewMode:a.reviewMode,batchSize:a.batchSize,limit:a.limit,idempotencyKey:a.idempotencyKey},authorize);
   });
   action('memory_organization_request_next','Resume an authorized request and claim its next bounded snapshot. Waiting and partial are explicit, never reported as completed.',{requestId:id},async(a,o,g)=>{
     const authorize=()=>requestAccess(a.requestId,o,g).then(()=>{});await authorize();

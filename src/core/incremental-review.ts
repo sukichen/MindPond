@@ -1,5 +1,6 @@
 import type { Database } from 'sqlite';
 import type { MemoryDomainRef, OrganizationJob } from './graph-memory.js';
+import {availableForOrganization, organizationScopeSql, type OrganizationScope} from './organization-scope.js';
 
 export type ReviewMode = 'incremental' | 'maintenance';
 export type ReviewFocus = {mode:ReviewMode;membershipId:string;reason:'new'|'changed'|'isolated'|'aging'};
@@ -28,7 +29,8 @@ export const invalidateSupportedReviews = ['UPDATE OF version,active', 'DELETE']
       (SELECT profile_id FROM profile_supports WHERE source_id=OLD.id);
   END;`).join('\n');
 
-export async function reviewSeed(db:Database,domain:MemoryDomainRef,scope:{spaceId:string;memoryType:string},mode:ReviewMode,policy:string,now:number) {
+export async function reviewSeed(db:Database,domain:MemoryDomainRef,scope:OrganizationScope,mode:ReviewMode,policy:string,now:number) {
+  const filter=organizationScopeSql(scope);
   const maintenance=mode==='maintenance';
   const isolated='NOT EXISTS (SELECT 1 FROM memory_associations a WHERE a.member_a_id=m.id OR a.member_b_id=m.id)';
   return db.get<{id:string;memory_id:string;version:number;updated_at:number;reason:ReviewFocus['reason'];content:string;tags:string}>(`
@@ -37,14 +39,13 @@ export async function reviewSeed(db:Database,domain:MemoryDomainRef,scope:{space
         "CASE WHEN m.last_reviewed_at IS NULL AND r.membership_id IS NULL THEN 'new' ELSE 'changed' END"} reason
     FROM memory_memberships m JOIN nodes n ON n.id=m.memory_id
     LEFT JOIN organization_reviews r ON r.membership_id=m.id
-    WHERE m.active=1 AND m.space_id=? AND m.memory_type=? AND n.domain_kind=? AND n.domain_id=?
+    WHERE m.active=1 AND ${filter.sql} AND n.domain_kind=? AND n.domain_id=?
       AND n.superseded_by IS NULL AND n.layer!='L0' AND n.dimension!='event'
-      AND NOT EXISTS(SELECT 1 FROM organization_job_members jm JOIN organization_jobs j ON j.id=jm.job_id
-        WHERE jm.membership_id=m.id AND j.status='leased' AND j.lease_expires_at>=?)
+      AND ${availableForOrganization}
       AND ${maintenance ? 'COALESCE(r.reviewed_at,m.last_reviewed_at,m.created_at) <= ?' :
         '(r.membership_id IS NULL OR r.member_version!=m.version OR r.body_stamp!=n.updated_at OR r.policy!=? OR r.retry_at<=?)'}
     ORDER BY ${maintenance?'('+isolated+') DESC,COALESCE(r.reviewed_at,m.last_reviewed_at,m.created_at)':'m.updated_at DESC'},m.id LIMIT 1`,
-    [scope.spaceId,scope.memoryType,domain.kind,domain.id,now,...(maintenance?[now-7*86400000]:[policy,now])]);
+    [...filter.params,domain.kind,domain.id,now,...(maintenance?[now-7*86400000]:[policy,now])]);
 }
 
 // A new observation can change a conclusion based on much older material.

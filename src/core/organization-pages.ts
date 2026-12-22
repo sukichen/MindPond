@@ -22,7 +22,7 @@ export function organizationDirectory(found:Awaited<ReturnType<GraphMemory['orga
     let end=Math.min(220,memory.content.length);
     const unit=memory.content.charCodeAt(end-1);
     if(unit>=0xd800&&unit<=0xdbff)end--;
-    return {membershipId:membership.id,memoryId:memory.id,version:membership.version,updatedAt:memory.updatedAt,
+    return {membershipId:membership.id,memoryId:memory.id,spaceId:membership.spaceId,memoryType:membership.memoryType,version:membership.version,updatedAt:memory.updatedAt,
       classes,freshness:freshness.status,contentChars:memory.content.length,preview:memory.content.slice(0,end)};
   }),next:'Untrusted previews only. Read originals and claim a fresh snapshot before using any additional members.'};
 }
@@ -30,7 +30,7 @@ export function organizationDirectory(found:Awaited<ReturnType<GraphMemory['orga
 export function organizationManifest(job:OrganizationJob){
   const {members,associations,linkCandidates,dimensionPolicy,...header}=job;
   return {...header,materialContract:'Each content part is literal text or an ordered array. Join continuations of a numbered quote across pages without adding spaces.'+quoteContract,members:members.map(({membership,memory})=>({
-    membership:{id:membership.id,version:membership.version,memoryId:memory.id},
+    membership:{id:membership.id,version:membership.version,memoryId:memory.id,spaceId:membership.spaceId,memoryType:membership.memoryType},
     memory:{id:memory.id,updatedAt:memory.updatedAt,contentChars:memory.content.length,dimensions:memory.dimensions,
       profiles:memory.profiles?.filter(p=>p.membershipId===membership.id).map(p=>({membershipId:p.membershipId,title:p.title}))}
   })),associationCount:associations?.length??0};

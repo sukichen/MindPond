@@ -165,7 +165,7 @@ export async function initializeGraphSchema(
 
     -- v5: canonical memory bodies are separate from their participation in
     -- semantic spaces.  This is deliberately independent from nodes.dimension:
-    -- one body may be a member of many spaces, and no association can span one.
+    -- each endpoint retains its own placement, including after reviewed moves.
     CREATE TABLE IF NOT EXISTS memory_memberships (
       id TEXT PRIMARY KEY,
       memory_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,

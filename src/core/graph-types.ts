@@ -15,6 +15,10 @@ export type { KnowledgeDimension, MemoryAnchor, StoredAnchor };
  * Kept outside model arguments and receipt hashes. */
 export interface MemoryWriteHooks {
   authorize?: () => Promise<void>;
+  /** Manager-approved, preview-specific receipt. Never read from a model plan. */
+  reviewedImpact?: string;
+  /** Revise this exact existing link without creating or redirecting one. */
+  existingAssociation?: {id:string;updatedAt:number};
   authorizeAssociation?: (memoryAId:string, memoryBId:string) => Promise<void>;
   saved?: (id:string) => Promise<void>;
   workingReads?: WorkingReads;
@@ -93,7 +97,7 @@ export interface MemoryMembership {
   lastReviewedAt?: number;
 }
 
-/** An unordered, bidirectional association between two members in one space. */
+/** An unordered, bidirectional association between two placements of one owner. */
 export interface AssociationBasis { relation?: Relation; reason: string; context: string }
 export interface AssociationEvidence extends AssociationBasis {
   id: string; createdAt: number;
@@ -116,8 +120,12 @@ export type SaveOptions = {
 export type SavePreview = Omit<SaveOptions, 'anchors' | 'related'> & { content: string; anchors?: unknown; related?: unknown };
 export interface MemoryAssociation {
   id: string;
+  /** An empty common field means the two explicit placements differ. */
   spaceId: string;
   memoryType: string;
+  placementA?: Pick<MemoryMembership,'spaceId'|'memoryType'>;
+  placementB?: Pick<MemoryMembership,'spaceId'|'memoryType'>;
+  outsideFilters?: boolean;
   memberAId: string;
   memberBId: string;
   weight: number;
@@ -154,9 +162,9 @@ export interface MemoryQuery {
   embedding?: number[];      // optional pre-computed vector for the primary text query
   nodeId?: string;
   dimension?: Dimension | Dimension[];  // search bias filter
-  /** Independent semantic spaces.  Ripple never crosses a space boundary. */
+  /** Every step, including an explicitly reviewed link, must match the filter. */
   spaceId?: string | string[];
-  /** Type inside a space.  Associations only connect equal types. */
+  /** Types permitted at every step of the search. */
   memoryType?: string | string[];
   layer?: MemoryLayer | MemoryLayer[];  // layer filter
   includeL0?: boolean;       // default false — L0 raw records excluded from ripple
@@ -267,8 +275,9 @@ export interface RecallFeedbackSummary {
 export interface OrganizationJob {
   id: string;
   domain: MemoryDomainRef;
-  spaceId: string;
-  memoryType: string;
+  /** Optional selection filters. Actual placements are on each issued member. */
+  spaceId?: string;
+  memoryType?: string;
   status: 'leased' | 'completed';
   attempts: number;
   createdAt: number;
@@ -279,6 +288,13 @@ export interface OrganizationJob {
   members: Array<{ membership: MemoryMembership; memory: MemoryNode; profileDetails?: Awaited<ReturnType<GrowthStore['profileGet']>> }>;
   associations?: MemoryAssociation[];
   focus?: ReviewFocus;
+  classificationReview?: boolean;
+  /** Bounded, filtered suggestions only. Never authorizes another source. */
+  classificationContext?: {
+    spaces: Array<{spaceId:string;active:number}>;
+    types: Array<{memoryType:string;active:number}>;
+    moreSpaces:boolean;moreTypes:boolean;
+  };
   linkCandidates?: LinkCandidate[];
   dimensionPolicy?:Awaited<ReturnType<typeof dimensionPolicy>>;
   growthRevision?: number;
@@ -297,6 +313,8 @@ export interface WorkTask {
 }
 
 export type OrganizationOperation =
+  | {kind:'reclassify';membershipIds:string[];targetSpaceId?:string;targetMemoryType?:string;reason:string}
+  | {kind:'discard';membershipIds:string[];reason:string}
   | {kind:'add_dimensions'; membershipIds:[string]; dimensions:string[]; reason:string}
   | {kind:'reanchor';membershipIds:[string];anchors:MemoryAnchor[];reason:string}
   | SynthesizeOperation

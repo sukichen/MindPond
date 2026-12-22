@@ -91,7 +91,7 @@ export function reviewBatch<T extends {candidate_content:string}>(rows:T[],size:
 /** Advisory pairs only. Count all placements on both endpoints and reserve
  * slots within this suggestion list. A subsequent write repeats all checks. */
 export async function linkCandidates(db:Database, cap:number, members:ReviewMember[],
-    check?:LinkCheck, focusId?:string):Promise<LinkCandidate[]> {
+    {check,focusId,allowMixed=false}:{check?:LinkCheck;focusId?:string;allowMixed?:boolean}={}):Promise<LinkCandidate[]> {
   const entries=members.filter(m=>m.membership.active && !m.memory.supersededBy &&
     !m.memory.quarantined && m.memory.layer!=='L0' && m.memory.kind!=='event');
   const terms=new Map<string,string[]>();
@@ -101,8 +101,11 @@ export async function linkCandidates(db:Database, cap:number, members:ReviewMemb
     if (focusId && a.memory.id!==focusId) continue;
     for (const b of entries.slice(i+1)) {
       if (a.memory.id===b.memory.id || a.memory.domain.kind!==b.memory.domain.kind ||
-          a.memory.domain.id!==b.memory.domain.id || a.membership.spaceId!==b.membership.spaceId ||
-          a.membership.memoryType!==b.membership.memoryType) continue;
+          a.memory.domain.id!==b.memory.domain.id) continue;
+      // Direct save suggestions must work with memory_association_upsert.
+      // Only a reviewed organization plan may connect dissimilar placements.
+      if(!allowMixed&&(a.membership.spaceId!==b.membership.spaceId||
+        a.membership.memoryType!==b.membership.memoryType))continue;
       const shared=overlap(terms.get(a.memory.id)!,terms.get(b.memory.id)!);
       if (shared.length) pairs.push({memoryAId:a.memory.id,memoryBId:b.memory.id,
         memberAId:a.membership.id,memberBId:b.membership.id,shared});

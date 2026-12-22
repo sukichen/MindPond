@@ -470,9 +470,12 @@ app.post('/api/memory/membership', async (req, res) => {
 app.post('/api/memory/association', async (req, res) => {
   try {
     const { memberAId, memberBId, spaceId, memoryType, weight, reason, context, relation, teamAuthorization, expectedAUpdatedAt, expectedBUpdatedAt } = req.body ?? {};
-    if (![memberAId, memberBId, spaceId, memoryType].every(value => typeof value === 'string' && value.trim())) return fail(res, 400, 'memberAId, memberBId, spaceId, memoryType (strings) required');
+    if(req.body?.existingAssociation!==undefined&&!requireMemoryManager(req,res))return;
+    const existingAssociation=z.object({id:z.string().min(1),updatedAt:z.number().int()}).strict().optional().parse(req.body?.existingAssociation);
+    const required=existingAssociation?[memberAId,memberBId]:[memberAId,memberBId,spaceId,memoryType];
+    if (!required.every(value => typeof value === 'string' && value.trim())) return fail(res, 400, 'Both membership IDs and a placement or existing association are required');
     graphMemory.validateAssociationBasis({ reason, context, relation });
-    const association = await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context, relation }, teamAuthorization, callerContext(req, req.body), {expectedAUpdatedAt,expectedBUpdatedAt});
+    const association = await graphMemory.upsertAssociation(memberAId, memberBId, spaceId, memoryType, weight, { reason, context, relation }, teamAuthorization, callerContext(req, req.body), {expectedAUpdatedAt,expectedBUpdatedAt,existingAssociation});
     ok(res, { association });
   } catch (err) { failErr(res, err, 400); }
 });
@@ -903,6 +906,11 @@ app.get('/api/organization/policy', async (_req, res) => {try{ok(res, { policy: 
 
 app.get('/api/memory/spaces', async (req, res) => {
   try {
+    if(req.query.organization==='true'){
+      if(!requireOperator(req,res))return;
+      const owner=await humanOwnerFilter(req,req.query)??await graphMemory.memoryOwners.ownerContext({kind:'user',id:'default'});
+      return ok(res,{spaces:await graphMemory.listSpaces(owner,false,true),domain:owner.domains[0]});
+    }
     if (req.query.ownerRoleId || req.query.ownerOfficeId || req.query.ownerUser !== undefined) {
       if (!requireOperator(req, res)) return;
       const { context, humanOnly } = await catalogOwnerScope(req);
@@ -987,7 +995,7 @@ app.post('/api/organization/claim', async (req, res) => {
       if(ownerContext&&node&&(node.domain.kind!==claim.domain.kind||node.domain.id!==claim.domain.id))throw new MindPondError('invalid_input','Selected memories do not belong to the chosen owner');
       if(node)claim.domain=node.domain;
     }
-    if (req.trusted && CONTEXT_SECRET && claim.domain !== undefined) claim.domain = narrowTrustedDomain(req.trusted, claim.domain);
+    if (req.trusted && CONTEXT_SECRET) claim.domain=narrowTrustedDomain(req.trusted,claim.domain??{kind:'personal',id:'default'},req.trusted.sessionId);
     ok(res, organizationTask(await graphMemory.claimOrganizationJob(claim)));
   }
   catch (err) { failErr(res, err, 409); }
@@ -1010,13 +1018,11 @@ app.post('/api/organization/renew', async (req, res) => {
 
 app.get('/api/organization/job', async (req, res) => {
   try {
-    const spaceId = typeof req.query.spaceId === 'string' ? req.query.spaceId : '';
-    const memoryType = typeof req.query.memoryType === 'string' ? req.query.memoryType : '';
-    if (!spaceId || !memoryType) return fail(res, 400, 'spaceId and memoryType are required');
+    const {spaceId,memoryType}=z.object({spaceId:z.string().optional(),memoryType:z.string().optional()}).parse(req.query);
     const job = await graphMemory.claimOrganizationJob({
       domain: await (async () => {
         const rawDomain = typeof req.query.domain === 'string' ? JSON.parse(req.query.domain) : undefined;
-        return req.trusted && CONTEXT_SECRET && rawDomain !== undefined ? narrowTrustedDomain(req.trusted, rawDomain) : rawDomain;
+        return req.trusted && CONTEXT_SECRET ? narrowTrustedDomain(req.trusted,rawDomain??{kind:'personal',id:'default'},req.trusted.sessionId) : rawDomain;
       })(),
       spaceId, memoryType,
       maxMembers: typeof req.query.maxMembers === 'string' ? Number(req.query.maxMembers) : undefined,
@@ -1029,7 +1035,9 @@ app.post('/api/organization/commit', async (req, res) => {
   try {
     const { jobId, plan, teamAuthorization } = req.body ?? {};
     if (typeof jobId !== 'string' || !plan || !Array.isArray(plan.operations)) return fail(res, 400, 'jobId and plan.operations are required');
-    ok(res, await graphMemory.commitOrganizationPlan(jobId, plan, teamAuthorization));
+    const reviewedImpact=req.body?.reviewedImpact;
+    if(reviewedImpact!==undefined&&!requireMemoryManager(req,res))return;
+    ok(res, await graphMemory.commitOrganizationPlan(jobId,plan,teamAuthorization,undefined,{reviewedImpact}));
   } catch (err) { failErr(res, err, 409); }
 });
 
@@ -1042,7 +1050,7 @@ app.post('/api/organization/request', async (req, res) => {
   try {
     const body = req.body ?? {};
     const ownerContext=await humanOwnerFilter(req,body);
-    const domain = ownerContext?.domains[0]??(req.trusted && CONTEXT_SECRET && body.domain !== undefined ? narrowTrustedDomain(req.trusted, body.domain) : body.domain);
+    const domain = ownerContext?.domains[0]??(req.trusted && CONTEXT_SECRET ? narrowTrustedDomain(req.trusted,body.domain??{kind:'personal',id:'default'},req.trusted.sessionId) : body.domain);
     ok(res, await graphMemory.organizationRequests.createRequest({ ...body, domain }));
   } catch (err) { failErr(res, err); }
 });

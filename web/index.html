@@ -250,7 +250,7 @@
           </div>
           <details class="library-advanced">
             <summary>更多筛选</summary>
-            <p class="muted">分类用于整理记忆，不决定角色权限。仅在人工整理时选择同一分类中的成员。</p>
+            <p class="muted">可以切换分类继续勾选同一归属的记忆。更换归属会清空选择。</p>
             <div class="filters">
               <label>
                 分类范围
@@ -419,46 +419,50 @@
         <div class="pagehead">
           <div>
             <h1>整理记忆</h1>
-            <p class="muted">阅读完整来源，精简重复内容、整合互补细节，或补上遗漏的关联。</p>
+            <p class="muted">一起阅读同一归属下的相关记忆，跨类型建立关联，归并重复分类。</p>
           </div>
           <div class="row">
             <button id="showPolicy" data-icon="guide">整理规则</button>
           </div>
         </div>
-        <div class="panel filters">
-          <label>
-            记忆归属
-            <select id="orgOwner">
-              <option value="user">人类记忆</option>
-            </select>
-          </label>
-          <label>
-            整理空间
-            <select id="orgSpace"></select>
-          </label>
-          <label>
-            记忆类型
-            <select id="orgType"></select>
-          </label>
-          <label>
-            选取范围
-            <select id="reviewMode">
-              <option value="incremental">增量 · 新增与变化</option>
-              <option value="maintenance">复核 · 优先孤立记忆</option>
-              <option value="batch">常规 · 轮换一批</option>
-            </select>
-          </label>
-          <label class="check"><input type="checkbox" id="pagedReview">分页阅读长材料</label>
-          <button class="primary" id="claim">领取一批</button>
-          <button id="showWork">宿主队列</button>
-          <button id="seeAssist" aria-controls="organizeAssist">辅助整理</button>
-          <button id="release" disabled>释放任务</button>
-          <button id="renew" disabled>续期 5 分钟</button>
+        <div class="panel org-controls">
+          <div class="filters">
+            <label>
+              记忆归属
+              <select id="orgOwner">
+                <option value="user">人类记忆</option>
+              </select>
+            </label>
+            <label>
+              选取方式
+              <select id="reviewMode">
+                <option value="incremental">增量 · 新增与变化</option>
+                <option value="classification">分类清理 · 归并与迁移</option>
+                <option value="maintenance">复核 · 优先孤立记忆</option>
+                <option value="batch">常规 · 轮换一批</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" id="pagedReview">分页阅读长材料</label>
+            <button class="primary" id="claim">领取一批</button>
+            <button id="showWork">宿主队列</button>
+            <button id="seeAssist" aria-controls="organizeAssist">辅助整理</button>
+            <button id="release" disabled>释放任务</button>
+            <button id="renew" disabled>续期 5 分钟</button>
+          </div>
+          <details id="orgFilters">
+            <summary>筛选分类 <span class="muted" id="orgFilterSummary">全部范围 · 全部类型</span></summary>
+            <div class="filters">
+              <label>分类范围<select id="orgSpace"><option value="">全部范围</option></select></label>
+              <label>记忆类型<select id="orgType"><option value="">全部类型</option></select></label>
+              <button id="clearOrgFilters">清除筛选</button>
+            </div>
+            <p class="muted">两项都可留空。只列出仍有可整理记忆的分类，数字表示当前入口数。要集中清理某个旧分类，可以单独选中它。</p>
+          </details>
         </div>
         <p id="reviewHelp" class="muted" aria-live="polite">
-          优先检查新增、变更和未复核的记忆，带上同一范围内的相关旧记录。首次使用时，存量记忆也需要复核。领取不会调用模型。
+          优先检查新增、变更和未复核的记忆，同时查找相关旧记录。默认不限分类，领取不会调用模型。
         </p>
-        <div id="jobSummary" class="note">也可以从「记忆库」勾选 2–24 条记忆，精确选择本次整理范围。</div>
+        <div id="jobSummary" class="note">也可以从「记忆库」勾选同一归属的 1–24 条记忆，一起整理。</div>
         <div id="orgEditor" hidden>
           <div class="split">
             <div>
@@ -480,14 +484,24 @@
               <label>
                 整理方式
                 <select id="opKind">
+                  <option value="associate">跨类型关联，保留两条正文</option>
+                  <option value="reclassify">迁移范围 / 合并类型</option>
                   <option value="consolidate">整合 / 去重为一条完整记忆</option>
                   <option value="synthesize">形成 / 修订画像，保留所有来源</option>
-                  <option value="associate">保留两条正文，建立关联</option>
                   <option value="add_dimensions">给一条记忆补充维度</option>
                   <option value="keep">保持原样，标记已复查</option>
                   <option value="defer">暂缓，记录缺少的证据</option>
+                  <option value="discard">删除无意义的独立记忆</option>
                 </select>
               </label>
+              <div id="migrationFields" hidden>
+                <div class="filters">
+                  <label>迁入范围<select id="targetSpace"></select></label>
+                  <label>归并到类型<select id="targetType"></select></label>
+                </div>
+                <p class="muted">只移动勾选的分类入口，保留原文、来源和关联。目标已有相同入口时合并。旧分类清空后自动从筛选中移除。</p>
+              </div>
+              <p id="discardHelp" class="warning" hidden>这会永久删除勾选的记忆正文。仅适用于确认无价值且没有其他入口、关联或依赖的记录。只想清理分类时，请用「迁移范围 / 合并类型」。</p>
               <div id="extraDimensionFields" hidden>
                 <p class="muted">选择一条来源，勾选要补充的维度。正文和已有维度保持不变。</p>
                 <div class="row" id="extraDimensions"></div>
@@ -564,10 +578,10 @@
         <details class="panel org-batch">
           <summary>分批整理 · 创建或继续整次请求</summary>
           <p class="muted">
-            创建请求会固定本次候选范围。没有 agent 执行时，可由你逐批阅读、编辑和提交；不会自动调用模型。
+            创建时固定本次候选和分类筛选条件。选择「分类清理」后，每批都会沿用这个目标。你可以逐批阅读、编辑和提交，创建请求不会调用模型。
           </p>
           <div class="filters">
-            <span class="muted">使用上方选择的记忆归属与分类。</span>
+            <span class="muted">按当前归属和可选筛选分批处理。</span>
             <label>
               每批成员
               <input id="requestBatch" type="number" min="2" max="24" value="4" />
@@ -576,7 +590,7 @@
               本次候选上限
               <input id="requestLimit" type="number" min="1" max="500" value="100" />
             </label>
-            <button id="startRequest" class="primary">在所选空间创建请求</button>
+            <button id="startRequest" class="primary">创建分批请求</button>
             <button id="listRequests">刷新请求记录</button>
           </div>
           <div id="requestList" class="cards"></div>
