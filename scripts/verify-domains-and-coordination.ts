@@ -9,7 +9,8 @@ const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mindpond-domains-'));
 process.env.MEMORY_DB_PATH = path.join(dir, 'pond.db');
 process.env.EMBEDDING_MODEL_DIR = path.join(dir, 'no-models');
 process.env.MEMORY_TEAM_AUTH_SECRET = 'fixture-only-team-secret';
-const g = new GraphMemory();
+let controlledNow:number|undefined;
+const g = new GraphMemory('.', {clock:()=>controlledNow??Date.now()});
 const membership = (saved: any) => saved.memberships[0].id as string;
 const grant = (operations: TeamWriteGrant['operations']): string => signTeamWriteGrant({
   v: 1, authorizationId: 'fixture-user-event', teamId: 'team-red', requestId: 'user-request-1',
@@ -82,11 +83,19 @@ try {
   // M05.b+d：续租延长领取资格且不改 revision；租约过期后旧领取者不能提交，
   // 也不能续租（资格随租约失效）；新领取者接管提交后旧 token 不能覆盖。
   const t2 = await g.createWorkTask({ contextId: m05.id, title: 'Lease renewal and stale claimant' });
+  // Claim and renew may run in the same millisecond on a fast host. Advance
+  // the injected clock to check the exact lease window without a real delay.
+  controlledNow=Date.now();
   const c2 = await g.claimWorkTask({ taskId: t2.id, agentId: 'agent-a', leaseMs: 10_000 });
+  assert.equal(c2.task.leaseUntil,controlledNow+10_000);
+  controlledNow+=1_000;
   const renewed = await g.renewWorkTaskLease({ taskId: t2.id, agentId: 'agent-a', leaseToken: c2.leaseToken, leaseMs: 10_000 });
   assert.equal(renewed.revision, c2.task.revision);
-  assert((renewed.leaseUntil ?? 0) > (c2.task.leaseUntil ?? 0));
-  await (g as any).db.run('UPDATE work_tasks SET lease_until=? WHERE id=?', [Date.now() - 1, t2.id]);
+  assert.equal(renewed.leaseUntil,controlledNow+10_000);
+  assert(renewed.leaseUntil>c2.task.leaseUntil);
+  controlledNow=c2.task.leaseUntil+1;
+  await assert.rejects(g.claimWorkTask({taskId:t2.id,agentId:'agent-b'}),/not available for claim/);
+  controlledNow=renewed.leaseUntil+1;
   await assert.rejects(g.transitionWorkTask({ taskId: t2.id, agentId: 'agent-a', eventId: 'm05-submit-2', expectedRevision: c2.task.revision, leaseToken: c2.leaseToken, status: 'submitted', reason: 'Late submit after expiry' }), /stale_task_lease/);
   await assert.rejects(g.renewWorkTaskLease({ taskId: t2.id, agentId: 'agent-a', leaseToken: c2.leaseToken }), /stale_task_lease/);
   const c2b = await g.claimWorkTask({ taskId: t2.id, agentId: 'agent-b' });
@@ -105,8 +114,6 @@ try {
 
   // Lease validity uses the time after acquiring the write lock, not call arrival.
   const timedTask=await g.createWorkTask({contextId:m05.id,title:'Fence a queued expired submission'});
-  let controlledNow=Date.now();
-  (g as any).clock=()=>controlledNow;
   const timedClaim=await g.claimWorkTask({taskId:timedTask.id,agentId:'agent-a',leaseMs:10000});
   let entered!:()=>void,release!:()=>void;
   const acquired=new Promise<void>(resolve=>{entered=resolve;});
@@ -115,7 +122,7 @@ try {
   const queued=g.transitionWorkTask({taskId:timedTask.id,agentId:'agent-a',eventId:'late-queued',expectedRevision:timedClaim.task.revision,leaseToken:timedClaim.leaseToken,status:'submitted',reason:'Queued after lease expiry'});
   const refused=assert.rejects(queued,/stale_task_lease/);
   controlledNow+=20000;release();await holding;await refused;
-  (g as any).clock=Date.now;
+  controlledNow=undefined;
   console.log('PASS queued collaboration submission rechecks lease time after write-lock acquisition');
 
   // M05.d：任务流转不自动产生知识节点（todo 变更不入知识图）
