@@ -7,6 +7,7 @@ import os from 'node:os';
 import { open } from 'sqlite';
 import sqlite3 from 'sqlite3';
 import { GraphMemory } from '../src/core/graph-memory.js';
+import { configureSQLite } from '../src/core/sqlite-files.js';
 import { auditDatabase,quarantineDatabaseIssues } from '../src/core/database-maintenance.js';
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-repair-'));
 const filename=path.join(dir,'memory.db');
@@ -14,7 +15,59 @@ process.env.EMBEDDING_MODEL_DIR=path.join(dir,'missing');
 process.env.EMBEDDING_ZH_ENABLED='false';
 const graph=new GraphMemory('.', {dbPath:filename});
 let db:Awaited<ReturnType<typeof open>>|undefined;
+async function verifySharedStartup(){
+  const file=path.join(dir,'concurrent-start.db');
+  const holder=await open({filename:file,driver:sqlite3.Database});
+  const starter=await open({filename:file,driver:sqlite3.Database});
+  try{
+    // Old queues did not carry an owner or payload hash. Hold a real rollback
+    // journal write lock until this connection has seen its first BUSY.
+    await holder.exec(`CREATE TABLE host_work(id TEXT PRIMARY KEY,space_id TEXT NOT NULL,memory_type TEXT NOT NULL,
+      status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,available_at INTEGER NOT NULL,lease_until INTEGER,
+      lease_token TEXT,payload TEXT NOT NULL,receipt TEXT);
+      INSERT INTO host_work(id,space_id,memory_type,status,available_at,payload) VALUES('old','memory','fact','done',0,'{}');
+      BEGIN IMMEDIATE;`);
+    let busy=0;
+    await configureSQLite({async exec(sql){
+      try{await starter.exec(sql);}
+      catch(error){
+        if((error as NodeJS.ErrnoException).code==='SQLITE_BUSY'){
+          busy++;
+          if(busy===1)await holder.exec('ROLLBACK');
+        }
+        throw error;
+      }
+    }});
+    assert.equal(busy,1);
+    assert.equal((await starter.get('PRAGMA journal_mode')).journal_mode,'wal');
+    assert.equal((await starter.get('PRAGMA foreign_keys')).foreign_keys,1);
+    assert.equal((await starter.get('PRAGMA busy_timeout')).timeout,5000);
+    let attempts=0;
+    const failure=Object.assign(new Error('read-only database'),{code:'SQLITE_READONLY'});
+    await assert.rejects(configureSQLite({async exec(sql){
+      if(String(sql).includes('journal_mode')){attempts++;throw failure;}
+    }}),err=>err===failure);
+    assert.equal(attempts,1,'other failures must propagate without retry');
+  }finally{await starter.close();await holder.close();}
+
+  const peers=Array.from({length:3},()=>new GraphMemory('.',{dbPath:file}));
+  try{
+    const results=await Promise.allSettled(peers.map(peer=>peer.init()));
+    for(const result of results)if(result.status==='rejected')throw result.reason;
+    const check=await open({filename:file,driver:sqlite3.Database});
+    try{
+      assert.deepEqual(await check.get('SELECT domain_kind,domain_id,payload_hash,payload FROM host_work WHERE id=?',['old']),
+        {domain_kind:'personal',domain_id:'default',payload_hash:null,payload:'{}'});
+      assert(await check.get("SELECT 1 FROM sqlite_master WHERE type='index' AND name='host_work_queue'"));
+      const available=!!await check.get("SELECT 1 FROM sqlite_master WHERE name='memory_text'");
+      for(const peer of peers)assert.equal(peer.retrievalCoverage().text.startsWith('fts5-'),available);
+      assert.deepEqual(await check.all('PRAGMA foreign_key_check'),[]);
+    }finally{await check.close();}
+  }finally{await Promise.all(peers.map(peer=>peer.close()));}
+  console.log('PASS WAL contention, bounded error handling, concurrent legacy queue migration and text index readiness');
+}
 try {
+  await verifySharedStartup();
   await graph.init();
   const a=await graph.createNode({dimension:'fact',content:'Archived fixture claim, not known to be true',embedding:[1,...Array(383).fill(0)]});
   const b=await graph.createNode({dimension:'fact',content:'Other owner fixture claim',domain:{kind:'personal',id:'other'},embedding:[1,...Array(383).fill(0)]});

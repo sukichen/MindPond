@@ -18,11 +18,16 @@ async function call(c:Client,name:string,args:Record<string,unknown>={}) {
 }
 async function connect(i:number,profile:'work'|'full'='work') {
   const c=new Client({name:'parallel-'+i,version:'1'});clients.push(c);
-  await c.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'scripts/helpers/library-mcp-entry.mjs')],
+  const transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'scripts/helpers/library-mcp-entry.mjs')],
     env:{...process.env,MEMORY_DB_PATH:path.join(dir,'pond.db'),MINDPOND_TOOL_PROFILE:profile,
       MEMORY_TRUST_PRINCIPAL:'agent-'+i,MEMORY_TRUST_SESSION:'session-'+i,
       MEMORY_TRUST_DOMAINS:JSON.stringify([personal]),MEMORY_TRUST_OPERATOR:'0',
-      EMBEDDING_ZH_ENABLED:'false',EMBEDDING_MODEL_DIR:path.join(dir,'missing-model')},stderr:'pipe'}));
+      EMBEDDING_ZH_ENABLED:'false',EMBEDDING_MODEL_DIR:path.join(dir,'missing-model')},stderr:'pipe'});
+  // A failed SQLite startup otherwise looks like a generic closed transport.
+  let diagnostics='';
+  transport.stderr?.on('data',chunk=>{diagnostics=(diagnostics+chunk).slice(-2400);});
+  try{await c.connect(transport);}
+  catch(cause){throw new Error(`Parallel MCP fixture ${i} failed to start.\n${diagnostics}`,{cause});}
   return c;
 }
 try {

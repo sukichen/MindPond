@@ -6,7 +6,7 @@ import type { GraphMemory } from './graph-memory.js';
 import { mirrorLegacyEdges } from './association-degree.js';
 import { usageSchema } from './usage-receipt.js';
 import { reviewSchema } from './incremental-review.js';
-import { reservePrivateBackup } from './sqlite-files.js';
+import { configureSQLite, reservePrivateBackup } from './sqlite-files.js';
 
 const logger = createModuleLogger('graph-memory');
 
@@ -22,10 +22,7 @@ export async function initializeGraphSchema(
   dataPath: string,
   logAction: GraphMemory['logAction'],
 ): Promise<void> {
-  // Multi-process safety (host agent + mindpond-server may share one DB file):
-  // WAL lets readers proceed during writes; busy_timeout makes concurrent
-  // writers queue instead of throwing SQLITE_BUSY.
-  await db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`);
+  await configureSQLite(db);
 
   // Schema v3 — 4-dimension model + L0-L3 layers (TencentDB-inspired)
   await db.exec(`

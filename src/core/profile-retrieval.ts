@@ -56,8 +56,11 @@ export class ProfileRetrieval {
       BEGIN DELETE FROM memory_profile_vectors WHERE kind='anchor' AND owner_id=OLD.id; END;
       CREATE TRIGGER IF NOT EXISTS profile_anchor_changed AFTER UPDATE OF text,basis,status,content_hash ON memory_anchors
       BEGIN DELETE FROM memory_profile_vectors WHERE kind='anchor' AND owner_id=NEW.id; END;`);
-    const columns=await this.db.all<Array<{name:string}>>('PRAGMA table_info(memory_embedding_spaces)');
-    if(!columns.some(column=>column.name==='generation'))await this.db.exec('ALTER TABLE memory_embedding_spaces ADD COLUMN generation INTEGER NOT NULL DEFAULT 0');
+    await this.write(async()=>{
+      const columns=await this.db.all<Array<{name:string}>>('PRAGMA table_info(memory_embedding_spaces)');
+      if(!columns.some(column=>column.name==='generation'))
+        await this.db.exec('ALTER TABLE memory_embedding_spaces ADD COLUMN generation INTEGER NOT NULL DEFAULT 0');
+    });
     await this.db.exec(`
       CREATE TRIGGER IF NOT EXISTS profile_vector_inserted AFTER INSERT ON memory_profile_vectors
       BEGIN UPDATE memory_embedding_spaces SET generation=generation+1 WHERE space_key=NEW.space_key; END;

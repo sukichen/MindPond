@@ -99,8 +99,7 @@ export class GrowthStore {
       CREATE TABLE IF NOT EXISTS profile_revisions (profile_id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(profile_id,revision));
       CREATE TABLE IF NOT EXISTS memory_receipts (key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS host_checkpoints (key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, payload TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS host_work (id TEXT PRIMARY KEY, domain_kind TEXT NOT NULL DEFAULT 'personal', domain_id TEXT NOT NULL DEFAULT 'default', space_id TEXT NOT NULL, memory_type TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, available_at INTEGER NOT NULL, lease_until INTEGER, lease_token TEXT, payload TEXT NOT NULL, receipt TEXT);
-      CREATE INDEX IF NOT EXISTS host_work_queue ON host_work(domain_kind,domain_id,space_id,memory_type,status,available_at);
+      CREATE TABLE IF NOT EXISTS host_work (id TEXT PRIMARY KEY, domain_kind TEXT NOT NULL DEFAULT 'personal', domain_id TEXT NOT NULL DEFAULT 'default', space_id TEXT NOT NULL, memory_type TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, available_at INTEGER NOT NULL, lease_until INTEGER, lease_token TEXT, payload TEXT NOT NULL, receipt TEXT, payload_hash TEXT);
       INSERT OR IGNORE INTO memory_meta(key,value) VALUES ('growth_revision','0');
       CREATE TRIGGER IF NOT EXISTS growth_member_changed AFTER UPDATE OF version,active ON memory_memberships
       WHEN OLD.version != NEW.version OR OLD.active != NEW.active
@@ -126,6 +125,7 @@ export class GrowthStore {
     if(!names.has('domain_kind'))await this.db.exec("ALTER TABLE host_work ADD COLUMN domain_kind TEXT NOT NULL DEFAULT 'personal'");
     if(!names.has('domain_id'))await this.db.exec("ALTER TABLE host_work ADD COLUMN domain_id TEXT NOT NULL DEFAULT 'default'");
     if(!names.has('payload_hash'))await this.db.exec('ALTER TABLE host_work ADD COLUMN payload_hash TEXT');
+    await this.db.exec('CREATE INDEX IF NOT EXISTS host_work_queue ON host_work(domain_kind,domain_id,space_id,memory_type,status,available_at)');
   }
   async audit(action: string, payload: unknown, nodeId?: string) {
     await this.db.run('INSERT INTO memory_action_log(ts,action,node_id,reason) VALUES (?,?,?,?)', [this.clock(),action,nodeId ?? null,stableJSON(payload)]);

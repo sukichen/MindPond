@@ -348,7 +348,9 @@ export class GraphMemory {
 
     await initializeGraphSchema(this.db, this.dataPath, entry => this.logAction(entry));
     this.growth = new GrowthStore(this.db, this.clock);
-    await this.growth.init();
+    // A connection-local queue cannot protect a table_info / ALTER pair
+    // from another MCP or web process. Take SQLite's writer lock first.
+    await this.growthWrite(()=>this.growth.init());
     await this.db.exec(invalidateSupportedReviews);
     // O01: request model over the fixed watermark — one request = one bounded
     // organization pass; batches are claimed only inside the watermark.
@@ -356,7 +358,7 @@ export class GraphMemory {
       claimOrganizationJob: (options,authorize) => this.claimOrganizationJob(options,authorize),
       getOrganizationJob: jobId => this.getOrganizationJob(jobId),
     }, () => this.now(), async (action, payload) => { await this.logAction({ action, reason: stableJSON(payload) }); }), ['init','createRequest','listRequests','getRequest','nextBatch','reportBatch','finishRequest','cancelRequest','listEvents']);
-    await this.organizationRequests.init();
+    await this.growthWrite(()=>this.organizationRequests.init());
     this.collaboration=this.coordinator.service(new CollaborationStore(this.db,work=>this.growthWrite(work),this.clock,work=>this.coordinator.exclusive(work)),['init','configure','workspaces','handoff','inbox','get','reply','ack','managedTask','taskList','taskMutation','submitIteration','verifyIteration','activity']);
     await this.collaboration.init();
     this.offices=this.coordinator.service(new OfficeStore(this.db,work=>this.growthWrite(work),work=>this.coordinator.exclusive(work),this.clock),['init','settings','agentAuthority','accountAccess','seen','configureAgent','registry','choices','agent','officeExists','agentSeats','configureProject','configureOffice','materialPreview','cancelItem','bootstrap','authorizedSeats','pending','open','get','exchange','material','progress','item']);
@@ -364,7 +366,7 @@ export class GraphMemory {
     this.roles=this.coordinator.service(new RoleStore(this.db,work=>this.growthWrite(work),this.offices,this.clock),['connectionRequest','activate','connect','disconnect','fenceRole','init','migrateModel','application','sync','identity','binding','review','configure','workingGuidance','deleteRole','deleteOffice','registry','state','configureOffice','link']);
     await this.roles.init();
     this.building=this.coordinator.service(new OfficeBuilding(this.db,work=>this.growthWrite(work),work=>this.coordinator.exclusive(work),this.roles,this.offices,this.clock),['init','directory','receive','message','container','snapshot','material','replay','pollWait']);
-    await this.building.init();
+    await this.growthWrite(()=>this.building.init());
     this.officeCollaboration=this.coordinator.service(new OfficeCollaboration(this.db,this,work=>this.growthWrite(work),this.dataPath,this.clock),['init','publish','records','handoffContext','relations','controls','requestControl','responsePage','boundResponse','layout','captureLayout','observations','permissions','impact','exportPage','operations']);
     await this.officeCollaboration.init();
     this.memoryOwners=this.coordinator.service(new MemoryOwners(this.db,this,work=>this.growthWrite(work)),['init','domain','role','owner','roles','issue','credential','nativeBinding','office','offices','context','ownerContext','policy','setPolicy','assertWritable','assertCloneMemoryWritable','roleBinding','present']);
@@ -462,8 +464,11 @@ export class GraphMemory {
       weight REAL NOT NULL CHECK(weight BETWEEN 0 AND 1),reason TEXT NOT NULL,context TEXT NOT NULL,
       created_at INTEGER NOT NULL,source_version INTEGER,target_version INTEGER,UNIQUE(source_member_id,target_member_id));
       CREATE INDEX IF NOT EXISTS memory_team_reference_source ON memory_team_references(source_member_id);`);
-    const referenceColumns=await this.db.all<any[]>('PRAGMA table_info(memory_team_references)');
-    for(const column of ['source_version','target_version'])if(!referenceColumns.some(c=>c.name===column))await this.db.exec(`ALTER TABLE memory_team_references ADD COLUMN ${column} INTEGER`);
+    await this.growthWrite(async()=>{
+      const referenceColumns=await this.db!.all<{name:string}[]>('PRAGMA table_info(memory_team_references)');
+      for(const column of ['source_version','target_version'])if(!referenceColumns.some(c=>c.name===column))
+        await this.db!.exec(`ALTER TABLE memory_team_references ADD COLUMN ${column} INTEGER`);
+    });
 
     // Databases created by older releases had foreign_keys disabled at runtime.
     // Clean historical orphans once, then the connection-level pragma enforces
@@ -496,7 +501,9 @@ export class GraphMemory {
     }
 
     // Load existing nodes into vector index
-    this.textIndexReady=await initializeTextIndex(this.db!);
+    // The FTS savepoint reads before creating its table. Reserve the writer
+    // first so a competing migration cannot make a supported index look absent.
+    this.textIndexReady=await this.growthWrite(()=>initializeTextIndex(this.db!));
     await this.loadIndex();
 
     this.zhVectorIndex = zhEnabled() ? new VectorIndex() : null;
