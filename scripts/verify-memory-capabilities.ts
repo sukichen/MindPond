@@ -17,6 +17,35 @@ import {createMemoryMcpServer} from '../src/mcp-service.js';
 import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import {tokenDigest} from '../src/integrations/network-config.js';
 import {MEMORY_CAPABILITY_CONTRACT} from '../src/core/memory-capability-contract.js';
+import {anchorSchema,dimensionIdSchema} from '../src/core/host-schemas.js';
+import {memoryUseShape} from '../src/core/memory-use-schema.js';
+import {toolchainSchema} from '../src/core/office-toolchain.js';
+
+// Providers can reject the whole request before any tool is selected.
+// Exercise the serialized discovery results, including nested operations.
+function checkWireSchema(value:unknown,at:string){
+ if(!value||typeof value!=='object')return;
+ for(const [key,child] of Object.entries(value)){
+  if(key==='items'||key==='prefixItems')assert(!Array.isArray(child),at+' must use one items schema');
+  if(key==='pattern'&&typeof child==='string')
+   assert.doesNotMatch(child,/\\(?:[pP]\{|u[0-9a-fA-F]{4})/,at+' has a non-portable regex escape');
+  checkWireSchema(child,at+'.'+key);
+ }
+}
+
+function checkLocalValidation(){
+ const pair=memoryUseShape.coUses.unwrap().element.shape.memoryIds;
+ assert.deepEqual(pair.parse(['α','乙']),['α','乙']);
+ for(const ids of [[],['a'],['a','b','c'],['a',''],['a',2]])assert(!pair.safeParse(ids).success);
+ for(const id of ['知识:笔记','café_42','２.v1'])assert(dimensionIdSchema.safeParse(id).success);
+ for(const id of ['event','-name','a/b','a b','a\nb'])assert(!dimensionIdSchema.safeParse(id).success);
+ const hint=anchorSchema.shape.hint;
+ assert(hint.safeParse('再次核实').success);
+ assert(!hint.safeParse('first\u0000second').success);
+ const pathOK=(path:string)=>toolchainSchema.safeParse({tools:[{name:'run',path}]}).success;
+ assert(pathOK('/工具/run')&&pathOK('C:\\tools\\run'));
+ for(const p of ['relative','/a\u0000b','/a\u007fb'])assert(!pathOK(p));
+}
 
 const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-capabilities-'));
 const graph=new GraphMemory('.',{dbPath:path.join(dir,'fixture.db')});
@@ -54,7 +83,17 @@ try{
  // silently lost at the public boundary without updating this decision table.
  library=createMemoryMcpServer(graph,{toolProfile:'full'});const legacy=new Client({name:'library-catalog',version:'1'});clients.push(legacy);
  const [x,y]=InMemoryTransport.createLinkedPair();await Promise.all([library.server.connect(x),legacy.connect(y)]);
- const old=(await legacy.listTools()).tools.filter(t=>t.name.startsWith('memory_')).map(t=>t.name);
+ const direct=(await client.listTools()).tools;
+ const all=(await legacy.listTools()).tools;
+ for(const tool of [...direct,...all])checkWireSchema(tool.inputSchema,tool.name);
+ const report=direct.find(t=>t.name==='memory_use_report');
+ assert(report);
+ const coUses=report.inputSchema.properties?.coUses as {items:{properties:{memoryIds:unknown}}};
+ assert.deepEqual(coUses.items.properties.memoryIds,{
+  type:'array',items:{type:'string',minLength:1},minItems:2,maxItems:2
+ });
+ checkLocalValidation();
+ const old=all.filter(t=>t.name.startsWith('memory_')).map(t=>t.name);
  const accounted=MEMORY_CAPABILITY_CONTRACT.flatMap(f=>[...f.library]);
  assert.equal(new Set(accounted).size,accounted.length,'A capability needs one explicit classification');
  assert.deepEqual([...old].sort(),accounted.sort(),'Every library tool must be restored/replaced or explicitly bounded');
@@ -62,6 +101,7 @@ try{
   if(name==='memory_action')continue;
   const described=await call('memory_action',{tool:name,describe:true});
   assert(described.inputSchema&&described.description,name);
+  checkWireSchema(described.inputSchema,name);
   for(const forbidden of ['roleId','ownerId','domain','domains','sessionId','workspace'])assert(!(forbidden in described.inputSchema.properties),name+' exposes '+forbidden);
  }
  await failAction('not_a_tool',{},'invalid_input');await failAction('memory_action',{},'invalid_input');

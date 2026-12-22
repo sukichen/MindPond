@@ -1,6 +1,7 @@
 import {relationSchema} from './evidence-context.js';
 import {layeredRecallShape} from './memory-recall-schema.js';
 import {memoryUseShape} from './memory-use-schema.js';
+import {fixedIdSchemas} from './tool-schema.js';
 import { SAVE_MILESTONE_GUIDANCE } from './save-policy.js';
 import { prepareLifecycleEvent, LIFECYCLE_POLICY, LIFECYCLE_POLICY_VERSION } from './lifecycle.js';
 import { retrievalStatus } from './retrieval-status.js';
@@ -36,13 +37,14 @@ export const synthesisSchema=z.object({dimensions:dimensionsSchema.optional(),an
 export const pageSizeSchema=z.number().int().min(1000).max(48000).optional();
 export const organizationPageSchema=z.object({jobId:z.string().min(1).max(256),acknowledge:z.string().uuid().optional()}).strict();
 export const organizationMemberIds=z.array(z.string()).min(1).max(24);
+const memberIds=fixedIdSchemas(z.string());
 export const organizationPlanSchema=z.object({ operations: z.array(z.discriminatedUnion('kind', [
   synthesisSchema,
-  z.object({kind:z.literal('add_dimensions'),membershipIds:z.tuple([z.string()]),dimensions:dimensionsSchema,reason:z.string().trim().min(1).max(2000)}).strict(),
-  z.object({kind:z.literal('reanchor'),membershipIds:z.tuple([z.string()]),anchors:z.array(anchorSchema).max(6),reason:z.string().min(1)}),
+  z.object({kind:z.literal('add_dimensions'),membershipIds:memberIds.one,dimensions:dimensionsSchema,reason:z.string().trim().min(1).max(2000)}).strict(),
+  z.object({kind:z.literal('reanchor'),membershipIds:memberIds.one,anchors:z.array(anchorSchema).max(6),reason:z.string().min(1)}),
   z.object({ kind: z.literal('keep'), membershipIds: organizationMemberIds, reason: z.string().optional() }),
   z.object({ kind: z.literal('defer'), membershipIds: organizationMemberIds, reason: z.string().optional() }),
-  z.object({ kind: z.literal('associate'), relation:relationSchema, membershipIds: z.tuple([z.string(), z.string()]), weight: z.number().min(0).max(1), reason: z.string().trim().min(1).max(2000), context: z.string().trim().min(1).max(2000) }),
+  z.object({ kind: z.literal('associate'), relation:relationSchema, membershipIds: memberIds.pair, weight: z.number().min(0).max(1), reason: z.string().trim().min(1).max(2000), context: z.string().trim().min(1).max(2000) }),
   z.object({ kind: z.literal('consolidate'), dimensions:dimensionsSchema.optional(),anchors:z.array(anchorSchema).max(6).optional(), membershipIds: z.array(z.string()).min(2).max(24), content: z.string().min(1).max(100000), importance: z.number().int().min(1).max(10).optional(), tags: z.array(z.string()).optional(), reason: z.string().optional() }),
 ])).max(48) });
 export const HOST_POLICY = `MindPond host protocol v1 with domain-memory.v1:

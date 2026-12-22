@@ -1,7 +1,8 @@
 import { z } from 'zod';
+import { byteRangeString } from './tool-schema.js';
 
 export const TOOLCHAIN_MAX_BYTES = 8192;
-const hostPath = z.string().min(1).max(500).regex(
+const hostPath = byteRangeString(z.string().min(1).max(500),
   /^(?:\/|[A-Za-z]:[\\/]|\\\\)[^\u0000-\u001f\u007f]*$/,
   'Use an absolute path on the intended host.'
 );
