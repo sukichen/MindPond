@@ -1,6 +1,8 @@
 import {relationSchema} from './core/evidence-context.js';
 import { expandDescription, expandShape, expandBatch, normalizeExpansion } from './core/memory-expansion.js';
 import {layeredRecallShape} from './core/memory-recall-schema.js';
+import {conciseEntry,conciseRecall} from './core/mcp-recall.js';
+import {withRecallOrigin} from './core/usage-context.js';
 import {officeWaitSchema} from './core/office-wait-policy.js';
 import {RELEASE_VERSION} from './core/release-info.js';
 import {MAX_MCP_INPUT_ELEMENTS} from './core/mcp-limits.js';
@@ -153,7 +155,8 @@ function tool(name: string, description: string, shape: any, handler: (args: any
       }
       const disconnected=options.waitSignal?.(extra.requestId);
       const selected=current.transport==='http-mcp'?extra._meta?.['mindpond/verifiedModel']:undefined;
-      const data = await withRunEvidence(server.server.getClientVersion(),selected,'signed_host',()=>handler(args,{signal:AbortSignal.any([extra.signal,shutdownSignal.signal,...(disconnected?[disconnected]:[])]),authorize:options.authorizeWait}));
+      const data = await withRecallOrigin({chat:native,fence:JSON.stringify([current.principal,current.agentId,current.roleBindingId,current.roleBindingEpoch])},
+        ()=>withRunEvidence(server.server.getClientVersion(),selected,'signed_host',()=>handler(args,{signal:AbortSignal.any([extra.signal,shutdownSignal.signal,...(disconnected?[disconnected]:[])]),authorize:options.authorizeWait})));
       // Handlers return domain values. Enrich before serializing, and record a
       // committed send before a subsequent authorization or formatting failure.
       if(name==='office_message'&&args.action==='send'&&args.waitForReply===true&&data.sent&&typeof data.messageId==='string')
@@ -284,16 +287,17 @@ if (toolProfile !== 'office') {
 
   for (const op of hostOperations(graphMemory)) {
     tool(op.name, op.description, op.schema.shape, async (args: any,runtime) => {
+      if(op.name==='memory_brief'||op.name==='memory_event_search')args.diagnostics??=false;
       return op.run(op.schema.parse(bound(args)),callerContext(),trustBound?(contextStorage.getStore()??baseTrusted):undefined,runtime);
     });
   }
 
   tool(
     'memory_search',
-    'Search the layered memory graph (ripple retrieval across L0-L3). Response includes recallId; after the task report used/rejected/unassessed decisions with memory_recall_feedback. Results include node ids — use them to fill related[] when saving. nearDuplicates suggests same-domain candidates for review (cosine ≥ 0.92). Read the evidence before proposing a merge.',
+    'Search scoped memories. Use id for memory_get and related[], recallId for memory_recall_feedback. Request diagnostics for paths, ranking and duplicate candidates.',
     {
       sourceContext: z.string().optional().describe('Source checkout/ref context for freshness evaluation'),
-      asOf:layeredRecallShape.asOf, view:layeredRecallShape.view, preferTime:layeredRecallShape.preferTime, cursor:layeredRecallShape.cursor,
+      diagnostics:layeredRecallShape.diagnostics,asOf:layeredRecallShape.asOf, view:layeredRecallShape.view, preferTime:layeredRecallShape.preferTime, cursor:layeredRecallShape.cursor,
       query: z.string().describe('Search query text'),
       retrievalProfile:z.string().min(1).max(64).optional().describe('Configured complete model profile from memory_retrieval_profiles; legacy selects the compatibility index'),
       vectorAlgorithm:z.enum(['exact','hnsw']).optional().describe('Exact by default; optional HNSW preserves domain filters and reports unavailable accelerator fallback'),
@@ -314,8 +318,11 @@ if (toolProfile !== 'office') {
       hostId: z.string().optional().describe('Stable host identity for later adoption feedback'),
     },
     async (params) => {
-      const a = bound(params);
-      return graphMemory.recallPresented({ ...a, view:a.view??'compact', limit: a.limit ?? 10 },async hit=>recallEntry(hit));
+      const {diagnostics,...a} = bound(params);
+      const request={...a,view:a.view??'compact',limit:a.limit??10};
+      if(diagnostics)return graphMemory.recallPresented(request,async hit=>recallEntry(hit),undefined,undefined,'search');
+      const page=await graphMemory.recallPresented(request,async hit=>conciseEntry(hit),undefined,12000,'search',{concise:true});
+      return conciseRecall(page,a.contextBudgetBytes!==undefined);
     },
   );
 

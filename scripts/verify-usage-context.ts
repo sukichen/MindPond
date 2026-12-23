@@ -1,0 +1,162 @@
+/** Disposable session namespaces, scope, redaction, historical and deletion checks. */
+import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {Client} from '@modelcontextprotocol/sdk/client/index.js';
+import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
+import {GraphMemory} from '../src/core/graph-memory.js';
+import {createOwnerMemoryServer} from '../src/role-memory-service.js';
+import {toolJson} from './helpers/tool-json.js';
+import type {Database} from 'sqlite';
+
+process.env.MINDPOND_EMBEDDING_MODE='text';
+process.env.MINDPOND_SEMANTIC_BUILD='off';
+const dir=await mkdtemp(join(tmpdir(),'mindpond-context-'));
+const graph=new GraphMemory('.',{dbPath:join(dir,'fixture.db')});
+const service=createOwnerMemoryServer(graph);
+const client=new Client({name:'receipt-context',version:'1'});
+const manager={v:1 as const,principal:'human',operator:true,issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
+const manage=(input:unknown):Promise<any>=>graph.manageUsage(input,manager);
+const detail=(itemId:string)=>manage({action:'detail',itemId});
+const session=(recallId:string)=>manage({action:'session',recallId});
+const search=(search:string)=>manage({action:'list',search});
+const sessionId='chat.same-42';
+const configured=process.env.MINDPOND_USAGE_CONTEXT;
+try{
+  delete process.env.MINDPOND_USAGE_CONTEXT;
+  await graph.init();
+  const db=(graph as any).db as Database;
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  await Promise.all([service.server.connect(a),client.connect(b)]);
+  const call=async(query:string,meta:Record<string,string>)=>toolJson(await client.callTool({
+    name:'memory_search',arguments:{query},_meta:meta}),'ok');
+  const codex={threadId:sessionId},native={'ai.opencode/sessionID':sessionId};
+  await graph.saveMessage(sessionId,'Before deployment, check the signed release.','user','msg-old');
+  await graph.saveMessage('chat.unrelated','Other private conversation.','user','other');
+  const [first,second,third]=await Promise.all([
+    call('Codex routing evidence',codex),call('OpenCode routing evidence',native),
+    call('An unrelated thread',{threadId:'other'})]);
+  const empty=await call('Codex second question',codex);
+  assert.equal(empty.results.length,0);
+  assert.equal((await detail(first.recallId)).context.sessionSource,'codex');
+  assert.equal((await detail(second.recallId)).context.sessionSource,'opencode');
+  assert.equal((await detail(third.recallId)).context.sessionId,'other');
+  const history=await session(empty.recallId);
+  assert.deepEqual(history.timeline.map((x:any)=>x.recallId),[first.recallId]);
+  assert.deepEqual(history.scenes,[],'a native chat never opens a same-named logical session');
+  assert.equal((await session(second.recallId)).timeline.length,0);
+  assert.equal((await search('routing evidence')).rows.length,2);
+  assert.equal((await search('query')).rows.length,0,'field names do not match input searches');
+  assert.equal((await search('%')).rows.length,0);
+  await assert.rejects(graph.manageUsage({action:'session',recallId:first.recallId},{...manager,operator:false}),{code:'scope_denied'});
+  await assert.rejects(graph.manageUsage({action:'session',recallId:first.recallId},{...manager,expiresAt:0}),{code:'scope_denied'});
+  await assert.rejects(manage({action:'session',recallId:first.recallId,sessionId:'other'}),{code:'invalid_input'});
+  const goal='Audit the signed deployment',query='supported release marker';
+  const placement={spaceId:'memory',memoryType:'fact'};
+  const summary='This procedure covers version 3.';
+  const body='Only version 3 has a supported release marker. '+('Detailed evidence. '.repeat(90));
+  const m=await graph.saveMemory(body,{dimensions:['fact'],memberships:[placement],
+    anchors:[{...placement,text:query,basis:'Only version 3',summary}]});
+  const brief=await graph.taskBrief(goal,{query,queries:['alternate-context-term'],sessionId,runId:'local-run-72',hostId:'host-a',...placement});
+  assert.equal(brief.results[0].representation,'summary');
+  await graph.saveMessage(sessionId,'Later information unavailable when searching.','assistant','msg-after');
+  const earlier=await session(brief.recallId);
+  assert.equal(earlier.scenes.length,1);assert.match(earlier.scenes[0].text,/Before deployment/);
+  assert.equal(earlier.timeline.length,0);
+  const denied=await graph.taskBrief(goal,{query,sessionId,domains:[{kind:'personal',id:'default'}]});
+  await assert.rejects(session(denied.recallId),{code:'not_found'});
+  const d=await detail(brief.recallId);
+  assert.equal(d.context.hostId,'host-a');assert.equal(d.context.runId,'local-run-72');
+  assert.equal(d.context.input.task,goal);assert.equal(d.context.input.query,query);
+  assert.equal(d.context.sessionSource,'session');
+  assert.equal(d.entries[0].preview,summary);
+  assert(!JSON.stringify(d).includes('Detailed evidence.'));
+  assert.equal((await search('alternate-context-term')).rows[0].recallId,brief.recallId);
+  assert.equal((await search('audit the signed')).rows[0].taskTitle,goal);
+  assert.equal((await search('local-run-72')).rows[0].taskId,null);
+  const withReport=await graph.taskBrief(goal,{query});
+  const feedback={reportId:'receipt-context',task:'A reported release check',outcome:'partial' as const,
+    recallId:withReport.recallId,observations:[{memoryId:m.id,disposition:'rejected' as const,
+      reason:'Applies to another version',issue:'outdated' as const,context:'Version 4 was deployed.'}]};
+  await graph.reportMemoryUse(feedback);
+  await db.run('DELETE FROM memory_usage_context WHERE seq=(SELECT seq FROM memory_usage_items WHERE id=?)',[withReport.recallId]);
+  await db.run(`UPDATE memory_recalls SET result_ids=json_remove(result_ids,
+    '$[0].representation','$[0].summaryHash','$[0].shown') WHERE id=?`,[withReport.recallId]);
+  const old=await detail(withReport.recallId);
+  assert.equal(old.entries[0].representation,'unknown');
+  assert.equal(old.entries[0].preview,undefined,'a historical summary cannot be replaced by an original');
+  assert.equal(old.context.input,null);assert.equal(old.context.tasks[0].task,feedback.task);
+  assert.equal(old.entries[0].reason,feedback.observations[0].reason);
+  assert.equal(old.entries[0].context,feedback.observations[0].context);
+  assert.equal(old.signals[0].context,feedback.observations[0].context);
+  assert.equal((await search('reported release')).rows[0].reportedTask,feedback.task);
+  const bare=await graph.taskBrief(goal,{query});
+  await db.run('UPDATE memory_recalls SET result_ids=json_array(?) WHERE id=?',[m.id,bare.recallId]);
+  const original=(await detail(bare.recallId)).entries[0];
+  assert.equal(original.id,m.id);
+  assert.equal(original.representation,'unknown');assert.equal(original.preview,undefined);
+  assert.equal(original.depth,null);assert.equal(original.changed,null);
+  const good=await graph.taskBrief(goal,{query,view:'full'});
+  await graph.reportMemoryUse({...feedback,reportId:'receipt-good',recallId:good.recallId,
+    observations:[{memoryId:m.id,disposition:'used',reason:'Verified',context:'Matched the installed release.'}]});
+  const used=await detail(good.recallId);
+  assert.equal(used.entries[0].representation,'full');
+  assert.match(used.entries[0].preview,/Detailed evidence/);
+  assert.equal(used.entries[0].context,'Matched the installed release.');
+  assert.equal(used.signals.length,0);
+  const token=['very','private','value','991'].join('_');const secret=await graph.taskBrief('authorization: Bearer '+token);
+  assert(!JSON.stringify(await detail(secret.recallId)).includes(token));
+  assert.equal((await search(token)).rows.length,0);
+  const badLabel=await call('A request with an invalid session label',{threadId:['sk',token].join('-')});
+  assert.equal((await detail(badLabel.recallId)).context.sessionId,null);
+  assert.equal((await search(token)).rows.length,0);
+  const sensitive=['sk',token].join('-');
+  const edge=await graph.taskBrief('Review task labels',{query,runId:sensitive});
+  await graph.reportMemoryUse({...feedback,reportId:'receipt-edge',recallId:edge.recallId,runId:sensitive,
+    task:'x'.repeat(141)+' '+sensitive,observations:[{memoryId:m.id,disposition:'used',reason:'Checked the release'}]});
+  const edgeRow=(await search('review task labels')).rows[0];
+  assert.equal(edgeRow.reportedTask,'〔已隐藏疑似凭据〕','mask the entire report before shortening its label');
+  assert.equal((await search(token)).rows.length,0,'hidden task and execution identifiers must not be searchable');
+  const otherReport={...feedback,recallId:edge.recallId,runId:sensitive,
+    observations:[{memoryId:m.id,disposition:'used' as const,reason:'Checked the release'}]};
+  await graph.reportMemoryUse({...otherReport,reportId:'receipt-other',task:'Visible secondary report'});
+  await graph.reportMemoryUse({...otherReport,reportId:'receipt-latest',task:'Latest report'});
+  const byEarlierTask=(await search('secondary report')).rows;
+  assert.equal(byEarlierTask.length,1);
+  assert.equal(byEarlierTask[0].reportedTask,'Latest report');
+  assert(!JSON.stringify(byEarlierTask).includes(token));
+  const maskedHost='password=hidden routing evidence';
+  await graph.taskBrief('Check host label',{query,hostId:maskedHost});
+  await graph.taskBrief('Check run label',{query,runId:maskedHost});
+  const paged={action:'list',search:'routing evidence',limit:1};
+  const pageOne=await manage(paged);
+  assert(pageOne.before);
+  const pageTwo=await manage({...paged,before:pageOne.before});
+  assert.deepEqual([pageOne.rows[0].recallId,pageTwo.rows[0].recallId].sort(),[first.recallId,second.recallId].sort());
+  assert.equal(pageTwo.before,undefined,'masked matches do not affect pagination');
+  assert(!JSON.stringify([pageOne,pageTwo]).includes(maskedHost));
+  process.env.MINDPOND_USAGE_CONTEXT='off';
+  const hidden=await call('Entry not recorded',codex);
+  assert.equal((await detail(hidden.recallId)).context.input,null);
+  await assert.rejects(session(hidden.recallId),{code:'not_found'});
+  delete process.env.MINDPOND_USAGE_CONTEXT;
+  await graph.setSessionState(sessionId,'closed');
+  await assert.rejects(session(brief.recallId),{code:'not_found'});
+  assert.equal((await detail(brief.recallId)).context.input,null);
+  await graph.purgeClosedSession(sessionId);
+  assert.equal((await db.get('SELECT COUNT(*) n FROM memory_usage_context WHERE session_domain=?',[sessionId])).n,0);
+  assert.equal((await session(first.recallId)).timeline[0].recallId,empty.recallId);
+  const overview=JSON.stringify((await manage({action:'overview'})).report);
+  for(const word of [goal,query,sessionId,token,feedback.task,'routing evidence','local-run-72'])assert(!overview.includes(word));
+  const node=await graph.getNodeById(m.id,{trackAccess:false});
+  await graph.editMemory(m.id,{expectedUpdatedAt:node!.updatedAt,anchors:[],content:'A changed release note.',reason:'Version changed.'});
+  const changed=(await detail(withReport.recallId)).entries[0];
+  assert(changed.changed);assert.equal(changed.preview,undefined);
+  assert.equal((await db.get('PRAGMA quick_check')).quick_check,'ok');
+  assert.deepEqual(await db.all('PRAGMA foreign_key_check'),[]);
+  console.log('PASS usage context: concurrent native chats, scoped pre-call scenes, old reports, edits, close/purge, redaction and aggregate privacy');
+}finally{
+  if(configured===undefined)delete process.env.MINDPOND_USAGE_CONTEXT;else process.env.MINDPOND_USAGE_CONTEXT=configured;
+  await client.close();await service.close();await graph.close();await rm(dir,{recursive:true,force:true});
+}

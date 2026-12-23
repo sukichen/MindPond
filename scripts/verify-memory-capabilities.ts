@@ -131,7 +131,13 @@ try{
  assert.equal((await action('memory_knowledge',{action:'get',id:publication.id})).body,'# Inspect evidence');
  await failAction('memory_knowledge',{action:'get',space:'role:'+roleId,id:publication.id},'scope_denied','other');
  await failAction('memory_knowledge',{action:'grant',space:'role:'+roleId},'invalid_input');
- const recalled=await call('memory_search',{query:'Capability source',queries:['verified fixture'],maxDepth:0,useAnchors:false,retrievalProfile:'legacy',candidateLimit:20,limit:20});
+ const recalled=await call('memory_search',{query:'Capability source',diagnostics:true,queries:['verified fixture'],maxDepth:0,useAnchors:false,retrievalProfile:'legacy',candidateLimit:20,limit:20});
+ const receiptContext=async()=>(await graph.manageUsage({action:'detail',itemId:recalled.recallId},admin) as any).context;
+ const active=await receiptContext();
+ assert.equal(active.focus.uid,assignment.uid);
+ assert(active.focus.runId);
+ assert.equal(active.sessionId,'worker');assert.equal(active.sessionSource,'codex');
+ assert.deepEqual(active.input.queries,['verified fixture']);
  assert(recalled.results.every((r:any)=>r.depth===0));assert(!recalled.results.some((r:any)=>r.id===foreign.id));
  const used=await call('memory_use_report',{reportId:'actual-use',recallId:recalled.recallId,task:'Verify public feedback loop',outcome:'completed',observations:[
   {memoryId:a.id,disposition:'used',reason:'Applied the verified environment procedure',issue:'missing_anchor',context:'A distinct query phrase needs review',sourceRefs:[source]},
@@ -160,6 +166,7 @@ try{
  await graph.reminders.review(reminderId,false);
  assert.deepEqual((await hints()).records,[]);
  await graph.taskRecording.configure({mode:'basic',expectedRevision:1},admin);
+ assert.equal((await receiptContext()).focus,null,'end of the recording window removes the task pointer');
  assert.equal((await graph.knowledge.run({action:'effects',space:'role:'+roleId},admin)).records.length,0);
  assert.equal(used.signals.length,2);assert.equal((await call('memory_connections',{nodeId:a.id})).total,0,'Feedback cannot silently create graph edges');
  const signals=await action('memory_improvement_list');assert.equal(signals.signals.length,2);
@@ -176,6 +183,9 @@ try{
  assert.equal((await graph.getMemoryFreshness(a.memberships[0].id)).status,'needs_review');
  const staleOriginal=await get(a.id);
  assert.equal(staleOriginal.freshness.status,'needs_review');
+ const lean=await call('memory_search',{query:'Capability source A',maxDepth:0});
+ assert.equal(lean.results.find((item:any)=>item.id===a.id).freshness,'needs_review');
+ assert(!lean.retrieval);
  assert.equal(staleOriginal.linkHint,undefined,'do not invite links to an outdated version');
  assert.equal((await graph.getMemoryFreshness(foreign.memberships[0].id)).status,'unknown');
  await action('memory_source_observe',{nodeId:foreign.id,...source,status:'present',expectedVersion:0},'other');
@@ -288,6 +298,7 @@ try{
  for(const [date,status] of [['2024-01-31','before_start'],['2024-02-01','within_window'],['2024-03-01','elapsed']]){
    const entry=await calendar(date);
    assert.deepEqual(entry.sourceWindows,{asOf:date,windows:[{index:0,status}]});
+   assert.equal(entry.dates[0].effectiveUntil,datedSource.effectiveUntil);
    assert.equal(entry.relations,undefined);
  }
  const ordinary=(await call('memory_brief',{task:'Calendar fixture',tags:['calendar'],maxDepth:0})).results;
@@ -322,7 +333,8 @@ try{
    const response=await call(tool,{...args,tags:['mercury'],view:'excerpts',contextBudgetBytes:2048});
    const entry=response.results.find((r:any)=>r.id===memo.id);
    assert.equal(entry.representation,'excerpts');
-   assert.equal(entry.read.arguments.nodeId,memo.id);
+   assert.equal(entry.read,undefined,'The memory ID need not be repeated on each result');
+   assert.match(response.expansionHint,/memory_get/);
    assert(entry.evidence.some((q:string)=>q.includes('Only on laptops.')));
    assert.equal(response.contextBudget.used,Buffer.byteLength(JSON.stringify({results:response.results})));
    assert.equal((await get(memo.id)).content,body);

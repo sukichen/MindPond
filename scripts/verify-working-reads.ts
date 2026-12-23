@@ -68,6 +68,28 @@ try{
   assert.equal((await save('Pack a thermos.','thermos')).linkReview,undefined,'replay must check live topology');
   console.log('PASS recent opened originals surface across languages, explicit in-save and later links, no auto link or cross-chat carry');
 
+  for(const tool of ['memory_brief','memory_search']){
+    const query='swifts above chimney';
+    const request={...(tool==='memory_brief'?{task:query}:{query}),view:'full',limit:8};
+    const compact=await call(tool,request,'measure');
+    const full=await call(tool,{...request,diagnostics:true},'measure');
+    const project=({id,updatedAt,content}:any)=>({id,updatedAt,content});
+    assert(full.results.some((r:any)=>r.depth>0&&r.path.length>1));
+    assert.deepEqual(compact.results.map(project),full.results.map(project));
+    for(const key of ['retrieval','contextBudget','owner'])assert(!(key in compact));
+    for(const row of compact.results)for(const key of ['depth','path','score','membershipPath','associationPath','accessCount','routes','read'])assert(!(key in row));
+    const bytes=(value:unknown)=>Buffer.byteLength(JSON.stringify(value));
+    assert(bytes(compact)<bytes(full)/2);
+    const pageArgs={...request,limit:1};
+    const firstPage=await call(tool,pageArgs,'measure');
+    assert(firstPage.nextCursor);
+    const rest={...pageArgs,cursor:firstPage.nextCursor};
+    const next=await call(tool,rest,'measure');
+    assert.equal(next.results[0].id,compact.results[1].id);
+    const switched=await raw(tool,{...rest,diagnostics:true},'measure');
+    assert(switched.isError);assert.equal(toolJson(switched).error.code,'stale_version');
+    console.log('PASS '+tool+': '+bytes(full)+' → '+bytes(compact)+' UTF-8 bytes for the same '+compact.results.length+' linked originals');
+  }
   const brief=await call('memory_brief',{task:'swifts above chimney',view:'full',limit:1});
   assert.equal(brief.results[0].id,old.id);
   assert(brief.linkHint.includes('related[]'));

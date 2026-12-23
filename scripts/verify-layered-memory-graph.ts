@@ -116,7 +116,7 @@ try {
   assert(ownGraph.nodes.every((n:any)=>n.owner.kind==='agent'&&n.owner.id===roles[0].roleId));
   const ripple=async()=>graph.search({nodeId:seed.id,...ctx,maxDepth:2,minScore:0,limit:30});
   assert.equal((await ripple()).find(r=>r.node.id===linked.id)!.score,0.8);
-  const found=await call('memory_search',{query:'Fixture graph seed',contextBudgetBytes:8192});
+  const found=await call('memory_search',{query:'Fixture graph seed',contextBudgetBytes:8192,diagnostics:true});
   assert(found.results.some((r:any)=>r.id===seed.id&&Number.isFinite(r.score)));
   assert(found.retrieval&&Array.isArray(found.retrieval.channels),'retrieval diagnostics must reach the agent');
   assert.equal(found.contextBudget.used,Buffer.byteLength(JSON.stringify({results:found.results})));

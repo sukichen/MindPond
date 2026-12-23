@@ -69,9 +69,9 @@ npm run eval:anchors
 
 ## 查到的记录如何进入上下文
 
-分角色 Memory MCP 的 `memory_brief` 和 `memory_search` 默认探索 40 条候选，每页最多 8 条。默认 `view: "compact"` 优先使用已整理的检索摘要。未准备摘要时仍按整条原文呈现。使用 `view: "full"` 可整页读取原文。默认目标为 12000 个 UTF-8 字节，单条较长时单独成页，最高 2000000 字节。显式指定 `contextBudgetBytes` 就是硬上限，只计算 `{results}` 的 JSON。单条超出整页上限时，`contextBudget.omitted` 给出 ID、版本、所需字节数和 `memory_get` 参数，不计入已读回执。
+分角色 Memory MCP 的 `memory_brief` 和 `memory_search` 默认探索 40 条候选，每页最多 8 条。默认 `view: "compact"` 优先使用已整理的检索摘要。未准备摘要时仍按整条原文呈现。使用 `view: "full"` 可整页读取原文。默认目标为 12000 个 UTF-8 字节，单条较长时单独成页，最高 2000000 字节。显式指定 `contextBudgetBytes` 就是硬上限，只计算 `{results}` 的 JSON。单条超出整页上限时，`contextBudget.omitted` 给出前五条超限记忆的 ID 和所需字节数，剩余数量见 `moreOmitted`。超限材料不计入已读回执。可把该 ID 作为 `nodeId` 调用 `memory_get`。
 
-保留原查询参数，将 `nextCursor` 传为 `cursor` 继续读取。`remaining` 是当前候选中尚未分页的条数。授权、候选顺序或正文变化可能使游标失效，此时去掉游标重新搜索。可用 `candidateLimit` 调整候选上限，最大 500。网页普通搜索也能接着加载整条记录。
+保留原查询参数，将 `nextCursor` 传为 `cursor` 继续读取。MCP 默认隐藏路径、深度、评分和完整预算，按需加 `diagnostics: true` 可查看原有诊断字段，其中 `remaining` 是当前候选中尚未分页的条数。切换诊断模式或阅读视图时，从第一页重新开始。授权、候选顺序或正文变化可能使游标失效，此时去掉游标重新搜索。可用 `candidateLimit` 调整候选上限，最大 500。网页普通搜索也能接着加载整条记录。
 
 ## 全文向量与关键词
 

@@ -88,7 +88,7 @@ export type RecallPresentation={
 // A changed body, query, order or scope must not silently skip a record.
 export async function assemblePresentedRecall<T>(
   candidates:SearchResult[],limit:number|undefined,maxRecords:number,present:(result:SearchResult)=>Promise<T>,
-  page:{cursor?:string;scope:string;softLimit?:boolean;excerpts?:boolean;cards?:Map<string,RecallCard>;query?:string},
+  page:{cursor?:string;scope:string;softLimit?:boolean;excerpts?:boolean;cards?:Map<string,RecallCard>;query?:string;concise?:boolean},
 ) {
   const ordered=rankedUnique(candidates);
   const hash=createHash('sha256').update(page.scope);
@@ -109,7 +109,7 @@ export async function assemblePresentedRecall<T>(
       const [first,...rest]=page.excerpts?originalPassages(hit.node.content,page.query??''):[];
       const brief={...entry,content:card?.summary??first,representation:card?'summary':'excerpts',
         ...(rest.length?{evidence:rest}:{}),
-        read:{tool:'memory_get',arguments:{nodeId:hit.node.id}}};
+        ...(page.concise?{}:{read:{tool:'memory_get',arguments:{nodeId:hit.node.id}}})};
       // Avoid returning a second copy of the summary in anchor metadata.
       if('anchors' in brief)delete brief.anchors;
       if(brief.content&&Buffer.byteLength(JSON.stringify(brief))<Buffer.byteLength(JSON.stringify(entry))){

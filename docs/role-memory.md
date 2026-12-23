@@ -89,7 +89,7 @@ Codex 每次工具调用的 `_meta.threadId` 是角色的聊天标识；不是�
 
 | 操作 | 接口 | 用法 |
 | --- | --- | --- |
-| 查询相关知识 | `memory_brief` / `memory_search` | 结果含 `score`、深度与路径，返回检索通道和降级状态 `retrieval` |
+| 查询相关知识 | `memory_brief` / `memory_search` | 日常使用精简结果。用 `diagnostics: true` 查看分数、深度、路径、检索通道与完整预算 |
 | 读取图操作标识 | `memory_get` | 完整记忆、来源、锚点和活动 `memberships` |
 | 保存并建立关联 | `memory_save.related[]` | 实际读过的目标、`score`（0–1）、理由 `reason`、适用条件 `context`；多分类时用精确 `membershipId` |
 | 查看邻居 | `memory_connections` | 指定记忆的双向关联、`weight`、邻居预览、证据状态，`total` 表示该记忆的邻居关联条数；支持 `offset` / `limit` 分页 |
@@ -151,7 +151,7 @@ HTTP/stdio 与本机 OpenCode 都可用 `memory_capabilities` 读取实际目录
 
 ## 办公室共享记忆
 
-Memory MCP 仍与 Office MCP 分离。`memory_identity` 返回当前角色与前20间有权限的办公室，`memory_offices` 分页查看其余办公室。`memory_brief`、`memory_search`、`memory_directory` 默认覆盖角色私有知识与所属办公室知识；响应逐条标明 owner，`officeId` 可以收窄到一个办公室。它只选择共享知识的目标，不能指定或冒充其他角色。
+Memory MCP 仍与 Office MCP 分离。`memory_identity` 返回当前角色与前20间有权限的办公室，`memory_offices` 分页查看其余办公室。`memory_brief`、`memory_search`、`memory_directory` 默认覆盖角色私有知识与所属办公室知识。精简检索中属于当前身份的结果省略 `owner`，办公室和其他归属会明确标注。`officeId` 可以收窄到一个办公室。它只选择共享知识的目标，不能指定或冒充其他角色。
 
 角色调用 `memory_save` 时，省略 `officeId` 就写入私人记忆。指定所属办公室后会产生一份草案。下面这条请求须等人发布。
 

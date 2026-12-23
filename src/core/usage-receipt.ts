@@ -3,6 +3,7 @@ import { domainKey, resolveReadDomains } from './domain.js';
 import { type MemoryQuery } from './graph-types.js';
 import { digest } from './growth.js';
 import { releaseInfo } from './release-info.js';
+import {captureUsageContext,usageContextSchema,type RecallIntent} from './usage-context.js';
 
 export const recallChannels = ['brief', 'search', 'conversation', 'api', 'workbench'] as const;
 export type RecallChannel = typeof recallChannels[number];
@@ -27,6 +28,7 @@ export const usageSchema = `
           (channel<>'manual' AND recall_id IS NOT NULL AND id=recall_id))
   );
   CREATE INDEX IF NOT EXISTS idx_usage_scope ON memory_usage_items(scope_hash,seq);
+  ${usageContextSchema}
 
   -- A root has one initial verdict, then a chain of explicit human actions.
   -- A follow-up consumes a different receipt and may never be reused.
@@ -71,7 +73,8 @@ export function usageScope(query: MemoryQuery) {
   });
 }
 
-export async function stampRecall(db: Database, recallId: string, query: MemoryQuery, channel: RecallChannel, hasLinks: boolean) {
-  await db.run(`INSERT INTO memory_usage_items(id,recall_id,scope_hash,channel,continuation,build_id,has_links)
+export async function stampRecall(db: Database, recallId: string, query: MemoryQuery, channel: RecallChannel, hasLinks: boolean,intent:RecallIntent) {
+  const item=await db.run(`INSERT INTO memory_usage_items(id,recall_id,scope_hash,channel,continuation,build_id,has_links)
     VALUES(?,?,?,?,?,?,?)`, [recallId, recallId, usageScope(query), channel, query.cursor ? 1 : 0, releaseInfo().buildId, Number(hasLinks)]);
+  await captureUsageContext(db,item.lastID!,query,intent);
 }

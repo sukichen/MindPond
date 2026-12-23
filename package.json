@@ -32,7 +32,7 @@
     "verify:save-index-sync": "tsx scripts/verify-save-index-sync.ts",
     "verify:multi-agent": "tsx scripts/verify-multi-agent-concurrency.ts",
     "verify:recall-feedback": "tsx scripts/verify-recall-feedback.ts",
-    "verify:usage-feedback": "tsx scripts/verify-usage-feedback.ts",
+    "verify:usage-feedback": "tsx scripts/verify-usage-feedback.ts && tsx scripts/verify-usage-context.ts",
     "feedback:review": "tsx scripts/feedback-review.ts",
     "verify:custom-dimensions": "tsx scripts/verify-custom-dimensions.ts",
     "verify:task-memory": "tsx scripts/verify-task-memory.ts",

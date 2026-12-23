@@ -48,13 +48,21 @@ try {
     assert(!result.isError, JSON.stringify(result)); return toolJson(result);
   };
   const hp=await api('/api/memory/retrieval/profiles'),mp=await tool('memory_retrieval_profiles',{});const {ok:_httpEnvelope,...portableProfiles}=hp;assert.deepEqual(mp,portableProfiles);
-  const profiled=await tool('memory_search',{query:'7903',retrievalProfile:'legacy',vectorAlgorithm:'hnsw',spaceId:'P'});
+  const profiled=await tool('memory_search',{query:'7903',diagnostics:true,retrievalProfile:'legacy',vectorAlgorithm:'hnsw',spaceId:'P'});
   assert.equal(profiled.retrieval.profile.selected,'legacy');
   assert.equal(profiled.retrieval.profile.algorithm.requested,'hnsw');
   assert.equal(profiled.retrieval.profile.algorithm.actual,'unavailable');
   assert(['query_embedding_unavailable','vector_channel_disabled'].includes(profiled.retrieval.profile.algorithm.fallbackReason));
   assert(profiled.results.some((hit:{id:string})=>hit.id===a.id),'text recall still finds the port without a model');
   const request = { query: '7903', spaceId: 'P', memoryType: 'config', maxDepth: 2, minScore: .3, limit: 10 };
+  for(const name of ['memory_brief','memory_search']){
+    const result=await tool(name,{query:'7903',spaceId:'P',view:'full',...(name==='memory_brief'?{task:'Inspect debug port'}:{})});
+    const hit=result.results.find((h:any)=>h.id===a.id);
+    assert(hit&&result.recallId&&hit.updatedAt);
+    assert.match(hit.content,/7903/);
+    for(const key of ['path','depth','score','associationPath','membershipPath'])assert(!(key in hit));
+    assert(!('retrieval' in result));
+  }
   const httpPolicy = await api('/api/memory/save-policy'), mcpPolicy = await tool('memory_save_policy', {});
   assert.deepEqual(mcpPolicy.policy, httpPolicy.policy);
   assert.equal(httpPolicy.policy.version, 'memory-save.v3.1');
@@ -62,7 +70,7 @@ try {
   assert(!catalog.tools.some(t=>t.name==='memory_retrieval_build'||t.name==='memory_retrieval_activate'));
   assert.ok(catalog.tools.find(t => t.name === 'memory_save')?.description?.includes('memory_dimension_policy'));
   assert.ok(httpPolicy.policy.dimensionPolicy.definitions.some((d:any)=>d.id==='skill'));
-  const web = await api('/api/memory/search', request), mcp = await tool('memory_search', request);
+  const web = await api('/api/memory/search', request), mcp = await tool('memory_search',{...request,diagnostics:true});
   assert(typeof web.recallId === 'string' && typeof mcp.recallId === 'string');
   assert.deepEqual(mcp.results.map((h: any) => [h.id, h.depth, h.path, h.membershipPath]), web.results.map((h: any) => [h.id, h.depth, h.path, h.membershipPath]));
   assert(mcp.results.every((h: any, i: number) => Math.abs(h.score - web.results[i].score) < 1e-5));
@@ -119,7 +127,7 @@ try {
   const gd=await tool('memory_get',{nodeId:gr.createdMemoryIds[0],domains:PD}),profileId=gd.profiles[0].membershipId;
   assert.deepEqual(await tool('memory_profile_get',{membershipId:profileId,domains:PD}),await api('/api/memory/profile/get',{membershipId:profileId,domains:PD}));
   const gs={query:'workflow',...placement};
-  const gh=await api('/api/memory/search',gs),gm=await tool('memory_search',gs);
+  const gh=await api('/api/memory/search',gs),gm=await tool('memory_search',{...gs,diagnostics:true});
   assert(typeof gh.recallId==='string'&&typeof gm.recallId==='string');
   assert.deepEqual(gm.results.map((r:any)=>[r.id,r.profiles,r.freshness]),gh.results.map((r:any)=>[r.id,r.profiles,r.freshness]));
   const checkpoint={hostId:'parity',runId:'run',checkpointId:'end',...placement,outcome:'saved',reason:'Sources saved',memoryIds:[ga.id,gb.id]};
@@ -130,6 +138,15 @@ try {
   assert.equal((await api('/api/host/work/list',placement))[0].status,'completed');
   const raw={transcript:'Raw fixture observation',sessionId:'test-raw',idempotencyKey:'raw-parity'};
   const rawMcp=await tool('memory_ingest',raw),rawHttp=await api('/api/memory/ingest',raw);assert.equal(rawMcp.l0Id,rawHttp.l0Id);assert.equal(rawMcp.extractionJobId,rawHttp.extractionJobId);
+  const events={query:'Raw fixture observation',sessionId:raw.sessionId};
+  const scenes=await tool('memory_event_search',events);
+  assert.equal(scenes.results[0].id,rawMcp.l0Id);
+  assert.equal(scenes.results[0].kind,'event');
+  assert(!('depth' in scenes.results[0]));
+  for(const page of [await tool('memory_event_search',{...events,diagnostics:true}),await api('/api/memory/events/search',events)]){
+    assert.equal(page.results[0].node.id,rawMcp.l0Id);
+    assert.equal(page.results[0].depth,0);
+  }
   const extraction=await api('/api/extract/job');
   const extractionRequest={jobId:extraction.job.id,expectedAttempt:extraction.job.attempts,reply:JSON.stringify({memories:[{content:'A rich raw fixture observation with its stated conditions.',type:'fact',priority:5,source_message_ids:['msg-0']}]})};
   const extracted=await tool('memory_extraction_commit',extractionRequest);
@@ -140,7 +157,7 @@ try {
   assert((await api('/api/memory/actionlog?action=profile_needs_review')).log.length>0);
   const multi=await tool('memory_save',{content:'保存补丁后恢复已验证版本，数据库迁移须人工确认。',sessionId:'bridge-api',dimensions:['lesson','skill'],anchors:[{text:'恢复失败怎么办',basis:'数据库迁移须人工确认',spaceId:'session:bridge-api',memoryType:'skill'}]});
   const multiRequest={query:'恢复失败怎么办',sessionId:'bridge-api',spaceId:'session:bridge-api',memoryType:'skill',maxDepth:0,minScore:0};
-  const mh=await api('/api/memory/search',multiRequest),mm=await tool('memory_search',multiRequest);
+  const mh=await api('/api/memory/search',multiRequest),mm=await tool('memory_search',{...multiRequest,diagnostics:true});
   assert.deepEqual(mh.results.map((r:any)=>[r.id,r.dimensions,r.matchedAnchors]),mm.results.map((r:any)=>[r.id,r.dimensions,r.matchedAnchors]));
   assert(mh.results.some((r:any)=>r.id===multi.id && r.matchedAnchors?.length));
   const detail=await api('/api/memory/node/'+multi.id+'?sessionId=bridge-api');

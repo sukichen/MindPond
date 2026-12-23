@@ -14,7 +14,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
     used:'采用',rejected:'不适用',unassessed:'未判断',completed:'完成',partial:'部分完成',failed:'失败',
     unknown:'未知',mixed:'报告不一致',pending:'待复核',reviewed:'已复核',deferred:'推迟',dismissed:'已搁置',
     missing_anchor:'缺少入口',open:'待处理',waiting:'待复验',verified:'复验有帮助',rated:'已评价',
-    ready:'有新检索可核对',suggested:'Agent 提醒',new:'待评价'
+    ready:'有新检索可核对',suggested:'Agent 提醒',new:'待评价',uncertain:'证据不足',stale:'需要重新预览'
   };
   const actions={gap:'手动报遗漏',rate:'用户评价',change:'登记改动',dismiss:'搁置',verify:'后续使用'};
   const assessments=['helpful','missed','outdated','incorrect','incomplete','irrelevant','bad_link','misapplied','neutral'];
@@ -30,7 +30,9 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
   const fixed=keys=>{const s=document.createElement('select');s.append(new Option('请选择',''),...keys.map(key=>new Option(phrase(key),key)));return s;};
   const field=(title,control)=>{const l=text('label',title);l.append(control);return l;};
   const heading=(title,value)=>{const row=text('div','','usage-line');row.append(text('span',title),text('span',value));return row;};
-  let summaryRequest=0,listRequest=0,detailRequest=0,before,report=null,connection=0;
+  let summaryRequest=0,listRequest=0,detailRequest=0,before,report=null,connection=0,searchTerm='';
+  const sourceLabel=s=>({codex:'Codex 线程',opencode:'OpenCode 会话',session:'MindPond 会话'})[s]||'会话';
+  const prompt=r=>r.prompt||r.taskTitle||r.reportedTask;
 
   let attentionVersion=0,searchVersion=0;
   function attentionCount(n){
@@ -136,19 +138,30 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
     for(const b of $('usageQueue').children)b.setAttribute('aria-pressed',String(b.dataset.filter===filter));
     $('usageInboxHint').textContent=({
       suggested:'这些检索有 Agent 提出的待核线索。请先核实来源和实际影响，再单独处理每条线索。',
+      curator:'这里列出已交给整理角色的回执。整理建议与用户评价分别保存。',
       waiting:'用同一读取范围完成一次新的相似任务，然后在原问题中选择这次检索。请留出新检索给复验，勿重复评价。',
       open:'先核对当时交付的材料。修正记忆或调整软件后，再在这里登记改动。',
       ready:'同一读取范围里有新的检索首页。请确认任务确实可比，再记录复验。',
       verified:'遇到相似任务时，选择新的检索记录，核对改动是否持续有效或发生复发。',
       empty:'没有返回结果本身不代表漏召回。只有实际缺失时才标记问题。'
     })[filter]||'选择一条记录核对详情。这里展示升级后的检索和手动报告的遗漏。';
-    const data=await send({action:'list',filter,before});
+    $('usageClear').hidden=!searchTerm;
+    const data=await send({action:'list',filter,before,search:searchTerm||undefined});
     if(version!==listRequest)return;
+    if(!data.rows.length&&!more&&searchTerm){
+      container.append(empty('没有找到匹配的记录','可调整筛选或缩短关键词。旧回执可能没有保存搜索词。'));return;
+    }
     if(!data.rows.length&&!more)container.append(empty(filter==='recent'?'还没有可评价的检索':'当前没有此类记录',
       filter==='recent'?'完成一次搜索或任务简报后，在这里查看。':'可切换筛选条件查看其他记录。'));
     for(const r of data.rows){
       const item=text('article','','usage-record'),left=text('div'),badges=text('div','','row');
-      left.append(text('strong',describe(r)),hint('构建 '+short(r.buildId)+(r.recallId?' · 回执 '+short(r.recallId):' · 无检索回执')));
+      left.append(text('strong',prompt(r)||describe(r),'usage-prompt'));
+      if(prompt(r))left.append(hint(describe(r)));
+      const task=r.taskTitle||r.reportedTask;
+      if(task&&task!==prompt(r))left.append(text('p','任务 · '+task,'muted usage-prompt'));
+      if(r.sessionId)left.append(text('p',sourceLabel(r.sessionSource)+' · '+r.sessionId,'muted usage-session-id'));
+      else if(!prompt(r))left.append(hint(r.recallId?'原始检索词未留存 · 回执 '+short(r.recallId):'无检索回执'));
+      if(r.curator)badges.append(text('span','整理角色 · '+phrase(r.curator),'usage-tag'));
       if(r.used||r.rejected||r.unassessed)badges.append(text('span',summary({used:r.used,rejected:r.rejected,unassessed:r.unassessed}),'muted'));
       if(r.suggestions)badges.append(text('span',r.suggestions+' 条线索','badge'));
       badges.append(text('span',r.verdict?phrase(r.verdict):'待评价',r.verdict?'usage-tag':'muted'));
@@ -159,22 +172,136 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
   }
   async function load(){await Promise.all([metrics(),list()]);}
 
+  function callContext(data){
+    const {receipt:r,context:c}=data,box=text('section','','usage-context');
+    if(!c)return box;
+    const input=c.input||{},f=c.focus;
+    const task=input.task||(r.channel==='brief'&&!f?.id?input.query:undefined);
+    box.append(text('span',task===input.query&&task?'任务简报':'检索内容','muted'));
+    if(input.query)box.append(text('p',input.query,'usage-query'));
+    else if(input.nodeId)box.append(heading('起点记忆',input.nodeId));
+    else box.append(hint('该回执没有留存原始检索词。'));
+    if(task&&task!==input.query)box.append(heading('发起任务',task));
+    if(input.queries?.length)box.append(heading('补充搜索',input.queries.join(' · ')));
+    const conditions=Object.entries({spaceId:'范围',memoryType:'类型',tags:'标签',dimension:'维度',layer:'层级',asOf:'截至'})
+      .flatMap(([k,label])=>input[k]?[label+' '+[input[k]].flat().join('、')]:[]);
+    if(input.events)conditions.push('原始事件');
+    if(conditions.length)box.append(heading('筛选条件',conditions.join(' · ')));
+    if(f?.ambiguous)box.append(hint('当时有多个任务并行，无法确认这次检索归属哪个任务。'));
+    if(f?.id){
+      box.append(heading(f.source==='guided'?'关联任务':'当时执行中',f.title||f.id));
+      box.append(heading('任务 ID',f.id));
+      if(f.runId)box.append(heading('执行 ID',f.runId));
+    }
+    for(const t of c.tasks)box.append(heading('任务 · '+phrase(t.outcome),t.task||'未记录说明'));
+    if(c.moreTasks)box.append(hint('只展示最近 8 份任务报告。'));
+    if(c.hostId)box.append(heading('调用方',c.hostId));
+    if(c.runId)box.append(heading('运行 ID',c.runId));
+    if(c.sessionId){
+      box.append(heading(sourceLabel(c.sessionSource),c.sessionId));
+      const row=text('div','','row'),panel=text('div','','usage-trace');
+      panel.hidden=true;
+      const reveal=button('查看会话上下文',async()=>{
+        if(!panel.hidden){panel.hidden=true;panel.replaceChildren();reveal.textContent='查看会话上下文';return;}
+        const {timeline,scenes}=await send({action:'session',recallId:r.recallId});
+        if(!box.isConnected)return;
+        panel.replaceChildren();
+        if(scenes.length){
+          panel.append(text('strong','检索前已保存在本机的会话片段'));
+          for(const s of scenes)panel.append(hint(when(s.createdAt)),text('p',s.text));
+        }else panel.append(hint('本机没有可读取的对话片段。以下仅展示这个会话里的记忆调用。'));
+        const item=t=>{
+          const part=text('div');
+          part.append(hint(when(t.createdAt)+' · '+phrase(t.channel)),text('p',t.query||t.task||'未留存检索词'));
+          if(t.query&&t.task&&t.task!==t.query)part.append(hint(t.task));
+          part.append(button('查看这次检索',()=>inspect(t.recallId),'text-btn'));
+          panel.append(part);
+        };
+        timeline.filter(t=>t.before).forEach(item);
+        panel.append(text('div',when(r.createdAt)+' · 当前检索','current'));
+        timeline.filter(t=>!t.before).forEach(item);
+        if(!timeline.length)panel.append(hint('同一会话没有其他可查阅的检索。'));
+        else panel.append(hint('最多显示前后各 4 次检索。同一会话可能涉及多个任务。'));
+        panel.hidden=false;reveal.textContent='收起会话上下文';
+      });
+      row.append(reveal);
+      box.append(row,panel);
+    }else box.append(hint('未记录会话 ID，无法定位到具体对话。'));
+    return box;
+  }
+
+  function curatorPanel(data){
+    const {receipt:{recallId},review}=data;
+    if(review?.status==='suggested'){
+      const message=text('section','','usage-reply');
+      message.append(text('strong','整理角色建议 · '+phrase(review.verdict)),text('p',review.reason,'usage-record-text'),
+        hint(when(review.at)+' · 仅供核对，不计入用户评价。'));
+      return message;
+    }
+    const d=document.createElement('details'),panel=text('div','','usage-assignment');
+    d.append(text('summary',review?'整理角色复核 · '+(review.status==='pending'?'已授权':'需要重新预览'):'请整理角色协助复核'),panel);
+    if(review){
+      panel.append(hint(review.status==='pending'?review.curator+'（'+review.host+' · '+review.chat+'）可以在 '+when(review.expires)+' 前查阅已确认的材料。':
+        '授权已过期或材料已变化。请撤回后重新预览。'),
+        button('撤回复核',async()=>{
+          await send({action:'withdrawReview',recallId,reviewId:review.reviewId});
+          if(d.isConnected){await inspect(recallId);if(state.view==='usage')await list();}
+        }));
+      return d;
+    }
+    panel.append(hint('先在「整理记忆」授权专属整理角色。确认后，指定角色可读取这次预览的内容，给出建议。'));
+    const preview=text('div','','usage-assignment');
+    let attempt=0;
+    const loadPreview=async(includeScenes=false)=>{
+      const ticket=++attempt;
+      preview.replaceChildren();
+      const result=await send({action:'reviewPreview',recallId,includeScenes});
+      if(ticket!==attempt||!d.isConnected)return;
+      const {packet,curator,host,chat,expires,fingerprint,canIncludeScenes}=result;
+      preview.append(text('strong','发给 '+curator+' 的全部材料'),heading('接收会话',host+' · '+chat),
+        hint('授权至 '+when(expires)+'。请核对检索词、任务、会话标识和记忆片段，确保适合分享。'));
+      if(canIncludeScenes){
+        const choice=document.createElement('input');choice.type='checkbox';choice.checked=includeScenes;
+        const holder=text('label','','check');
+        holder.append(choice,text('span','同时分享检索前的本机会话片段和本次返回的原始事件片段'));
+        choice.onchange=()=>run(()=>loadPreview(choice.checked));
+        preview.append(holder);
+      }
+      const approve=button('确认分享本次材料',async()=>{
+        if(ticket!==attempt||!d.isConnected)return;
+        await send({action:'shareReview',recallId,includeScenes,fingerprint,confirmed:true});
+        if(d.isConnected){await inspect(recallId);if(state.view==='usage')await list();}
+      });
+      preview.append(text('pre',JSON.stringify(packet,null,2),'usage-packet'),approve);
+    };
+    panel.append(button('预览复核材料',()=>loadPreview()),preview);
+    return d;
+  }
+
   function evidence(data){
     const d=document.createElement('details'),r=data.receipt;
     d.append(text('summary','查看这次交付的 '+r.returned+' 条记忆和 Agent 反馈'));
     d.append(hint('回执 '+r.recallId+' · 只打开当前版本。版本变化或记忆已移除时，无法据此还原当时的原文。'));
     if(!data.entries.length)d.append(hint('当时没有返回记忆。'));
     for(const [i,n] of data.entries.entries()){
-      const row=text('div','','between');
-      row.append(text('span',(i+1)+' · '+(n.depth>0?'关联':'直接')+' · '+(n.disposition?phrase(n.disposition):'未反馈')));
+      const row=text('div','','between'),sample=text('div','','usage-sample');
+      const form=({summary:'摘要',excerpts:'片段',full:'原文'})[n.representation]||'交付形式未记录';
+      const path=n.depth==null?'路径未记录':n.depth>0?'关联':'直接';
+      row.append(text('span',(i+1)+' · '+path+' · '+form+' · '+(n.disposition?phrase(n.disposition):'未反馈')));
       if(n.id)row.append(button('查看 '+short(n.id)+(n.changed?' · 已变化':''),()=>openMemory(n.id)));
       else row.append(hint('已移除或不可读'));
-      d.append(row);
+      sample.append(row);
+      if(n.preview)sample.append(text('p',n.preview,'usage-record-text'));
+      else if(n.id)sample.append(hint(n.changed?'版本已变化，无法还原当时交付的内容。':'未保留可验证的片段。'));
+      if(n.reason)sample.append(hint('判断依据 · '+n.reason));
+      if(n.context)sample.append(heading('使用情境',n.context));
+      d.append(sample);
     }
     for(const p of data.reports)d.append(hint('Agent 报告 · '+phrase(p.outcome)+' × '+p.n));
     if(data.signals.length)d.append(text('strong','Agent 建议 · 需核实，最多显示 50 条'));
     for(const s of data.signals){
       const mark=hint(phrase(s.status)+' · '+s.reason);d.append(mark);
+      if(s.context&&!data.entries.some(n=>n.context===s.context))d.append(heading('适用情境',s.context));
       if(s.status!=='pending')continue;
       const controls=document.createElement('details');
       const status=fixed(['reviewed','deferred','dismissed']),reason=document.createElement('input');reason.maxLength=240;
@@ -228,8 +355,8 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
     if(r.rootId&&r.rootId!==r.recallId&&r.recallId)body.append(button('查看最初报告的问题',()=>inspect(r.rootId),'text-btn'));
     if(r.recallId){
       const records=evidence(data);
-      records.open=!!data.signals.length;
-      body.append(records);
+      records.open=!!data.signals.length||r.returned<=4;
+      body.append(callContext(data),records,curatorPanel(data));
     }
     if(events.length){
       const history=text('ol','','usage-history');
@@ -242,7 +369,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
           const panel=text('div');
           line.append(button('核对此次复验',async()=>{
             const follow=await send({action:'detail',itemId:e.receiptId});
-            if(v===detailRequest)panel.replaceChildren(hint(describe(follow.receipt)+' · '+short(follow.receipt.buildId)),evidence(follow));
+            if(v===detailRequest)panel.replaceChildren(hint(describe(follow.receipt)+' · '+short(follow.receipt.buildId)),callContext(follow),evidence(follow));
           },'text-btn'),panel);
         }
         history.append(line);
@@ -300,7 +427,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
         await save('forget',{confirmed:true});
     },'text-btn'));
     if(!dialog.open)dialog.showModal();
-    dialog.scrollTop=0;
+    body.scrollTop=0;
   }
   async function followups(box,rootId,expected,phase,save,input,current,preferred){
     const picker=fixed([]),items=new Map(),details=text('div');
@@ -321,7 +448,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
       if(!current())return;
       for(const row of res.rows){
         items.set(row.recallId,row);
-        picker.append(new Option(describe(row)+' · '+short(row.recallId),row.recallId));
+        picker.append(new Option((prompt(row)?prompt(row).slice(0,60)+' · ':'')+describe(row)+' · '+short(row.recallId),row.recallId));
       }
       before=res.before;more.hidden=!before;
     }
@@ -332,7 +459,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
       const result=await send({action:'detail',itemId:recallId});
       if(!current()||picker.value!==recallId)return;
       const records=evidence(result);records.open=true;
-      details.replaceChildren(hint('检索构建 '+short(result.receipt.buildId)),records);
+      details.replaceChildren(hint('检索构建 '+short(result.receipt.buildId)),callContext(result),records);
       pass.disabled=!result.receipt.returned;fail.disabled=false;same.disabled=false;
     });
     await page();
@@ -345,7 +472,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
   }
   function clear(){
     ++connection;++detailRequest;++summaryRequest;++listRequest;++attentionVersion;attentionCount(0);
-    report=null;before=undefined;$('usageId').value='';
+    report=null;before=undefined;$('usageId').value='';searchTerm='';$('usageSearch').value='';$('usageClear').hidden=true;
     for(const node of [dialog,$('usagePreview')])if(node.open)node.close();
     for(const id of ['usageMetrics','usageRows','usageBreakdown','usageQueue','usageJson','usageDetail','usageFollowups'])$(id).replaceChildren();
     build.replaceChildren(new Option('全部版本','all'));
@@ -353,6 +480,11 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
   }
   dialog.addEventListener('cancel',e=>{if(dialog.dataset.saving==='true')e.preventDefault();});
   dialog.addEventListener('close',()=>{if(!dialog.open){++detailRequest;body.replaceChildren();}});
+  $('usageFind').onsubmit=event=>{
+    event.preventDefault();searchTerm=$('usageSearch').value.trim();void run(()=>list(),event.submitter);
+  };
+  $('usageClear').onclick=()=>{searchTerm='';$('usageSearch').value='';void run(()=>list());};
+  $('usageSearch').onsearch=()=>{if(searchTerm&&!$('usageSearch').value){searchTerm='';void run(()=>list());}};
   $('usageLookup').onsubmit=event=>{
     event.preventDefault();
     const id=$('usageId').value.trim();

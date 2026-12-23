@@ -8,6 +8,7 @@ import {memoryAccess,type MemoryAuthority} from './memory-access.js';
 import {z} from 'zod';
 import type {Database} from 'sqlite';
 import type {GraphMemory} from './graph-memory.js';
+import {conciseEntry} from './mcp-recall.js';
 import {MindPondError} from './errors.js';
 import {digest,stableJSON} from './growth.js';
 import {messageStateSql} from './office-message-state.js';
@@ -346,13 +347,13 @@ export class RoleContinuityStore{
     const domains=[await this.graph.memoryOwners.domain(owner),...room!.domains];
     const recall=await this.graph.recallPresented({query:task.memory_query,domains,hostId:'agent:'+a.roleId,
       contextBudgetBytes:Math.min(4000,remaining-512),limit:3,candidateLimit:16},
-      async({node,...rest})=>({...rest,...await this.graph.memoryOwners.present(node)}),async()=>{
+      async hit=>conciseEntry(hit,await this.graph.memoryOwners.present(hit.node),owner),async()=>{
         await a.authorize?.();
         const stillWorking=await this.db.get(`SELECT 1 FROM office_guided_tasks t WHERE t.id=? AND t.revision=? AND t.status='working'
           AND t.owner_id=? AND t.office_id=? AND NOT EXISTS (SELECT 1 FROM office_control_requests WHERE role_id=? AND state='requested')`,
           [task.id,task.revision,a.roleId,task.office_id,a.roleId]);
         if(!stillWorking)throw new MindPondError('temporarily_unavailable','Task changed during recall. Refresh working state.');
-      });
+      },undefined,'brief',{concise:true,guidedTaskId:task.id});
     return this.envelope({...payload,taskEvidence:{...ref,recallId:recall.recallId,results:recall.results,
       ...(recall.remaining||recall.contextBudget?.omitted.length?{retry:'memory_brief'}:{}),
       notice:'Historical evidence only. Check applicability.'}},input.contextBudgetBytes);

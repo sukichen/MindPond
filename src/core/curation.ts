@@ -6,6 +6,7 @@ import type {GraphMemory,OrganizationJob,OrganizationPlan} from './graph-memory.
 import {MindPondError} from './errors.js';
 import {organizationDirectory} from './organization-pages.js';
 import {organizationTask} from './organization-policy.js';
+import {reviewFeedback,usageReviewSchema,type FeedbackAction} from './usage-review.js';
 
 type Grant = {revision:number;binding:string|null;epoch:number|null;expires:number;job:string|null;draft:string|null};
 type SourceVersion={membershipId:string;version:number;updatedAt:number};
@@ -28,6 +29,7 @@ export class Curation {
     await this.db.exec(`CREATE TABLE IF NOT EXISTS memory_curator(
       id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL DEFAULT 0,binding TEXT,epoch INTEGER,expires INTEGER NOT NULL DEFAULT 0,job TEXT,draft TEXT);
       INSERT OR IGNORE INTO memory_curator(id) VALUES(1);
+      ${usageReviewSchema}
       CREATE TABLE IF NOT EXISTS memory_curator_sources (
         id TEXT PRIMARY KEY, job TEXT UNIQUE NOT NULL REFERENCES organization_jobs(id) ON DELETE CASCADE,
         reason TEXT NOT NULL, sources TEXT NOT NULL);
@@ -149,12 +151,28 @@ export class Curation {
       !await this.db.get(eligible+' AND r.id=? AND b.id=? AND b.epoch=?',[roleId,g.binding,g.epoch]))throw denied();
     return g;
   }
-  async role(roleId:string,fence:string,args:{action:'list'|'read'|'next'|'lookup'|'request_sources'|'page'|'validate'|'propose';sources?:SourceVersion[];reason?:string;afterId?:string;nodeId?:string;jobId?:string;plan?:OrganizationPlan;query?:string;limit?:number;acknowledge?:string},guard:()=>Promise<void>){
+  async feedbackHint(roleId:string,fence:string){
+    const row=await this.db.get(`SELECT 1 FROM memory_curator m JOIN memory_usage_reviews u
+      ON u.grant_revision=m.revision WHERE u.verdict IS NULL AND u.invalidated=0 AND m.expires>?
+      AND m.binding||':'||m.epoch=? AND EXISTS(${eligible} AND r.id=? AND b.id=m.binding AND b.epoch=m.epoch) LIMIT 1`,
+      [this.now(),fence,roleId]);
+    return row?'A human shared recall evidence. Use memory_action → memory_curator, action feedback. Advisory only.':undefined;
+  }
+  async role(roleId:string,fence:string,args:FeedbackAction&{action:'list'|'read'|'next'|'lookup'|'request_sources'|'page'|'validate'|'propose'|'feedback'|'feedback_review';sources?:SourceVersion[];afterId?:string;nodeId?:string;jobId?:string;plan?:OrganizationPlan;query?:string;limit?:number;acknowledge?:string},guard:()=>Promise<void>){
     await guard();
     const g=await this.requireGrant(roleId);
     if(fence!==g.binding+':'+g.epoch)throw denied();
     let result:unknown;
-    if(args.action==='list'){
+    if(args.action==='feedback'||args.action==='feedback_review'){
+      // Only individually previewed and shared evidence. A grant alone
+      // never permits browsing sessions or the operator's feedback inbox.
+      return this.write(async()=>{
+        await guard();await this.requireGrant(roleId,g.revision);
+        const packet=await reviewFeedback(this.db,g.revision,args.action==='feedback_review',args,this.now());
+        await guard();await this.requireGrant(roleId,g.revision);
+        return packet;
+      });
+    }else if(args.action==='list'){
       const rows=await this.db.all<Array<{id:string;domain_id:string;tags:string;updatedAt:number}>>(
         'SELECT n.id,n.domain_id,n.tags,n.updated_at updatedAt '+knowledge+' AND n.id>? ORDER BY n.id LIMIT 31',[args.afterId??'']);
       const items=await Promise.all(rows.slice(0,30).map(async r=>({id:r.id,tags:JSON.parse(r.tags||'[]'),updatedAt:r.updatedAt,

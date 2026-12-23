@@ -260,6 +260,7 @@ try{
   assert(brief.recallId);
   const delivered=await (pond.graph as any).db.get('SELECT result_ids FROM memory_recalls WHERE id=?',[brief.recallId]);
   for(const row of JSON.parse(delivered.result_ids)){
+    assert.equal(row.representation,'excerpts');
     const original=plain.find(h=>h.node.id===row.id)!.node.content;
     const shown=brief.results.find(h=>h.id===row.id)!.quotes;
     assert.equal(row.shown.length,shown.length);

@@ -288,6 +288,7 @@ export class GraphMemory {
       await db.run("DELETE FROM organization_jobs WHERE domain_kind='session' AND domain_id=?", [sessionId]);
       await db.run("DELETE FROM work_contexts WHERE domain_kind='session' AND domain_id=?", [sessionId]);
       await db.run("DELETE FROM host_work WHERE domain_kind='session' AND domain_id=?", [sessionId]);
+      await db.run('DELETE FROM memory_usage_context WHERE session_domain=?',[sessionId]);
       await db.run('INSERT INTO session_tombstones(session_id,purged_at,deleted_nodes) VALUES (?,?,?)',
         [sessionId, Date.now(), deletedNodes]);
       await db.run("DELETE FROM memory_domains WHERE kind='session' AND id=?", [sessionId]);
@@ -415,7 +416,7 @@ export class GraphMemory {
     this.knowledge=this.coordinator.service(new KnowledgeInsights(this.db,this,work=>this.growthWrite(work),this.clock),['init','run','observe','brief']);
     await this.knowledge.init();
     this.curation=this.coordinator.service(new Curation(this.db,this,work=>this.growthWrite(work),this.clock),
-      ['init','status','configure','assign','result','role','reviewSources']);
+      ['init','status','configure','assign','result','role','reviewSources','feedbackHint']);
     await this.curation.init();
     this.knowledgeReview=new KnowledgeReview(this.db,this,work=>this.growthWrite(work),
       work=>this.coordinator.transaction(this.db!,work,'read'),this.clock);
@@ -3698,7 +3699,7 @@ export class GraphMemory {
     textField(task,'task',1000);
     const {sinceDimensionRevision,...queryOptions}=options;
     const result=await this.recallPresented({...queryOptions,view:options.view??'compact',query:options.query??task,limit:options.limit??8,
-      maxDepth:options.maxDepth??2},async hit=>recallEntry(hit),undefined,12000,'brief');
+      maxDepth:options.maxDepth??2},async hit=>recallEntry(hit),undefined,12000,'brief',{task});
     return {directory:options.includeDirectory ? await this.memoryDirectory(options,12) : undefined,recallId:result.recallId,results:result.results,...(result.expansionHint?{expansionHint:result.expansionHint}:{}),nextCursor:result.nextCursor,remaining:result.remaining,suggestions:result.suggestions,contextBudget:result.contextBudget,retrieval:result.retrieval,...await this.dimensionPolicyDelta(sinceDimensionRevision)};
   }
 
@@ -3804,15 +3805,17 @@ export class GraphMemory {
     authorize?:()=>Promise<void>,
     defaultBudget?:number,
     channel:RecallChannel='api',
+    presentation:{concise?:boolean;task?:string;guidedTaskId?:string}={},
   ) {
     const {cursor,contextBudgetBytes,...scope}=query;
     const budget=contextBudgetBytes??defaultBudget;
     const {candidates,resultLimit}=await this.recallCandidates({...query,contextBudgetBytes:budget});
     const {selected,results,contextBudget,nextCursor,remaining}=await assemblePresentedRecall(candidates,budget,resultLimit,present,
-      {cursor,scope:digest(scope),excerpts:query.view==='excerpts',cards:query.view==='compact'?await this.anchors.recallCards(candidates):undefined,
+      {cursor,scope:presentation.concise?digest(['concise',scope]):digest(scope),concise:presentation.concise,
+       excerpts:query.view==='excerpts',cards:query.view==='compact'?await this.anchors.recallCards(candidates):undefined,
        query:[query.query,...(query.queries??[])].join(' '),softLimit:contextBudgetBytes===undefined&&defaultBudget!==undefined});
     const suggestions=evidenceNotes(selected);
-    const recallId=await this.history.recordRecall(query,selected,authorize,results,channel);
+    const recallId=await this.history.recordRecall(query,selected,authorize,results,channel,presentation);
     return {recallId,results,...(results.some(r=>r.representation==='summary'||r.representation==='excerpts')?{expansionHint:EXPANSION_HINT}:{}),
       nextCursor,remaining,retrieval:candidates.retrieval,...(suggestions.length?{suggestions}:{}),...(contextBudget?{contextBudget}:{})};
   }
@@ -3853,7 +3856,7 @@ export class GraphMemory {
 
   /** A management view, deliberately absent from agent and host tool catalogs. */
   async manageUsage(input:unknown, actor:import('./trust.js').TrustedCallContext) {
-    if(!actor?.operator)throw new MindPondError('scope_denied','Usage feedback requires human management access.');
+    if(!actor?.operator||!(actor.expiresAt>Date.now()))throw new MindPondError('scope_denied','Usage feedback requires current human management access.');
     if(!this.db)throw new Error('Database not initialized');
     return new UsageFeedback(this.db,this,work=>this.coordinator.transaction(this.db!,work,'read'),
       work=>this.growthWrite(work)).run(input);

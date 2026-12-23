@@ -7,11 +7,11 @@
     <script src="./assets/workspace.js?v=production-0.2.0-workspace-4" defer></script>
     <script src="./assets/memory-activity.js?v=production-0.2.0-workspace-2" defer></script>
     <title>MindPond · 记忆工作台</title>
-    <link rel="stylesheet" href="./assets/app.css?v=production-0.2.0-workspace-4" />
+    <link rel="stylesheet" href="./assets/app.css?v=production-0.2.0-workspace-5" />
     <script src="./assets/marked.js" defer></script>
     <script src="./assets/ui.js?v=production-0.2.0-workspace-2" defer></script>
     <script src="./assets/memory-workspace.js?v=production-0.2.0-workspace-2" defer></script>
-    <script src="./assets/memory-feedback.js?v=1" defer></script>
+    <script src="./assets/memory-feedback.js?v=2" defer></script>
     <script src="./assets/memory-review.js?v=1" defer></script>
     <script src="./assets/app.js?v=production-0.2.0-workspace-4" defer></script>
   </head>
@@ -762,14 +762,15 @@
         <section id="usageInbox" class="panel">
           <div class="between">
             <div>
-              <h2>跟进问题</h2>
-              <p class="muted">跨版本保留全部待办，包含统计周期之前的问题。</p>
+              <h2>检索与反馈</h2>
+              <p class="muted">可按任务和会话跨周期查找。检索词与会话 ID 保存在本机，不进入开发反馈。</p>
             </div>
             <select id="usageFilter" aria-label="筛选反馈">
               <option value="recent">全部记录</option>
               <option value="unrated">待用户评价</option>
               <option value="empty">未返回结果</option>
               <option value="suggested">Agent 提醒</option>
+              <option value="curator">整理角色复核</option>
               <option value="open">待处理</option>
               <option value="waiting">待复验</option>
               <option value="ready">已有新检索可核对</option>
@@ -779,6 +780,11 @@
             </select>
           </div>
           <div class="row" id="usageQueue"></div>
+          <form class="row" id="usageFind">
+            <input id="usageSearch" type="search" maxlength="256" autocomplete="off" placeholder="检索词、任务、会话 ID 或回执编号" aria-label="按检索词、任务或会话查找" />
+            <button type="submit">查找</button>
+            <button type="button" id="usageClear" hidden>清除</button>
+          </form>
           <details>
             <summary>按回执编号定位</summary>
             <form class="row" id="usageLookup">

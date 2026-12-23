@@ -6,6 +6,7 @@ import { readMemberships, storedDomain, type NodeRow } from './graph-records.js'
 import type { GraphMemory } from './graph-memory.js';
 import { type MemoryNode, type MemoryQuery, type MemoryUseReportInput, type RecallDisposition, type RecallFeedbackInput, type RecallFeedbackSummary, type SearchResult } from './graph-types.js';
 import { stampRecall, type RecallChannel } from './usage-receipt.js';
+import type {RecallIntent} from './usage-context.js';
 import { digest, normalizeSources, stableJSON, textField, type SourceReference } from './growth.js';
 
 
@@ -21,7 +22,7 @@ interface RecallSource extends Pick<GraphMemory,'logAction'> {
 export class RecallHistory {
   constructor(private readonly db: Database, private readonly source: RecallSource) {}
 
-  async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];offsets?:(number|undefined)[];representation?:string;content?:unknown}>,channel:RecallChannel='api') {
+  async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];offsets?:(number|undefined)[];representation?:string;content?:unknown}>,channel:RecallChannel='api',intent:RecallIntent={}) {
     const recallId = crypto.randomUUID();
     const resultIds = results.map((result,i) => {
       const row=presented?.[i];
@@ -36,6 +37,10 @@ export class RecallHistory {
         return start<0||result.node.content.indexOf(s,start+1)>=0?[]:[[start,s.length]];
       });
       return {id:result.node.id,score:result.score,depth:result.depth,
+        // Older receipts cannot prove whether a whole body or only its
+        // summary was returned. Record the form even for ordinary originals.
+        representation:row?.representation??(channel==='conversation'?'excerpts':'full'),
+        ...(row?.representation==='summary'&&typeof row.content==='string'?{summaryHash:digest(row.content)}:{}),
         ...(positions?.length?{shown:positions}:{}),
         updatedAt:result.node.updatedAt,contentHash:digest(result.node.content)};
     });
@@ -50,7 +55,7 @@ export class RecallHistory {
         'INSERT INTO memory_recalls(id,run_id,host_id,query_hash,result_ids,created_at) VALUES (?,?,?,?,?,?)',
         [recallId, query.runId ?? null, query.hostId ?? null, queryHash, stableJSON(resultIds), Date.now()]
       );
-      await stampRecall(this.db, recallId, query, channel, results.some(result=>result.depth>0));
+      await stampRecall(this.db, recallId, query, channel, results.some(result=>result.depth>0),intent);
       await this.source.logAction({ action: 'memory_recalled', reason: stableJSON({ recallId, runId: query.runId ?? null, resultCount: resultIds.length }) });
       // Log only delivered records, after the context budget has been applied.
       // The action log records ids and ranking metadata, never a second copy of

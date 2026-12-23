@@ -34,7 +34,7 @@ try{
  assert(schema.inputSchema.properties.related&&schema.inputSchema.properties.anchors,'Native schema preserves scored graph saving');
  const capabilities=await call('memory_capabilities');assert(capabilities.actions.some((a:any)=>a.name==='memory_finish'));
  const advanced=await call('memory_action',{tool:'memory_edit_history',describe:true});assert(advanced.inputSchema.properties.nodeId);
- for(const field of ['queries','maxDepth','useAnchors','retrievalProfile','sourceContext'])assert(field in plugin.tool.memory_search.args,'Native direct search omitted '+field);
+ for(const field of ['queries','maxDepth','useAnchors','retrievalProfile','sourceContext','diagnostics'])assert(field in plugin.tool.memory_search.args,'Native direct search omitted '+field);
  const saved=await call('memory_action',{tool:'memory_save',arguments:{content:'Native A role knowledge',idempotencyKey:'save'}});
  assert.equal(saved.owner.id,roles[0].roleId);assert.equal((await graph.getNodeById(saved.id))!.domain.id,'agent:'+roles[0].roleId);
  const companion=await call('memory_action',{tool:'memory_save',arguments:{content:'Native A complementary skill',idempotencyKey:'companion',related:[{memoryId:saved.id,score:0.8,reason:'Verified complementary procedure',context:'Use together in the tested native runtime'}]}});
@@ -44,6 +44,14 @@ try{
  assert.equal(expanded.results[1].evidence[0],'Native A complementary skill');
  await assert.rejects(call('memory_expand',{items:[{id:saved.id,mode:'full'}]},'b'),/not_found|scope_denied/);
  const recalled=await call('memory_search',{query:'Native A role',queries:['complementary skill'],maxDepth:0,useAnchors:false,limit:20});assert(recalled.results.some((r:any)=>r.id===saved.id));
+ assert(!('retrieval' in recalled)&&!('path' in recalled.results[0]));
+ const detail:any=await graph.manageUsage({action:'detail',itemId:recalled.recallId},admin);
+ assert.equal(detail.context.sessionSource,'opencode');assert.equal(detail.context.sessionId,'a');
+ assert.deepEqual(detail.context.input.queries,['complementary skill']);
+ assert.equal(detail.context.input.query,'Native A role');
+ const debug=await call('memory_search',{query:'Native A role',diagnostics:true});
+ assert(debug.retrieval&&debug.results[0].path);
+ console.log('PASS OpenCode feedback: verified session, primary and alternate search, concise and diagnostic replies');
  const report=await call('memory_action',{tool:'memory_use_report',arguments:{reportId:'native-report',recallId:recalled.recallId,task:'Native capability check',outcome:'completed',observations:[{memoryId:saved.id,disposition:'used',reason:'Actually checked native content'}]}});assert(report);
  const history=await call('memory_action',{tool:'memory_edit_history',arguments:{nodeId:saved.id}});assert(Array.isArray(history));
  const connections=await call('memory_action',{tool:'memory_connections',arguments:{nodeId:saved.id}});

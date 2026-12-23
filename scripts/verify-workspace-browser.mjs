@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict';
 import {verifyOrganizationWorkspace} from './helpers/verify-organization-workspace.mjs';
 import {verifyKnowledgeWorkspace} from './helpers/verify-knowledge-workspace.mjs';
+import {verifyFeedbackWorkspace} from './helpers/verify-feedback-workspace.mjs';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
@@ -244,6 +245,8 @@ try{
     await visible('#searchResults .card');await click('#searchFeedback button');
     const localNote='private note '+randomUUID()+' <img src="x">';
     await visible('#usageVerdict');
+    assert.equal(await el('#usageDetail .usage-query').textContent(),'蓝莓计划');
+    await visible('#usageDetail .usage-sample:has-text("蓝莓计划")');
     await el('#usageVerdict').selectOption('incomplete');
     await el('#usageDetail textarea').fill(localNote);
     await click('#usageDetail .primary');
@@ -265,6 +268,7 @@ try{
     await visible('#usageRows .usage-record:only-child');
     await click('#usageRows button');await visible('#usageCandidate');
     await el('#usageCandidate').selectOption({index:1});await visible('#usageDetail .usage-chooser details');
+    await visible('#usageDetail .usage-chooser .usage-query:has-text("蓝莓计划")');
     await fit('follow-up');
     await el('#usageDetail .check input').check();
     await click('#usageDetail .usage-chooser .primary');
@@ -372,8 +376,35 @@ try{
       await page.setViewportSize({width,height});await fit('resized guide');
     }
   }
+  const sessionId='release-'+randomUUID(),query='蓝莓计划 · 发布前还要核对哪些条件？ <img src="x">';
+  for(const term of ['蓝莓计划 · 检查上次交接',query]){
+    const res=await fetch(new URL('api/memory/search',base),{method:'POST',headers:{...headers,'x-operator-key':operatorKey},
+      body:JSON.stringify({query:term,sessionId,workbench:true})});
+    assert(res.ok);
+  }
+  for(const {page,el,connect,click,visible,hidden,fit} of [desktop,phone]){
+    await connect(base+'#usage');await visible('#usageFilter');
+    await el('#usageSearch').fill(sessionId);await click('#usageFind button[type=submit]');
+    await visible('#usageRows .usage-record:nth-child(2) .usage-session-id');
+    assert.equal(await page.locator('#usageRows .usage-record').count(),2);
+    assert.equal(await el('#usageRows .usage-prompt').textContent(),query);
+    await click('#usageRows button');await visible('#usageDetail .usage-context');
+    assert.equal(await el('#usageDetail .usage-query').textContent(),query);
+    assert.equal(await page.locator('#usageDetail img').count(),0);
+    await click('#usageDetail .usage-context button');
+    await visible('#usageDetail .usage-trace:has-text("检查上次交接")');
+    await fit('feedback conversation');
+    assert(!page.url().includes(sessionId));
+    await click('#usageDetail .usage-trace button');
+    await visible('#usageDetail .usage-query:has-text("检查上次交接")');
+    await click('[data-close=usageDialog]');await hidden('#usageDialog');
+    await click('#usageClear');await hidden('#usageClear');
+    await page.reload();await visible('#memoryAccess #memoryAuthIssue');
+  }
+  console.log('PASS feedback context, session search, neighbouring recalls, literal HTML and working links');
   await verifyKnowledgeWorkspace({root,dir,base,headers,operatorKey,roomId,desktop,phone});
   await verifyOrganizationWorkspace({base,headers,operatorKey,makeClient});
+  await verifyFeedbackWorkspace({root,dir,base,makeClient});
   assert.deepEqual(issues,[]);
   console.log('PASS desktop and touch usage feedback, restricted API, real follow-up and reviewed JSON download');
   console.log('PASS desktop and touch search, scoped graph round trips, one-use login, shortcut, guide, viewport bounds and browser errors');

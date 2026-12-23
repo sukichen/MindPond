@@ -149,6 +149,10 @@ try{
   const evidence=JSON.parse((resumed.content as any)[0].text);
   assert.equal(evidence.taskEvidence?.taskId,taskId,JSON.stringify(evidence));
   assert(evidence.taskEvidence.results.some((h:any)=>h.id===recallProbe.id));
+  assert(evidence.taskEvidence.results.every((h:any)=>!('depth' in h)&&!('path' in h)));
+  const guidedUsage:any=await graph.manageUsage({action:'detail',itemId:evidence.taskEvidence.recallId},human);
+  assert.equal(guidedUsage.context.focus.id,taskId);
+  assert.equal(guidedUsage.context.focus.source,'guided');
   assert.equal(evidence.contextBudget.used,Buffer.byteLength(JSON.stringify(evidence)));
   assert(!JSON.stringify(claimedFirst).includes('locally verified checksums'));
   assert(Number.isSafeInteger(claimedFirst.receipts.claimedAt));

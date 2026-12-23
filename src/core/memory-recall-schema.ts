@@ -4,6 +4,7 @@ const id=z.string().min(1).max(160);
 /** Shared by HTTP/stdio MCP and the native OpenCode adapter. No identity or
  * workspace selector may enter this retrieval-only parameter set. */
 export const layeredRecallShape={
+  diagnostics:z.boolean().optional().describe('Include scores, paths, sources and full retrieval diagnostics. Default is concise.'),
   asOf:asOfSchema,
   view:z.enum(['compact','full','excerpts']).optional().describe('compact: saved summaries or originals. excerpts: exact passages. full: originals.'),
   preferTime:z.object({from:z.number().int().nonnegative(),until:z.number().int().positive(),

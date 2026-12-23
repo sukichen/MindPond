@@ -27,6 +27,10 @@ export async function initRecording(db:Database){
       revision INTEGER NOT NULL
     );
     INSERT OR IGNORE INTO task_recording_policy VALUES(1,'basic',0);
+    CREATE TRIGGER IF NOT EXISTS forget_usage_focus AFTER UPDATE OF revision ON task_recording_policy
+    BEGIN
+      UPDATE memory_usage_context SET focus=NULL WHERE focus IS NOT NULL;
+    END;
     CREATE TABLE IF NOT EXISTS task_observations(
       guided_id TEXT UNIQUE REFERENCES office_guided_tasks(id) ON DELETE CASCADE,
       role_id TEXT, task_id TEXT,

@@ -65,10 +65,21 @@ try{
   }
   assert.notEqual(threads[0],threads[1]);assert.notEqual(roles[0],roles[1]);
   const saved=await tool(threads[0],'mindpond_local','memory_save',{content:'Fictional Codex A private knowledge',idempotencyKey:'save'});
+  const brief=await tool(threads[0],'mindpond_local','memory_brief',{task:'Fictional Codex A private knowledge'});
+  assert.equal(brief.results[0].id,saved.id);assert(!('path' in brief.results[0]));
+  const other=await tool(threads[1],'mindpond_memory','memory_search',{query:'Fictional Codex A private knowledge'});
+  assert.equal(other.results.length,0);
   const foreign=await rpc('mcpServer/tool/call',{threadId:threads[1],server:'mindpond_memory',tool:'memory_get',arguments:{nodeId:saved.id}});assert(foreign.isError,'B cannot read A knowledge');
   await rpc('config/mcpServer/reload',{});
   assert.equal((await tool(threads[0],'mindpond_office','role_sync')).identity.roleId,roles[0]);
   assert.equal((await tool(threads[0],'mindpond_memory','memory_get',{nodeId:saved.id})).content,'Fictional Codex A private knowledge');
+  const lookup=await tool(threads[0],'mindpond_memory','memory_search',{query:'Fictional Codex A private knowledge'});
+  const info:any=await graph.manageUsage({action:'detail',itemId:lookup.recallId},admin);
+  assert.equal(info.context.sessionSource,'codex');assert.equal(info.context.sessionId,threads[0]);
+  const trace:any=await graph.manageUsage({action:'session',recallId:lookup.recallId},admin);
+  assert.deepEqual(trace.timeline.map((t:any)=>t.recallId),[brief.recallId]);
+  assert.deepEqual(trace.scenes,[]);
+  console.log('PASS Codex feedback: same-thread local and HTTP recalls across reload, other chat excluded');
   console.log('PASS installed Codex: two real threads over one configuration, native per-call threadId beats old header, separate Office/Memory and local stdio identities, local-save attribution, private knowledge fencing and real MCP reload; no model inference');
 }catch(error){console.error('Codex fixture diagnostics:',logs.replaceAll(token,'[fixture credential]'));throw error;}
 finally{await stop();await network?.close();await graph.close();await fs.rm(dir,{recursive:true,force:true});}
