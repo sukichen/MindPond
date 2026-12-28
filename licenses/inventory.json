@@ -819,7 +819,7 @@
     },
     {
       "package": "hono",
-      "version": "4.13.16",
+      "version": "4.13.26",
       "license": "MIT",
       "location": "node_modules/hono"
     },

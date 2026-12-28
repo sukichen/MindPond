@@ -2363,7 +2363,7 @@ SOFTWARE.
 
 
 
-===== hono@4.13.16 / LICENSE =====
+===== hono@4.13.26 / LICENSE =====
 MIT License
 
 Copyright (c) 2021 - present, Yusuke Wada and Hono contributors
