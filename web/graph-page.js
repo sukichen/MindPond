@@ -38,6 +38,7 @@
       }catch{}
     }
     const feed=$('activityFeed');feed.querySelector('.feed-empty')?.remove();const row=document.createElement('article');row.className='feed-item '+actionTone(action.action);row.append(text('time',clock(action.ts)),text('strong',actionName(action.action)));const detail=content?.replace(/^#{1,6}\s+/, '')||safeReason(action.reason);if(detail)row.append(text('div',detail.length>180?detail.slice(0,180)+'…':detail,'detail'));if(action.nodeId||action.fromId){
+      if(trace?.routes?.includes('episode'))row.querySelector('strong').textContent+=' · 经历召回';
       row.dataset.node='true';
       row.tabIndex=0;
       row.setAttribute('role','button');
@@ -142,6 +143,9 @@
       &&n.createdAt&&node.createdAt&&Math.abs(n.createdAt-node.createdAt)<=86400000)
       .sort((a,b)=>Math.abs(a.createdAt-node.createdAt)-Math.abs(b.createdAt-node.createdAt)).slice(0,4);
     const group=text('div','','relation-panel'),tabs=text('div','','relation-tabs'),detail=text('div','','relation-details');
+    const experiences=text('button','查看相关经历','episode-entry');
+    experiences.type='button';
+    experiences.onclick=()=>state.episodeMap.open({kind:'browse',nodeId:node.id});
     const views=[
       ['关联','links',true],['相似','similar',similar.length],['时间','time',nearby.length],['召回','trace',trace]
     ];
@@ -162,7 +166,14 @@
           detail.append(row);
         }
       }else if(mode==='trace'&&trace){
-        note=new Date(trace.ts).toLocaleString('zh-CN')+' · '+(trace.previewOnly?'片段':'正文')+' · '+(trace.path.length===1?'直接命中':'实际召回路径');
+        const via=trace.routes?.includes('episode');
+        note=new Date(trace.ts).toLocaleString('zh-CN')+' · '+(trace.previewOnly?'片段':'正文')+' · '+(via?'经历召回':trace.path.length===1?'直接命中':'实际召回路径');
+        if(via&&trace.recallId){
+          const jump=text('button','查看本次经历路径','episode-entry trace-entry');
+          jump.type='button';
+          jump.onclick=()=>state.episodeMap.open({kind:'trace',recallId:trace.recallId,nodeId:node.id});
+          detail.append(jump);
+        }
         trace.path.forEach((id,i)=>{
           const n=state.nodeById.get(id);
           if(i&&n&&state.nodeById.has(trace.path[i-1]))pairs.push([trace.path[i-1],id]);
@@ -177,7 +188,7 @@
     for(const [label,mode,enabled] of views){
       const b=text('button',label);b.dataset.mode=mode;b.disabled=!enabled;b.onclick=()=>draw(mode);tabs.append(b);
     }
-    group.append(tabs,detail);
+    group.append(tabs,detail,experiences);
     box.querySelector('.office-markdown').before(group);
     const mode=meta.trace?'trace':current?.mode;
     draw(views.some(v=>v[1]===mode&&v[2])?mode:'links');
@@ -197,6 +208,7 @@
     return $('events').checked||(node.dimension!=='event'&&node.layer!=='L0');
   }
   async function showNode(id,trace){
+    if(state.episodeMap?.active)state.episodeMap.close();
     const generation=state.generation;
     if(filtered()&&!state.nodeById.has(id))return;
     const ticket=++state.selectionVersion;
@@ -425,6 +437,7 @@
       state.renderer.ripple(node.id);
       inspect(node);
     }else resetInspector();
+    state.episodeMap?.snapshot();
   }
   function bootstrapLog(log){
     for(const action of [...log].reverse()){
@@ -436,6 +449,7 @@
   }
   async function changeScope(reloadScopes=false,reconnect=false){
     const generation=++state.generation;
+    state.episodeMap?.reset(reconnect);
     stopStream();state.cursor=0;state.unmatched=[];
     state.loadingScope=true;
     clearTimeout(state.reloadTimer);state.reloadTimer=0;
@@ -596,6 +610,7 @@
       expand.setAttribute('aria-label',wasOpen?'展开信息':'收起信息');
     };
     $('activityToast').onclick=$('openActivity').onclick=()=>{
+      state.episodeMap.close();
       openPanel();
       $('activity').scrollIntoView({block:'start'});
       $('graphTop').focus({preventScroll:true});
@@ -620,23 +635,27 @@
       e.preventDefault();
     });
   }
+  function navigate(id,selection){
+    const workspace=window.MindPondWorkspace;
+    const route=workspace.routes.get(id);
+    if(route?.surface!=='memory')return;
+    const url=new URL(route.href,location.href);
+    if(id==='library'){
+      const owner=$('owner').value;
+      if(owner.startsWith('office:'))url.searchParams.set('office',owner.slice(7));
+      else if(owner)url.searchParams.set('owner',owner);
+    }
+    if(verifiedHeaders)workspace.passMemoryLogin({
+      apiKey:verifiedHeaders['x-api-key'],operatorKey:verifiedHeaders['x-operator-key']
+    },selection);
+    location.assign(url);
+  }
   async function main(){
     setupStudio();
-    window.addEventListener('mindpond:memory',({detail:id})=>{
-      const workspace=window.MindPondWorkspace;
-      const route=workspace.routes.get(id);
-      if(route?.surface!=='memory')return;
-      const url=new URL(route.href,location.href);
-      if(id==='library'){
-        const owner=$('owner').value;
-        if(owner.startsWith('office:'))url.searchParams.set('office',owner.slice(7));
-        else if(owner)url.searchParams.set('owner',owner);
-      }
-      if(verifiedHeaders)workspace.passMemoryLogin({
-        apiKey:verifiedHeaders['x-api-key'],operatorKey:verifiedHeaders['x-operator-key']
-      });
-      location.assign(url);
+    state.episodeMap=window.MindPondEpisodeMap({$,state,api,text,nodeLabel,dimensionLabel,color,openPanel,navigate,filtered,fetchNode,
+      refresh:()=>loadGraph(true),read:id=>showNode(id).catch(e=>error(e.message)),
     });
+    window.addEventListener('mindpond:memory',({detail:id})=>navigate(id));
     const login=window.MindPondWorkspace.takeMemoryLogin();
     $('apiKey').value=login.apiKey||'';
     $('operatorKey').value=login.operatorKey||'';
@@ -658,6 +677,7 @@
       if(e.key==='Escape'){
         if(e.target===$('keyword')&&e.target.value)return;
         if($('settings').open)$('settings').open=false;
+        else if(state.episodeMap.active)state.episodeMap.close();
         else if(state.renderer.selected)dismiss();
         else if(state.filter)highlight('');
       }
@@ -684,6 +704,7 @@
     $('connect').onclick=()=>connect().catch(e=>error(e.message));
     window.addEventListener('beforeunload',()=>{state.stopped=true;stopStream();});
     try{await connect(true);}catch(e){setStatus('图谱暂未载入',false);if(!state.ownerLabels.size){$('settings').open=true;$('credentials').open=true;}error(e.message);}
+    if(verifiedHeaders&&['point','trace'].includes(login.selection?.kind))state.episodeMap.open(login.selection);
   }
   main();
 })();

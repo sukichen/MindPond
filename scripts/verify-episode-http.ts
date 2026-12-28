@@ -31,17 +31,17 @@ async function seed(){
       const [m]=await graph.getMemberships(id,{activeOnly:true});
       const point=await graph.manageEpisodes({action:'record',key:id,reason:'Reviewed at the archive.',cues:[trigger],
         members:[{nodeId:id,membershipId:m.id,updatedAt:n.updatedAt}]},admin);
-      return {id,point};
+      return {id,updatedAt:n.updatedAt,point};
     };
     const a=await add('The catalogue stays beside the return desk.',cue);
     const b=await add('The night key is on the top shelf.','秋日会场');
     await graph.manageEpisodes({action:'link',from:a.point.id,to:b.point.id,fromVersion:a.point.revision,toVersion:b.point.revision,
       conditions:situation,prior:.6,reason:'The cabinet needs to be opened for inventory.'},admin);
-    return {a:a.id,b:b.id};
+    return {a:a.id,b:b.id,window:[a,b].map(({id,updatedAt})=>({id,updatedAt}))};
   }finally{await graph.close();}
 }
 try{
-  const {a,b}=await seed();
+  const {a,b,window}=await seed();
   await using web=await testWeb(db,{MEMORY_CONTEXT_SECRET:secret,MEMORY_API_KEY:api,MEMORY_OPERATOR_KEY:operator,
     MINDPOND_EMBEDDING_MODE:'text',MINDPOND_SEMANTIC_BUILD:'off'});
   const alice:TrustedTokenInput={principal:'reader-a',agentId:'catalogue',runtimeId:'desk',credentialId:'one',
@@ -62,6 +62,9 @@ try{
   }
   await post('episodes',{action:'status'},alice,403);
   await post('episodes',{action:'choiceReplay'},alice,403);
+  const browse={action:'graph',view:{kind:'browse'},window};
+  await post('episodes',browse,alice,403);
+  assert.equal((await post('episodes',browse)).links.length,1);
   assert.equal((await post('episodes',{action:'choiceReplay'})).tasks,0);
   assert.equal((await post('episodes',{action:'status'})).counts.active,2);
   const task={query:cue,situation,runId:'inventory-1',hostId:'common-host'};
@@ -88,9 +91,26 @@ try{
     assert(p);return p;
   };
   assert.equal((await evidence(extra.recallId)).weight,.6);
+  const trace={...browse,view:{kind:'trace',recallId:extra.recallId,nodeId:b}};
+  await post('episodes',trace,alice,403);
+  const path=await post('episodes',trace);
+  assert.equal(path.links[0].currentWeight,.6);
+  assert(!JSON.stringify(path).includes('inventory-1'));
+  assert.equal((await post('episodes',{...trace,window:window.slice(1)})).points.length,0);
+  const locate={...trace,window:[],view:{...trace.view,locate:'memories'}};
+  await post('episodes',locate,alice,403);
+  const restored=await post('episodes',locate);
+  assert.deepEqual(restored.trace,path.trace);
+  assert.equal(restored.located.length,2);
+  assert(!JSON.stringify(restored).includes('inventory-1'));
+  assert.equal((await post('episodes',{...locate,memoryType:'reference'})).points.length,0);
+  await post('episodes',{...browse,view:{kind:'browse',locate:'memories'}},undefined,400);
   const rating={action:'rate',recallId:extra.recallId,nodeId:b,vote:'helped',confirmed:true};
   await post('episodes',rating,alice,403);
   await post('episodes',rating);
+  const revised=await post('episodes',trace);
+  assert.equal(revised.trace.strength,path.trace.strength);
+  assert(revised.links[0].currentWeight>.6);
   const [next,other]=await Promise.all([
     post('search',{...task,runId:'inventory-2'},{...alice,runtimeId:'desk-2'}),
     post('search',task,bob)

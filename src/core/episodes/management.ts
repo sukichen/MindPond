@@ -8,6 +8,7 @@ import {adjusted,conditions,denied,invalid,managementSchema,stale,type Command,t
   type DirectedLink,type EpisodePoint,type EpisodeSettings,type ReadMethod,type Route,type Situation} from './model.js';
 import {live} from './store.js';
 import {choiceReplay,type ChoiceReplay} from './choice-replay.js';
+import {episodeGraph,type EpisodeGraph} from './graph.js';
 import {enqueueAssociationEvidence,hiddenWitnesses,visibleEpisodes,visibleVotes} from './schema.js';
 
 type Counts={total:number;active:number;pending:number;stale:number;links:number;votes:number;reads:number;suppressed:number;queued:number};
@@ -38,6 +39,7 @@ type Evidence={
  * would erase their return types in emitted TypeScript declarations. */
 export type EpisodeResult<A extends Command['action']>={
   status:Status;
+  graph:EpisodeGraph;
   choiceReplay:ChoiceReplay;
   configure:Status;
   indexCues:CueBuild;
@@ -67,13 +69,17 @@ export class EpisodeManagement {
     const request=managementSchema.safeParse(input);
     if(!request.success)invalid('Invalid episode operation. '+request.error.issues.map(e=>e.path.join('.')).join(', '));
     const a=request.data;
-    if(['list','detail','status','indexCues'].includes(a.action)&&(await this.s.settings()).enabled)await this.s.sync();
+    // First access after an upgrade can be the graph, before any search.
+    // Reuse existing association projections exactly as list/detail do.
+    // Replaying a receipt never needs to create an index entry.
+    const catalog=['list','detail','status','indexCues'].includes(a.action)||(a.action==='graph'&&a.view.kind!=='trace'&&a.window.length>0);
+    if(catalog&&(await this.s.settings()).enabled)await this.s.sync();
     if(a.action==='indexCues'){
       const report=await this.ledger.ranking.cues.build(a.expected,a.limit,authorize);
       authorize();
       return report;
     }
-    const execute=['list','detail','status','receipt','choiceReplay'].includes(a.action)?this.s.u.read:this.s.u.write;
+    const execute=['list','detail','status','receipt','choiceReplay','graph'].includes(a.action)?this.s.u.read:this.s.u.write;
     return execute(async()=>{
       authorize();
       const value=await this.dispatch(a);
@@ -200,6 +206,7 @@ export class EpisodeManagement {
     const cfg=await this.s.settings(),now=this.s.u.now();
     switch(a.action){
       case 'status':return this.status();
+      case 'graph':return episodeGraph(this.ledger,cfg,a);
       case 'choiceReplay':return choiceReplay(this.ledger,cfg);
       case 'configure':{
         if(cfg.revision!==a.expected)stale();

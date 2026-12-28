@@ -73,7 +73,7 @@ class Fixture {
 // always includes every fixture, including the independent SDK checks below.
 const riskOnly=process.argv.slice(2).includes('--risk');
 const fragile=new Set(['defaults','upgrade','legacy','auto-competition','situated-routing','competing-cautions','converging-paths','condition-shortlist','routes','path-cautions','context-and-budget','evidence-revisions',
-  'work-and-receipts','session-witnesses','shared-budget','semantic-cues','native-mcp']);
+  'work-and-receipts','session-witnesses','graph-window','shared-budget','semantic-cues','native-mcp']);
 async function run(name:string,test:(f:Fixture)=>Promise<void>,options:Options={}){
   if(riskOnly&&!fragile.has(name))return;
   const f=new Fixture(name,options);
@@ -135,6 +135,12 @@ try{
     assert.equal(await queued(),0);
     await g.close();await g.init();
     assert.equal(await queued(),1,'old associations must be recoverable before any settings visit');
+    const screen={action:'graph',view:{kind:'browse'},window:[a,b].map(({nodeId:id,updatedAt})=>({id,updatedAt}))} as const;
+    const initial=await f.manage(screen);
+    assert.deepEqual(initial.points.map(p=>p.cues),[['窗台风铃']],'opening the graph first also resolves the existing evidence');
+    assert.equal(await queued(),0);
+    assert.deepEqual((await f.manage(screen)).points,initial.points);
+    assert.equal((await f.db.get('SELECT count(*) n FROM memory_recalls')).n,0);
     matches(await f.ids('窗台风铃'),[a.nodeId,b.nodeId]);
     const migrated=await f.manage({action:'status'});
     assert.deepEqual(migrated.settings,{enabled:true,semantic:false,capture:false,hops:1,halfLifeDays:0,revision:2});
@@ -198,6 +204,75 @@ try{
 
   // Frozen, arbitrary trigger. The task may change without rewriting the
   // originals. A broad route has a higher prior than the context-specific one.
+  await run('graph-window',async f=>{
+    const a=await f.save('Original procedure.'),b=await f.save('Original exception.',{
+      memberships:[{spaceId:'warehouse',memoryType:'rule'},m]});
+    const win=[a,b].map(({nodeId:id,updatedAt})=>({id,updatedAt}));
+    const show={action:'graph',window:win,view:{kind:'browse'}} as const;
+    const source=await f.record('source','早班',[a]);
+    const target=await f.manage({action:'record',key:'destination',cues:['关门'],reason:'Keep the gate clear.',
+      kind:'exception',conditions:purpose('搬运'),members:[a,{...b,role:'counterexample'}],expiresAt:f.now+1000});
+    const link=await f.connect(source,target,'One-way only.',purpose('搬运'));
+    const before=await f.db.get('SELECT total_changes() n');
+    const displayed=await f.manage(show);
+    assert.deepEqual(displayed.roots,[target.id,source.id]);
+    assert.deepEqual(displayed.links.map(e=>[e.id,e.src,e.dst,e.prior]),[[link.id,source.id,target.id,.6]]);
+    assert.deepEqual(displayed.links[0].conditions,purpose('搬运'));
+    assert(!('currentWeight' in displayed.links[0]),'no scenario is assumed when browsing');
+    assert.equal(displayed.points[0].members[1].role,'counterexample');
+    assert(!JSON.stringify(displayed).includes('Original'));
+    assert.deepEqual(await f.db.get('SELECT total_changes() n'),before,'graph is a read, not recall or maintenance');
+    await assert.rejects(f.g.manageEpisodes(show,{...admin,operator:false}));
+    await assert.rejects(f.manage({...show,window:[...win,win[0]]}));
+    await assert.rejects(f.manage({...show,window:Array(2001).fill(win[0])}));
+    for(const cut of [{window:win.slice(0,1)},{window:[win[0],{...win[1],updatedAt:b.updatedAt+1}]},
+      {memoryType:'fact'},{spaceId:'workshop'}]){
+      const partial=await f.manage({...show,...cut});
+      assert.deepEqual(partial.roots,[source.id]);
+      assert.deepEqual(partial.links,[]);
+      assert(!JSON.stringify(partial).includes('关门'),'all pins must be in the graph at the reviewed placement');
+    }
+    assert.deepEqual((await f.manage({...show,view:{kind:'browse',nodeId:b.nodeId}})).roots,[target.id]);
+    assert.equal((await f.manage({...show,view:{kind:'point',id:source.id}})).points.length,2);
+    const point={...show,window:win.slice(0,1),view:{kind:'point',id:target.id,locate:'memories'}} as const;
+    const located=await f.manage(point);
+    assert.deepEqual(located.roots,[target.id]);
+    assert.deepEqual(located.located?.map(x=>x.id),[b.nodeId]);
+    assert.equal(located.links[0].id,link.id);
+    assert.deepEqual((await f.manage({...point,spaceId:'warehouse'})).points,[]);
+    assert.deepEqual((await f.manage({...point,memoryType:'fact'})).points,[]);
+    assert.deepEqual((await f.manage({...point,window:[{...win[0],updatedAt:a.updatedAt+1}]})).points,[]);
+    assert.deepEqual((await f.manage({...point,view:{...point.view,id:source.id}})).links,[],
+      'locating a point must not widen neighbors');
+    await assert.rejects(f.g.manageEpisodes({...show,view:{kind:'browse',locate:'memories'}} as any,admin));
+    f.now+=1001;
+    assert.deepEqual((await f.manage(show)).roots,[source.id]);
+    assert.equal((await f.manage(point)).located,undefined,'no titles of expired experiences');
+    for(let i=0;i<15;i++)await f.record('page-'+i,'shift %_'+i,[a]);
+    const page={...show,view:{kind:'browse',query:'%_'} as const};
+    const x=await f.manage(page);assert(x.before);
+    const y=await f.manage({...page,view:{...page.view,before:x.before}});
+    assert.equal(y.before,null);assert.equal(new Set([...x.roots,...y.roots]).size,15);
+    const high={...show,view:{kind:'point',id:source.id}} as const;
+    const links=[];
+    for(let i=0;i<29;i++){
+      const other=await f.record('branch-'+i,'same cue',[b],purpose('搬运'));
+      links.push((await f.connect(source,other,'branch '+i)).id);
+    }
+    const first=await f.manage(high);
+    assert.equal(first.links.length,24);assert(first.afterLink&&first.limited);
+    // All creation times tie. A newer link arriving after page 1 must
+    // neither shift the cursor nor duplicate a previously returned row.
+    await f.connect(source,await f.record('later','later',[b],purpose('搬运')),'new link');
+    const rest=await f.manage({...high,view:{...high.view,afterLink:first.afterLink}});
+    assert.equal(rest.afterLink,undefined);assert(!rest.limited);
+    assert.equal(rest.links.length,5);
+    assert.deepEqual([...first.links,...rest.links].map(l=>l.id).sort(),links.sort());
+    await assert.rejects(f.manage({...high,view:{...high.view,afterLink:{at:1,seq:-1}}}));
+    await f.enable(false);
+    assert.deepEqual(await f.manage(show),{enabled:false,hops:1,roots:[],points:[],links:[],limited:false,before:null});
+  });
+
   await run('situated-routing',async f=>{
     const {g}=f;
     await f.enable(true,2);
@@ -253,11 +328,29 @@ try{
     assert.equal(final.route.matchedConditions,3,'a key contributes once across all hops');
     assert.equal(final.route.strength,.1375,'the bonus does not compound');
     assert.equal(final.route.role,'counterexample');
+    const window=[a,b,c,d,e].map(({nodeId:id,updatedAt})=>({id,updatedAt}));
+    const trace=(nodes=window)=>f.manage({action:'graph',window:nodes,view:{kind:'trace',recallId:via.recallId,nodeId:d.nodeId}});
+    const graph=await trace();
+    assert.deepEqual(graph.roots,[start.id,local.id,extra.id]);
+    assert.deepEqual(graph.links.map(l=>l.currentWeight),[.55,1]);
+    assert.equal(graph.trace?.strength,.1375);assert.equal(graph.trace?.matchedConditions,3);
+    assert.deepEqual((await trace(window.slice(1))).points,[],'do not bridge an absent hop');
+    const locate=()=>f.manage({action:'graph',window:[],view:{kind:'trace',recallId:via.recallId,nodeId:d.nodeId,locate:'memories'}});
+    const old=await locate();
+    assert.deepEqual(old.roots,graph.roots);
+    assert.deepEqual(new Set(old.located?.map(n=>n.id)),new Set(graph.points.flatMap(p=>p.members.map(m=>m.nodeId))));
+    assert(old.located?.every(n=>n.title.length<=52&&!('content' in n)));
+    assert.deepEqual((await f.manage({action:'graph',window,view:{kind:'trace',recallId:via.recallId,nodeId:'constructor'}})).points,[]);
     const feedback=await f.manage({action:'rate',recallId:via.recallId,nodeId:c.nodeId,vote:'harmed',confirmed:true});
+    const changed=await trace();
+    assert.equal(changed.links[0].prior,.55);assert.equal(changed.links[0].currentWeight,1.1/3);
+    assert.equal(changed.trace?.strength,.1375,'a later decision does not rewrite a past route');
     assert.deepEqual((await g.recall(search)).results.map(h=>h.node.id),[a.nodeId,b.nodeId,c.nodeId,d.nodeId]);
     await f.manage({action:'withdraw',voteId:feedback.id});
     assert.deepEqual((await g.recall(search)).results.map(h=>h.node.id),expected);
     await f.manage({action:'reviewLink',id:route.id,expected:route.revision,decision:'retire'});
+    assert.deepEqual((await trace()).points,[]);
+    assert.equal((await locate()).located,undefined);
     assert.deepEqual(await ids(situation),[a.nodeId,b.nodeId]);
     assert(!(await inspect(more.recallId)).paths[0].valid);
   });
@@ -719,10 +812,17 @@ try{
     const other=()=>f.manage({action:'detail',id:target.id});
     assert.equal((await other()).links.length,1);
     const before=await g.recall({query:cue,situation,runId:'two'});
+    const window=[a,b].map(({nodeId:id,updatedAt})=>({id,updatedAt}));
+    const map=()=>f.manage({action:'graph',view:{kind:'browse'},window});
+    const history=()=>f.manage({action:'graph',view:{kind:'trace',recallId:before.recallId,nodeId:a.nodeId},window});
+    assert.equal((await map()).links.length,1);assert((await history()).trace);
     assert(before.results.some(x=>x.node.id===a.nodeId));
     assert((await f.manage({action:'receipt',recallId:before.recallId})).paths.length>0);
     await set('closed');
     assert.deepEqual(await list(),[]);await assert.rejects(detail);
+    assert.deepEqual((await map()).roots,[target.id]);
+    assert(!JSON.stringify(await map()).includes(cue));
+    assert.deepEqual((await history()).points,[]);
     assert.equal((await other()).links.length,0);
     assert(!JSON.stringify(await other()).includes(cue));
     assert.deepEqual((await f.manage({action:'receipt',recallId:before.recallId})).paths,[]);

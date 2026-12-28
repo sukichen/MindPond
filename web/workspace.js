@@ -237,12 +237,28 @@
   // One hop on explicit, same-tab navigation between the two memory views.
   // No credential is part of a URL, a link, or a persistent preference.
   const handoff='mindpond:memory-login:'+new URL(base,location.href).pathname;
-  function passMemoryLogin({apiKey,operatorKey}){
+  function memoryTarget(input,to){
+    const id=v=>typeof v==='string'&&v.length>0&&v.length<=160;
+    if(!input)return;
+    const {kind,recallId,nodeId}=input;
+    if(to==='graph'){
+      if(kind==='point'&&id(input.id))return {kind,id:input.id};
+      if(kind==='trace'&&id(recallId)&&id(nodeId))return {kind,recallId,nodeId};
+    }else{
+      if(kind==='episode'&&id(input.id))return {kind,id:input.id};
+      if(kind==='feedback'&&id(recallId))return {kind,recallId};
+      if(kind==='gap'||kind==='settings')return {kind};
+    }
+  }
+  function passMemoryLogin({apiKey,operatorKey},selection){
     const to=page==='memory'?'graph':'memory';
+    selection=memoryTarget(selection,to);
     try{
       sessionStorage.removeItem(handoff);
-      if(!apiKey&&!operatorKey)return;
-      const value=JSON.stringify({apiKey,operatorKey,to,expires:Date.now()+30000});
+      if(!apiKey&&!operatorKey&&!selection)return;
+      // Transfer only opaque record IDs. No task text, condition or query
+      // is carried over. The destination must reauthorize every lookup.
+      const value=JSON.stringify({apiKey,operatorKey,selection,to,expires:Date.now()+30000});
       sessionStorage.setItem(handoff,value);
       // If navigation is cancelled, expire the unused handoff in this document.
       setTimeout(()=>{
@@ -256,7 +272,7 @@
       sessionStorage.removeItem(handoff);
       if(value){
         const login=JSON.parse(value);
-        if(login?.to===page && login.expires>Date.now())return login;
+        if(login?.to===page && login.expires>Date.now())return {...login,selection:memoryTarget(login.selection,page)};
       }
     }catch{}
     return {};

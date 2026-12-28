@@ -101,7 +101,7 @@ function selectPaths(paths:Seed[],read?:Set<string>){
 export class EpisodeRetrieval {
   readonly cues:CueIndex;
   constructor(private s:EpisodeStore){this.cues=new CueIndex(s);}
-  private async weights(edges:DirectedLink[],bucket:string,config:EpisodeSettings){
+  async weights(edges:DirectedLink[],bucket:string,config:EpisodeSettings){
     // Two virtual observations at the reviewed prior. Only live, independent
     // decisions from this task context can alter a directed link.
     const now=this.s.u.now();

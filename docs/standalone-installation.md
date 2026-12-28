@@ -21,7 +21,7 @@ npm pack
 ```bash
 npm init -y
 npm pkg set overrides.mindpond.sqlite3.tar=8.1.9
-npm install /absolute/path/to/mindpond-0.2.0.tgz
+npm install /absolute/path/to/mindpond-0.3.0.tgz
 npm ls tar
 npm audit --omit=dev
 npx mindpond-server

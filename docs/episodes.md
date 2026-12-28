@@ -106,7 +106,10 @@ if (first.supplementAvailable && needMoreEvidence) {
 }
 ```
 
-- `POST /api/memory/episodes` 只供管理工作台使用。SDK 导出 `EpisodeCommand` 与 `EpisodeResult`，涵盖 `status/configure`、`indexCues`、`list/detail/record/review`、`link/reviewLink`、`receipt/rate/withdraw/resetWeights` 和 `purge`。写操作核对预期版本。人工录入用 `record.key` 幂等，同一归属下同键不同内容会报冲突。
+- `POST /api/memory/episodes` 只供管理工作台使用。SDK 导出 `EpisodeCommand` 与 `EpisodeResult`，涵盖 `status/configure`、`indexCues`、`list/detail/record/review`、`link/reviewLink`、`graph`、`receipt/rate/withdraw/resetWeights` 和 `purge`。写操作核对预期版本。人工录入用 `record.key` 幂等，同一归属下同键不同内容会报冲突。
+- [图谱](live-graph.md)的 `graph` 请求携带 `window`，最多 2,000 组不重复的 `{id,updatedAt}`。可加 `spaceId` 和 `memoryType`。窗口只用于缩小范围。`view.kind` 取 `browse` 时按 `query`、`nodeId` 或 `before` 浏览，每页最多 12 个中心点及 24 条相关连接。`point` 按 `id` 聚焦单点。`trace` 同时需要 `recallId` 和 `nodeId`，仅返回对应实际交付且当前仍可验证的路径及同场景权重。接口不回显检索输入和会话标识。浏览时按需同步既有关联的派生索引，追溯回执时不做同步。
+- `point` 查询关联较多的经历时，将响应的 `afterLink` 原样放入同一视图的 `view.afterLink` 继续读取。每次最多 24 条，按最近更新排序。刷新或更换筛选时从头读取，不复用旧游标。
+- 未筛选的管理图谱可在 `point` 或 `trace` 视图附 `locate: "memories"`。`located` 只给出已核验路径上窗口外原件的 ID、版本、维度和短标题。开启事件维度筛选时使用 `locate: "withEvents"`，原始事件仍须遵守经历的成员限制。已给出的版本不匹配时仍会跳过整段经历。浏览列表和相邻经历不会扩大范围。
 - `configure` 的可选 `semantic` 字段控制本地语义线索。`status.cueIndex` 给出当前模型和已索引数。调用 `{"action":"indexCues","expected":2,"limit":16}` 时请将 `expected` 换成最新的 `settings.revision`。每批最多 64 条。处理结果列出成功、跳过和失败数。
 - `POST /api/memory/supplement` 接收与补读相同的参数及当前读域。签名身份、会话绑定和域权限重新核对，旧回执不能授权。宿主应在签名上下文里提供稳定的会话或运行标识。补读也会核对已签名的角色绑定和凭据标识，这些标识本身不会赋予读取权限。HTTP、SDK、MCP 身份之间不能任意交换回执。每个起始回执最多支持 64 次补读，之后应重新搜索。
 - `pond.conversationBrief(query,{supplement:{strategy:'auto',contextBudgetBytes:2048}})` 另支持按对话发言补读，独立于全库经历开关。`source` 只选已见会话，`next` 只选新会话，`auto` 在两类来源中比较。复用当前排序分数，在一份来源内按完整发言的剩余片段打包。结果和新回执位于 `supplement`。可用[会话宿主的 `readWithSupplement`](embedding-profiles.md#额外补读的答题输入)将两批原文传给一次答题调用。无法放下完整的剩余发言时跳过。需要沿经历补读时，另用首批回执调用 `expandRecall`。

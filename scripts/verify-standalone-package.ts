@@ -28,6 +28,9 @@ try {
   const manifest = JSON.parse(packed.stdout)[0];
   const names: string[] = manifest.files.map((f: any) => f.path);
   for(const asset of ['web/collaboration.html','web/office.js','web/office-scene.js','web/office.css','web/office-guide.html'])assert(names.includes(asset),`Installed workbench must include ${asset}`);
+  for(const asset of ['web/graph.html','web/graph.css','web/graph-page.js','web/graph-episodes.js',
+    'web/guide/51-episode-graph.jpg','docs/live-graph.md','docs/memory-architecture.md','dist/core/episodes/graph.js'])
+    assert(names.includes(asset),`Missing graph asset ${asset}`);
   assert.ok(names.includes('dist/server.js') && names.includes('dist/mcp.js') && names.includes('dist/connect.js') && names.includes('dist/models.js'));
   assert.ok(names.includes('dist/mcp-http.js')&&names.includes('dist/mcp-remote.js'));
   assert.ok(names.includes('npm-shrinkwrap.json'),'Published package must retain audited transitive pins');
@@ -158,10 +161,12 @@ try {
   assert.equal(configuration.defaultDimension,'work');
   assert.deepEqual(configuration.definitions.slice(0,5).map((d:any)=>d.id),['profile','commitment','environment','work','practice']);
   assert(configuration.definitions.every((d:any)=>!d.label.includes('兼容')));
-  for (const route of ['/', '/health', '/assets/graph-renderer.js', '/assets/marked.js', '/licenses/third-party.txt']) {
+  for (const route of ['/', '/health', '/graph', '/assets/graph-renderer.js', '/assets/graph-episodes.js',
+    '/assets/guide/51-episode-graph.jpg', '/assets/marked.js', '/licenses/third-party.txt']) {
     const response: Response = await fetch(`http://127.0.0.1:${port}${route}`, { signal: AbortSignal.timeout(5000) });
     assert.equal(response.status, 200, route);
     if (route.endsWith('.js')) assert.match(response.headers.get('content-type')!, /javascript/);
+    if (route.endsWith('.jpg')) assert.match(response.headers.get('content-type')!, /^image\/jpeg/);
     await response.arrayBuffer();
   }
   assert.ok((await fs.stat(path.join(temp, 'data', 'mindpond.db'))).isFile());

@@ -10,6 +10,8 @@ npm run verify:client-bundles
 npm pack --dry-run --json
 ```
 
+发布前另用本地 Playwright 和 Chromium 运行 `npm run verify:workspace`、`npm run verify:episode-graph`。可通过 `MINDPOND_PLAYWRIGHT_PATH` 与 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指定本机安装。后者在合成库中检查原件、共享入口、方向、回执和场景权重，覆盖桌面与触屏窄窗口。
+
 核心 `check` 使用隔离数据库、确定性向量及协议回归。`verify:standalone-package` 创建真实 tarball，在干净消费目录安装并验证 SDK、HTTP、MCP 和依赖。客户端契约测试需要对应 CLI；真实模型自主使用和语义整理仍需单独评估。GitHub CI 使用可公开安装的 CLI 检查配置，不使用个人账号或生产库。
 
 ## 协作功能回归用例

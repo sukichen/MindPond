@@ -210,7 +210,9 @@ try {
     const guide=await fetch(url+'/collaboration/guide');assert.equal(guide.status,200);
     const text=await guide.text();for(const marker of ['五步','复制给小栗','复制给小麦','永久删除角色','永久删除办公室','常见问题'])assert(text.includes(marker));
     const screenshots=[...text.matchAll(/src="\.\.\/assets\/guide\/([a-z0-9-]+\.jpg)\?/g)].map(match=>match[1]);
-    assert.equal(screenshots.length,50,'guide covers approved synthetic screenshots for the memory and office workspace');
+    assert.equal(screenshots.length,51,'guide covers approved synthetic screenshots for the memory and office workspace');
+    const graphGuide=text.match(/<section id="knowledge"[\s\S]*?<\/section>/)?.[0];
+    assert(graphGuide?.includes('经历关联')&&graphGuide.includes('51-episode-graph.jpg')&&graphGuide.includes('34-graph.jpg'));
     const feedbackGuide=text.match(/<section id="feedback"[\s\S]*?<\/section>/)?.[0];
     assert(feedbackGuide?.includes('使用反馈与记忆审核')&&feedbackGuide.includes('记忆复盘'));
     assert.deepEqual([...feedbackGuide!.matchAll(/src="\.\.\/assets\/guide\/([a-z0-9-]+\.jpg)\?/g)].map(m=>m[1]),

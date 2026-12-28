@@ -1,7 +1,7 @@
 /* Human management. Render untrusted source material as text. No storage,
  * session cache, account-wide event listener or implicit approval. */
 'use strict';
-window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confirm,openMemory,inspect}){
+window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confirm,openMemory,inspect,openGraph}){
   const dialog=$('episodeDialog'),body=$('episodeBody'),title=$('episodeTitle');
   const send=data=>api('./api/memory/episodes',data);
   const desc={active:'已启用',pending:'待复核',stale:'依据已变',retired:'已停用',all:'全部',
@@ -203,6 +203,8 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
       return inspect(receipt);
     }));
     if(p.conditions.length)body.append(hint('适用条件　'+p.conditions.map(c=>c.key+'='+c.value).join(' · ')));
+    if(openGraph&&data.enabled&&data.current&&p.state==='active'&&!p.expired)
+      body.append(button('在图谱中查看经历',()=>openGraph({kind:'point',id:p.id})));
     if(p.expiresAt)body.append(hint('失效时间　'+when(p.expiresAt)));
     if(!data.current)body.append(hint('原件版本、分类或证据已经变化。核对当前原件后再决定是否重新建立入口。'));
     body.append(text('h3','引用的原件'));
@@ -399,6 +401,7 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
         panel.append(links);
         if(p.route.semantic)panel.append(hint('由本地语义相似的经历线索触发，请核对原件及适用条件。'));
         if(!p.valid){panel.append(hint('这条历史路径已失效或已停用。'));continue;}
+        if(openGraph)panel.append(button('在图谱中查看路径',()=>openGraph({kind:'trace',recallId:id,nodeId:p.nodeId})));
         if(p.route.matchedConditions)panel.append(hint('这条路径匹配了 '+p.route.matchedConditions+' 项不同的已核准条件。重复条件只计一次。'));
         if(p.reason){
           if(original?.preview)panel.append(text('p',original.preview,'usage-prompt'));
@@ -508,5 +511,5 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
   $('tryChoiceReplay').onclick=()=>run(choiceReplay);
   $('recordEpisode').onclick=()=>run(record);
   $('resetOptions').addEventListener('click',()=>{$('searchSituation').value='';$('searchTaskKey').value='';});
-  return {list,clear,search,receipt,prepare,showProposal,proposal:ids=>proposal.data(ids),situation:()=>values($('searchSituation').value)};
+  return {list,detail,clear,search,receipt,prepare,showProposal,proposal:ids=>proposal.data(ids),situation:()=>values($('searchSituation').value)};
 };

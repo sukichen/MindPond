@@ -1217,8 +1217,8 @@ function linkedLibraryOwner(){
 function graphOwnerKey(value){
   return !value||value==='user'||value.startsWith('office:')?value:'agent:'+value;
 }
-function openMemoryGraph(owner) {
-  if(memoryConnected)window.MindPondWorkspace.passMemoryLogin(memoryKeys);
+function openMemoryGraph(owner,selection) {
+  if(memoryConnected)window.MindPondWorkspace.passMemoryLogin(memoryKeys,selection);
   const q=new URLSearchParams();
   if(owner)q.set('owner',graphOwnerKey(owner));
   location.href='./graph'+(q.size?'?'+q:'');
@@ -1467,6 +1467,7 @@ on('deleteMemory', async () => {
 const reviewUI=window.MindPondReview({$,api,run,show,empty,text,button,state,notice,when,inspect:id=>usageUI.inspect(id),
   confirm:(message,options)=>memoryUI.confirm(message,options)});
 const episodeUI=window.MindPondEpisodes({$,api,run,text,button,when,state,notice,openMemory,
+  openGraph:selection=>openMemoryGraph('',selection),
   inspect:id=>usageUI.inspect(id),confirm:(message,options)=>memoryUI.confirm(message,options)});
 const usageUI=window.MindPondFeedback({$,api,run,show,episodeUI,openMemory,locate:entry=>reviewUI.locate(entry),empty,text,button,state,notice,when,
   confirm:(message,options)=>memoryUI.confirm(message,options)});
@@ -1481,6 +1482,13 @@ run(async()=>{
   if(login.operatorKey)$('operatorKey').value=login.operatorKey;
   await show(memoryUI.path(),false);
   await connectMemory(true);
+  if(memoryConnected&&state.view==='usage'){
+    const item=login.selection;
+    if(item?.kind==='feedback'&&typeof item.recallId==='string')await usageUI.inspect(item.recallId);
+    if(item?.kind==='episode'&&typeof item.id==='string')await episodeUI.detail(item.id);
+    if(item?.kind==='settings')await episodeUI.list();
+    if(item?.kind==='gap')usageUI.reportGap();
+  }
 },$('connect'));
 
 setInterval(()=>{if(memoryConnected&&state.view==='organize'&&!document.hidden&&state.request)run(()=>inspectOrganizationRequest(state.request.requestId));},5000);

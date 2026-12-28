@@ -4,6 +4,14 @@
 window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,empty,text,button,state,notice,when,confirm}) {
   const send = input => api('./api/memory/usage',input);
   const dialog=$('usageDialog'),body=$('usageDetail'),filters=$('usageFilter'),build=$('usageBuild');
+  // The shared close handler ignores clicks during a write. Reflect that
+  // in the actual button, including on touch screens and for keyboard users.
+  function saving(value){
+    dialog.dataset.saving=String(value);
+    const close=dialog.querySelector('[data-close="usageDialog"]');
+    close.disabled=value;
+    close.textContent=value?'保存中…':'关闭';
+  }
   const labels={
     not_recalled:'应该查却没有查',not_saved:'应该保存却未保存',not_linked:'应该关联却未关联',
     helpful:'有帮助',neutral:'无需这条记忆',missed:'该找到却没找到',irrelevant:'结果不相关',incorrect:'内容有误',
@@ -721,11 +729,12 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
         if(v!==detailRequest||dialog.dataset.saving==='true')return;
         const key=owner.value;
         const scope=!key?'all':key.startsWith('office:')?{kind:'office',id:key.slice(7)}:{kind:'agent',id:key};
-        dialog.dataset.saving='true';
+        saving(true);
         try{
           await send({action:'gap',value:issue.value,rootId,owner:scope,note:input.value});
-          if(connection===session){await inspect(rootId);await load();}
-        }finally{dialog.dataset.saving='false';}
+          if(connection===session)await inspect(rootId);
+        }finally{saving(false);}
+        if(connection===session)await load();
       },'primary'));
     dialog.showModal();
   }
@@ -779,19 +788,20 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     const save=async(action,values={})=>{
       if(v!==detailRequest||dialog.dataset.saving==='true')return;
       const session=connection;
-      dialog.dataset.saving='true';
+      saving(true);
       try{
         await send({action,rootId,...(action==='rate'?{}:{expected}),...(action==='forget'?{}:{note:input.value}),...values});
         if(session!==connection)return;
         if(action==='forget')dialog.close();
         else await inspect(rootId);
         notice(({rate:'已记录本次评价',change:'已登记，等待下一次真实使用',verify:'已记录复验结果',dismiss:'已搁置',forget:'已清除此问题的人工反馈'})[action]);
-        if(state.view==='usage')await load();
-        else {
-          if(state.search)search([state.search.response,...(state.search.continuations||[])]);
-          void attention();
-        }
-      }finally{dialog.dataset.saving='false';}
+      }finally{saving(false);}
+      if(session!==connection)return;
+      if(state.view==='usage')await load();
+      else {
+        if(state.search)search([state.search.response,...(state.search.continuations||[])]);
+        void attention();
+      }
     };
     if(phase==='new'){
       const verdict=fixed(r.returned?assessments:['missed','neutral']);verdict.id='usageVerdict';
@@ -996,5 +1006,5 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     link.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
   };
   $('usagePreview').addEventListener('close',()=>{$('usageJson').textContent='';});
-  return {load,search,clear,attention,inspect};
+  return {load,search,clear,attention,inspect,reportGap};
 };

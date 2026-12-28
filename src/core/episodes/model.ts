@@ -85,8 +85,19 @@ export const episodeSuggestion=z.strictObject({
 export type EpisodeSuggestion=z.infer<typeof episodeSuggestion>;
 const edit={id,expected:version};
 const page={before:version.optional(),limit:z.number().int().min(1).max(50).default(12)};
+// Only an explicit point or receipt may locate older material outside the
+// recent window. It cannot override a pin, an active filter or a grant.
+const locate=z.enum(['memories','withEvents']).optional();
+const graphView=z.discriminatedUnion('kind',[
+  z.strictObject({kind:z.literal('browse'),nodeId:id.optional(),query:safeText(128).optional(),before:version.optional()}),
+  z.strictObject({kind:z.literal('point'),id,locate,afterLink:z.strictObject({at:version,seq:version}).optional()}),
+  z.strictObject({kind:z.literal('trace'),recallId:id,nodeId:id,locate}),
+]);
 export const managementSchema=z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('status')}),
+  z.strictObject({action:z.literal('graph'),view:graphView,spaceId:id.optional(),memoryType:id.optional(),
+    window:z.array(z.strictObject({id,updatedAt:version})).max(2000)
+      .refine(a=>a.length===new Set(a.map(x=>x.id)).size,'Duplicate graph node.')}),
   z.strictObject({action:z.literal('choiceReplay')}),
   z.strictObject({action:z.literal('indexCues'),expected:version,limit:z.number().int().min(1).max(64).default(16)}),
   z.strictObject({action:z.literal('configure'),expected:version,enabled:z.boolean(),capture:z.boolean(),semantic:z.boolean().optional(),

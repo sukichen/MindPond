@@ -1,7 +1,7 @@
 /* Browser operator view only. Agents use native HTTP MCP, never these routes. */
 (() => {
   'use strict';
-  const UI_VERSION='0.2.0';
+  const UI_VERSION='0.3.0';
   const el = id => document.getElementById(id);
   const {node: make, label} = window.MindPondUI;
   const uuid = () =>

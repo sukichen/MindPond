@@ -3,15 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-    <link rel="stylesheet" href="./assets/workspace.css?v=production-0.2.0-workspace-2" />
-    <script src="./assets/workspace.js?v=production-0.2.0-workspace-4" defer></script>
-    <script src="./assets/memory-activity.js?v=production-0.2.0-workspace-3" defer></script>
+    <link rel="stylesheet" href="./assets/workspace.css?v=production-0.3.0" />
+    <script src="./assets/workspace.js?v=production-0.3.0" defer></script>
+    <script src="./assets/memory-activity.js?v=production-0.3.0" defer></script>
     <title>MindPond · 实时记忆图谱</title>
-    <link rel="stylesheet" href="./assets/graph.css?v=production-0.2.0-workspace-2" />
+    <link rel="stylesheet" href="./assets/graph.css?v=production-0.3.0" />
     <script defer src="./assets/marked.js"></script>
-    <script defer src="./assets/ui.js?v=production-0.2.0-workspace-2"></script>
-    <script defer src="./assets/graph-renderer.js?v=production-0.2.0-workspace-2"></script>
-    <script defer src="./assets/graph-page.js?v=production-0.2.0-workspace-2"></script>
+    <script defer src="./assets/ui.js?v=production-0.3.0"></script>
+    <script defer src="./assets/graph-renderer.js?v=production-0.3.0"></script>
+    <script defer src="./assets/graph-episodes.js?v=production-0.3.0"></script>
+    <script defer src="./assets/graph-page.js?v=production-0.3.0"></script>
   </head>
   <body class="mp-app" data-surface="graph">
     <aside class="mp-rail" id="workspaceNav" data-navigation></aside>
@@ -129,6 +130,14 @@
         <button type="button" id="openActivity" data-icon="officeOperations" aria-controls="activity">记忆活动</button>
       </section>
       <section class="graph-map" aria-label="实时记忆图谱">
+        <div class="graph-switch">
+          <div role="group" aria-label="图谱视图">
+            <button id="networkView" type="button" aria-pressed="true" aria-controls="graphStage">记忆网络</button>
+            <button id="episodeView" type="button" aria-pressed="false" aria-controls="episodeMap">经历关联</button>
+          </div>
+          <span id="mapCaption">点击记忆查看原文与关联</span>
+          <button type="button" id="reloadEpisodes" data-icon="refresh" aria-label="刷新经历关联" hidden>刷新</button>
+        </div>
         <div class="stage-wrap">
           <div
             id="graphStage"
@@ -138,8 +147,15 @@
           <div id="empty" hidden>当前范围没有记忆</div>
           <div id="tooltip" hidden></div>
           <div id="bubbles" aria-live="polite"></div>
+          <section id="episodeMap" hidden aria-label="原件、经历与有向联想"></section>
         </div>
-        <div class="graph-footer">
+        <div id="episodeLegend" hidden>
+          <span><i></i>原件</span>
+          <span><i></i>经历</span>
+          <span><b aria-hidden="true">→</b><span id="weightLabel">有向联想</span></span>
+          <span id="episodeCount" role="status"></span>
+        </div>
+        <div id="networkFooter" class="graph-footer">
           <button id="activityToast" type="button" data-icon="officeOperations"><span>等待记忆活动</span></button>
           <div class="graph-zoom" role="group" aria-label="调节图谱">
             <button id="zoomOut" type="button" aria-label="缩小图谱">−</button>
@@ -154,8 +170,9 @@
           type="button"
           aria-label="展开信息"
           aria-expanded="false"
-          aria-controls="graphInfo"
+          aria-controls="graphInfo episodeInfo"
         ></button>
+        <section id="episodeInfo" hidden aria-label="经历与路径详情"></section>
         <div id="graphInfo">
           <div id="results" hidden></div>
           <div id="overview">
