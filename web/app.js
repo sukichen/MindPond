@@ -295,6 +295,9 @@ async function search() {
   assignmentSelection.clear();$('assignSelected').disabled=true;$('assignmentCount').textContent='勾选记忆后可分配独立副本';
   const request = { workbench:true,retrievalProfile:$('searchProfile').value||undefined,vectorAlgorithm:$('searchAlgorithm').value||undefined,reranker:$('searchReranker').value||undefined,dimension:$('searchDimension').value||undefined, query: $('query').value.trim(), limit: +$('searchLimit').value, maxDepth: +$('searchDepth').value,
     minScore: $('searchScore').value===''?undefined:+$('searchScore').value,ownerRoleId:$('searchOwner').value.startsWith('office:')?undefined:$('searchOwner').value||undefined,ownerOfficeId:$('searchOwner').value.startsWith('office:')?$('searchOwner').value.slice(7):undefined, sourceContext: $('sourceContext').value.trim() || undefined, includeL0: $('includeL0').checked };
+  const situation=episodeUI.situation();
+  if(situation.length)request.situation=situation;
+  if($('searchTaskKey').value.trim())request.runId=$('searchTaskKey').value.trim();
   if (!request.query)throw new Error('请输入要搜索的内容');
   memoryUI.setSearching(true);
   $('assignmentLastResult').hidden=true;
@@ -337,8 +340,10 @@ async function search() {
       $('searchResults').replaceChildren(...hits.map(h => {
         const c = card(h, true), p = text('div', '', 'path'); p.append(text('span', '召回路径'));
         (h.path || []).forEach((id, i) => { if (i) p.append(text('span', '→')); p.append(button((names.get(id) || id.slice(0, 12)).replace(/^#+\s*/,''), () => openMemory(id))); });
+        if(h.episodeUse==='check_exception')c.append(text('strong','请核对例外或反例'));
+        if(h.episodeUse==='check_conditions')c.append(text('strong','请结合原件核对适用条件与授权'));
         const explanation=document.createElement('details');explanation.append(text('summary','检索依据与详情'),text('p',(h.depth===0?'直接匹配当前查询':'经 '+h.depth+' 层关联找到')+' · 得分 '+h.score.toFixed(4),'muted'),p);
-        const routes={'body-window':'长文分段','factor':'关键词与短语向量','body-vector':'向量','body-zh':'中文向量','body-text':'词面',anchor:'锚点',literal:'精确标识',rare:'低频标识',time:'时间窗口',graph:'图谱'};
+        const routes={episode:'关联经历','body-window':'长文分段','factor':'关键词与短语向量','body-vector':'向量','body-zh':'中文向量','body-text':'词面',anchor:'锚点',literal:'精确标识',rare:'低频标识',time:'时间窗口',graph:'图谱'};
         if(h.routes?.length)explanation.append(text('p','匹配依据 · '+h.routes.map(k=>routes[k]||k).join(' / '),'muted'));
         for(const ref of h.sourceRefs||[])explanation.append(text('p',sourceLabel(ref),'muted'));
         if(h.sourceWindows){
@@ -385,6 +390,7 @@ async function search() {
 function selectionChanged() {
   $('selectionBar').hidden = !state.selected.size;
   $('selectionCount').textContent = '已选择 ' + state.selected.size + ' 条记忆';
+  $('recordEpisode').disabled = !state.selected.size || state.selected.size>12;
   $('organizeSelection').disabled = !state.selected.size || state.selected.size>24;
 }
 async function loadLibrary() {
@@ -535,7 +541,13 @@ async function openMemory(id) {
     relations.append(row);
   }
   if (!data.associations.length) relations.append(text('p', '暂无活跃关联。可在记忆库中勾选同一归属的两条记忆，进入整理记忆建立跨类型关联。', 'muted'));
-  $('memoryRelations').append(relations);
+  $('memoryRelations').append(button('查看关联经历',async()=>{
+    // Re-entering an already-open modal would leave the editor in front.
+    // Use the editor's normal unsaved-change confirmation before switching.
+    if(!await memoryUI.allowClose()||state.memory!==data||!$('memoryDialog').open)return;
+    $('memoryDialog').close();
+    await episodeUI.list(data.node.id);
+  }),relations);
   const connections = await api('./api/memory/node/' + encodeURIComponent(id) + '/connections?scope=operator');
   if (revision!==readingVersion || !$('memoryDialog').open || state.memory?.node.id!==id) return;
   const sources = connections.connections.filter(c => ['derived_from', 'aggregates', 'distills'].includes(c.label));
@@ -762,6 +774,27 @@ async function claim(ids) {
     displayOrganizationTask(task);
   }finally{state.claiming=false;lockOrganizationScope(!!state.task);}
 }
+function feedbackReceipts(jobId,label){
+  const history=text('div','','row');
+  const receipts=async before=>{
+    const result=await api('./api/memory/usage',{action:'reviewReceipts',jobId,before});
+    if(!history.isConnected||history.closest('[hidden]'))return;
+    if(!before)history.replaceChildren();
+    if(!before&&result.rows.length===1&&!result.before){
+      history.append(button('再次查看原反馈',()=>usageUI.inspect(result.rows[0].recallId)));
+      return usageUI.inspect(result.rows[0].recallId);
+    }
+    history.querySelector('[data-earlier]')?.remove();
+    for(const row of result.rows)history.append(button('查看检索 · '+when(row.createdAt),()=>usageUI.inspect(row.recallId)));
+    if(result.before){
+      const more=button('更早反馈',()=>receipts(result.before),'text-btn');
+      more.dataset.earlier='true';history.append(more);
+    }
+    if(!history.childElementCount)history.append(text('p','当前没有可查看的待核反馈。推迟、失效或已处理的建议不在这里展示。','muted'));
+  };
+  history.append(button(label,()=>receipts()));
+  return history;
+}
 function displayOrganizationTask(task) {
   state.task = task;resetAssistant();void run(refreshCurator);lockOrganizationScope(true);supportDrafts.clear();invalidatePreview();
   $('profileTitle').value='';$('profileCoverage').value='';$('profileUnknowns').value='';
@@ -772,7 +805,29 @@ function displayOrganizationTask(task) {
   $('targetType').replaceChildren(new Option('保留原类型',''),...definitions.filter(d=>d.enabled).map(d=>new Option(d.label+'（'+d.id+'）',d.id)));
   $('jobSummary').textContent = task.job.members.length + ' 条来源 · ' + placementLabel(task.job) + ' · 租约截至 ' + when(task.job.leaseExpiresAt);
   $('orgContent').value = ''; $('orgReason').value = ''; $('orgContext').value = ''; $('agentPlan').value = '';
+  episodeUI.prepare(task.job,invalidatePreview);
   $('orgAssociations').replaceChildren(text('h3', '已有关系 · 在原始情境下判断'));
+  const focus=task.job.focus,focusBox=$('orgFocus');
+  focusBox.replaceChildren();focusBox.hidden=true;
+  if(focus?.reason==='feedback'){
+    focusBox.hidden=false;
+    const concern={incorrect:'内容可能有误',outdated:'时效可能有变',incomplete:'信息可能不全',
+      missing_anchor:'可能缺少检索入口',multiple:'同一份原文有多种反馈',co_use:'两份原文曾在同一任务中使用'}[focus.check];
+    const advice=focus.check==='co_use'?'请核对两份原文适用的条件。仅凭同时使用，不能判定需要建立关联。':
+      '请核对原文和适用条件。信息不足可推迟，确认无误可保留。';
+    focusBox.append(text('strong','使用反馈 · '+concern),text('p',advice+
+      ' 如需启用经历或修改原文，请先提交本批，以免正在核对的依据失效。','muted'),feedbackReceipts(task.job.id,'查看触发复查的检索'));
+  }else if(focus?.order==='oldest'){
+    focusBox.hidden=false;
+    focusBox.append(text('p','本轮优先核对积压较久的记录，避免旧资料一直排在新资料之后。','muted'));
+  }
+  for(const h of task.job.episodeHints||[]){
+    const d=document.createElement('details');
+    const ids=h.members.map(id=>1+task.job.members.findIndex(m=>m.membership.id===id));
+    d.append(text('summary','独立经历 · 来源 '+ids.join('、')),text('p',h.cues.join(' · ')),text('p',h.reason));
+    if(h.conditions.length)d.append(text('p',h.conditions.map(c=>c.key+'='+c.value).join(' · '),'muted'));
+    $('orgAssociations').append(d);
+  }
   for (const a of task.job.associations || []) {
     const d = document.createElement('details'); d.append(text('summary', (a.memoryA?.content.slice(0, 35) || '记忆') + ' ↔ ' + (a.memoryB?.content.slice(0, 35) || '记忆')), evidenceView(a)); $('orgAssociations').append(d);
   }
@@ -780,9 +835,10 @@ function displayOrganizationTask(task) {
     '本批次有 '+task.job.associationCount+' 条已有关系。依据随材料分页提供。':'本批次暂无已记录关联。', 'muted'));
   $('orgSources').replaceChildren(...task.job.members.map((item, i) => {
     const n = text('article', '', 'card'), label = text('label', '', 'check'), check = document.createElement('input');
-    check.type = 'checkbox'; check.checked = !task.job.classificationReview && (!task.job.focus || task.job.focus.membershipId===item.membership.id); check.value = item.membership.id; check.className = 'org-choice';
-    check.onchange = () => { invalidatePreview(); showExtraDimensions(); showRelationOptions(); if ($('opKind').value === 'synthesize') renderSupports(); };
-    const focus=task.job.focus, badge=focus?.membershipId===item.membership.id?({new:'待整理',changed:'有变化',aging:'到期复核',isolated:'孤立记忆'}[focus.reason]+' · '):'';
+    check.type = 'checkbox'; check.checked = !task.job.classificationReview && (!focus || focus.membershipId===item.membership.id || focus.otherMembershipId===item.membership.id); check.value = item.membership.id; check.className = 'org-choice';
+    check.onchange = () => { invalidatePreview(); showExtraDimensions(); showRelationOptions(); episodeUI.showProposal(chosen()); if ($('opKind').value === 'synthesize') renderSupports(); };
+    const badge=focus?.otherMembershipId===item.membership.id?'共同使用 · ':focus?.membershipId===item.membership.id?
+      ({new:'待整理',changed:'有变化',feedback:'使用反馈',aging:'到期复核',isolated:'孤立记忆'}[focus.reason]+' · '):'';
     label.append(check,text('strong',badge+'来源 '+(i+1)+' · '+(item.memory.dimensions||[]).map(dimensionLabel).join(' / ')));
     const ref=task.planRefs?.find(r=>r.membershipId===item.membership.id)?.ref;
     n.append(label,text('p','当前分类 · '+placementLabel(item.membership),'muted org-placement'));
@@ -924,6 +980,7 @@ function humanPlan() {
   if(!membershipIds.length)throw new Error('请选择来源成员');
   if(['consolidate','associate','synthesize'].includes(kind)&&membershipIds.length<2)throw new Error('请至少选择两条来源');
   if(kind==='associate'&&membershipIds.length!==2)throw new Error('关联需要恰好两条来源');
+  if(kind==='suggest_episode')return {operations:[{kind,membershipIds,...episodeUI.proposal(membershipIds)}]};
   if(!reason)throw new Error('请填写整理说明');
   const op={kind,membershipIds,reason};
   if(kind==='reclassify'){
@@ -1014,7 +1071,7 @@ async function preview(plan) {
   const outcomes={reviewed:'拟处理',no_change:'无变化',deferred:'暂缓',uncovered:'未覆盖'};
   if(result.outcomes?.length)box.append(text('p',result.outcomes.map((o,i)=>
     '来源 '+(i+1)+' · '+outcomes[o.status]).join('　'),'muted'));
-  const operationNames = { reclassify:'迁移或合并分类',discard:'永久删除独立记忆',add_dimensions:'补充记忆维度', reanchor:'更新检索锚点', synthesize:'形成 / 修订画像（保留所有来源）', consolidate: '整合为一条完整记忆', associate: '建立关联', keep: '保持原样并标记复查', defer: '暂缓整理' };
+  const operationNames = { suggest_episode:'提出经历，等待人工核对',reclassify:'迁移或合并分类',discard:'永久删除独立记忆',add_dimensions:'补充记忆维度', reanchor:'更新检索锚点', synthesize:'形成 / 修订画像（保留所有来源）', consolidate: '整合为一条完整记忆', associate: '建立关联', keep: '保持原样并标记复查', defer: '暂缓整理' };
   for (const op of plan.operations) {
     box.append(text('div', operationNames[op.kind] + ' · ' + op.membershipIds.length + ' 条来源', 'note'), text('div', op.content || op.reason || '', 'source'));
     box.append(text('p','来源序号 '+op.membershipIds.map(id=>1+task.job.members.findIndex(m=>m.membership.id===id)).join('、'),'muted'));
@@ -1263,7 +1320,7 @@ on('cancelRequest',async()=>{
 });
 on('retryRequest',async()=>{const p=state.request;if(p)await startOrganizationRequest({domain:p.domain,spaceId:p.spaceId,memoryType:p.memoryType,reviewMode:p.reviewMode,batchSize:+$('requestBatch').value,limit:+$('requestLimit').value});});
 $('reviewMode').onchange=()=>{$('reviewHelp').textContent={
- incremental:'优先检查新增、变更和未复核的记忆，同时查找相关旧记录。默认不限分类，领取不会调用模型。',
+ incremental:'交替复查使用反馈和新增、变更或积压的记忆，带上相关原文。反馈只提示核查，不会自动修改记忆。领取不调用模型。',
  classification:'先看较少复核的入口和小分类，判断能否迁入已有范围、合并同义类型或删除无意义的独立记录。所有变更都要先预览。',
  maintenance:'复核至少 7 天未检查的记忆，优先选择没有关联的记录。由你主动发起，不定时调用模型。',
  batch:'按上次复核时间选择一批材料。下方的整次请求使用独立的固定范围。'
@@ -1331,6 +1388,10 @@ on('commitPlan', async () => {
     try{await api('./api/host/organization/request/report',{requestId:task.requestId,jobId:task.job.id,result:'committed'});}catch(error){reportError=error;}
   }
   $('jobSummary').replaceChildren(text('span', '整理已完成。新建 ' + result.createdMemoryIds.length + ' 条记忆，修订 ' + (result.updatedMemoryIds || []).length + ' 条，删除 '+(result.deletedMemoryIds||[]).length+' 条。全部操作已写入日志。'));
+  if(task.job.focus?.reason==='feedback'){
+    $('jobSummary').append(text('p','原建议仍需单独处理。请在回执里核对任务结果和待复核经历。'),
+      feedbackReceipts(task.job.id,'返回原反馈'));
+  }
   for (const id of [...result.createdMemoryIds,...(result.updatedMemoryIds || [])]) $('jobSummary').append(button('查看整理结果', () => openMemory(id)));
   notice(reportError?'变更已提交，进度回执待恢复：'+reportError.message:'整理已应用',!!reportError); await refreshMeta();
   if(task.requestId)await inspectOrganizationRequest(task.requestId);
@@ -1347,7 +1408,7 @@ function showExtraDimensions(){
     input.type='checkbox';input.value=d.id;input.onchange=invalidatePreview;label.append(input,document.createTextNode(d.label));return label;
   }));
 }
-$('opKind').onchange = () => { const kind=$('opKind').value; $('migrationFields').hidden=kind!=='reclassify';$('discardHelp').hidden=kind!=='discard'; showExtraDimensions(); showRelationOptions(); $('consolidateFields').hidden=!['consolidate','synthesize'].includes(kind);$('profileFields').hidden=kind!=='synthesize';$('weightField').hidden=kind!=='associate';if(state.task)renderSupports();invalidatePreview(); };
+$('opKind').onchange = () => { const kind=$('opKind').value; $('orgReason').closest('label').hidden=kind==='suggest_episode';$('migrationFields').hidden=kind!=='reclassify';$('discardHelp').hidden=kind!=='discard'; showExtraDimensions(); showRelationOptions(); episodeUI.showProposal(chosen()); $('consolidateFields').hidden=!['consolidate','synthesize'].includes(kind);$('profileFields').hidden=kind!=='synthesize';$('weightField').hidden=kind!=='associate';if(state.task)renderSupports();invalidatePreview(); };
 $('profileTarget').onchange=()=>run(async()=>{
   invalidatePreview();
   const id=$('profileTarget').value, task=state.task;
@@ -1403,9 +1464,11 @@ on('deleteMemory', async () => {
   if (state.view === 'library') await loadLibrary();
   if (state.view === 'search' && state.search) $('searchOwner').onchange();
 });
-const reviewUI=window.MindPondReview({$,api,run,show,empty,text,button,state,notice,when,
+const reviewUI=window.MindPondReview({$,api,run,show,empty,text,button,state,notice,when,inspect:id=>usageUI.inspect(id),
   confirm:(message,options)=>memoryUI.confirm(message,options)});
-const usageUI=window.MindPondFeedback({$,api,run,show,openMemory,empty,text,button,state,notice,when,
+const episodeUI=window.MindPondEpisodes({$,api,run,text,button,when,state,notice,openMemory,
+  inspect:id=>usageUI.inspect(id),confirm:(message,options)=>memoryUI.confirm(message,options)});
+const usageUI=window.MindPondFeedback({$,api,run,show,episodeUI,openMemory,locate:entry=>reviewUI.locate(entry),empty,text,button,state,notice,when,
   confirm:(message,options)=>memoryUI.confirm(message,options)});
 const memoryUI=window.MindPondMemoryWorkspace({
   $,api,run,show,openMemory,empty,text,button,state,ownerLabel,dimensionLabel,dimensionDefinition,

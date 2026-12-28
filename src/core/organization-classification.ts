@@ -89,6 +89,11 @@ export async function classificationImpact(db:Database,job:OrganizationJob,plan:
       if(op.kind==='discard'){
         // A cleanup of one placement cannot delete a shared body or orphan
         // supporting material. Explicit library deletion is a separate action.
+        // An experience may be the only connection to a source. Discard
+        // cannot silently remove that evidence, even with recall switched off.
+        if(await db.get(`SELECT 1 FROM episode_members m JOIN memory_episodes e ON e.id=m.episode
+          WHERE m.placement=? AND e.state IN ('active','pending') LIMIT 1`,[membershipId]))
+          invalid('这条记忆仍有已启用或待复核的经历引用。请先在「经历与联想」核对，确认不再需要后停用相关经历。');
         if(peers.length||links||await dependent(db,membershipId)||
           await db.get(`SELECT 1 FROM edges WHERE from_id=? OR to_id=?
             UNION ALL SELECT 1 FROM nodes WHERE superseded_by=?

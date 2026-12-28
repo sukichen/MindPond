@@ -1,8 +1,8 @@
 import {relationSchema} from './core/evidence-context.js';
 import { expandDescription, expandShape, expandBatch, normalizeExpansion } from './core/memory-expansion.js';
-import {layeredRecallShape} from './core/memory-recall-schema.js';
+import {layeredRecallShape,searchFocus} from './core/memory-recall-schema.js';
 import {conciseEntry,conciseRecall} from './core/mcp-recall.js';
-import {withRecallOrigin} from './core/usage-context.js';
+import {trustedOrigin,withRecallOrigin} from './core/usage-context.js';
 import {officeWaitSchema} from './core/office-wait-policy.js';
 import {RELEASE_VERSION} from './core/release-info.js';
 import {MAX_MCP_INPUT_ELEMENTS} from './core/mcp-limits.js';
@@ -155,7 +155,7 @@ function tool(name: string, description: string, shape: any, handler: (args: any
       }
       const disconnected=options.waitSignal?.(extra.requestId);
       const selected=current.transport==='http-mcp'?extra._meta?.['mindpond/verifiedModel']:undefined;
-      const data = await withRecallOrigin({chat:native,fence:JSON.stringify([current.principal,current.agentId,current.roleBindingId,current.roleBindingEpoch])},
+      const data = await withRecallOrigin({chat:native,...trustedOrigin('host',current)},
         ()=>withRunEvidence(server.server.getClientVersion(),selected,'signed_host',()=>handler(args,{signal:AbortSignal.any([extra.signal,shutdownSignal.signal,...(disconnected?[disconnected]:[])]),authorize:options.authorizeWait})));
       // Handlers return domain values. Enrich before serializing, and record a
       // committed send before a subsequent authorization or formatting failure.
@@ -294,11 +294,12 @@ if (toolProfile !== 'office') {
 
   tool(
     'memory_search',
-    'Search scoped memories. Use id for memory_get and related[], recallId for memory_recall_feedback. Request diagnostics for paths, ranking and duplicate candidates.',
+    searchFocus+' Use id for memory_get and related[], recallId for memory_recall_feedback. See diagnostics for ranking and duplicates.',
     {
       sourceContext: z.string().optional().describe('Source checkout/ref context for freshness evaluation'),
+      episodes:layeredRecallShape.episodes,situation:layeredRecallShape.situation,
       diagnostics:layeredRecallShape.diagnostics,asOf:layeredRecallShape.asOf, view:layeredRecallShape.view, preferTime:layeredRecallShape.preferTime, cursor:layeredRecallShape.cursor,
-      query: z.string().describe('Search query text'),
+      query: z.string(),
       retrievalProfile:z.string().min(1).max(64).optional().describe('Configured complete model profile from memory_retrieval_profiles; legacy selects the compatibility index'),
       vectorAlgorithm:z.enum(['exact','hnsw']).optional().describe('Exact by default; optional HNSW preserves domain filters and reports unavailable accelerator fallback'),
       reranker:z.string().min(1).max(64).optional().describe('Optional configured local cross-encoder; reorders candidates without changing ripple weights'),
@@ -322,7 +323,7 @@ if (toolProfile !== 'office') {
       const request={...a,view:a.view??'compact',limit:a.limit??10};
       if(diagnostics)return graphMemory.recallPresented(request,async hit=>recallEntry(hit),undefined,undefined,'search');
       const page=await graphMemory.recallPresented(request,async hit=>conciseEntry(hit),undefined,12000,'search',{concise:true});
-      return conciseRecall(page,a.contextBudgetBytes!==undefined);
+      return conciseRecall(page,a.contextBudgetBytes!==undefined,a.situation);
     },
   );
 
@@ -437,12 +438,14 @@ if (toolProfile !== 'office') {
     async ({ sessionId, domains, maxChars: _ignored, ...request }) => {
       const context = nodeContext(sessionId, domains);
       const input=normalizeExpansion(request);
+      if(input.supplement)return graphMemory.expandRecall({recallId:input.recallId!,supplement:input.supplement,contextBudgetBytes:input.contextBudgetBytes,maxGroups:input.maxGroups},context);
       if(input.items)return expandBatch(graphMemory,input,context);
       const nodeId=input.nodeId!;
       const node = await graphMemory.getNodeById(nodeId, { trackAccess: true, context });
       if (!node) throw new MindPondError('not_found','Memory not found in the readable scope',{field:'nodeId'});
       const {id,dimension,layer,content,importance,tags,createdAt}=node;
-      return {id,dimension,layer,content,importance,tags,createdAt};
+      const recallId=await graphMemory.trackExpansion([{id,updatedAt:node.updatedAt,content,representation:'full'}],context);
+      return {id,dimension,layer,content,importance,tags,createdAt,...(recallId?{recallId}:{})};
     },
   );
 

@@ -4,6 +4,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {organizeBatch,makeReviewer,makeInspector,readBrief,readPositions,makeAnswerText,makeRankingText,makeInspectionText,parseTopics,prepareSourceText} from '../examples/conversation-host/run.mjs';
+import {makeSupplementedAnswerText,readWithSupplement} from '../examples/conversation-host/supplement.mjs';
 import * as sdk from '../src/index.ts';
 const scope={spaceId:'field-notes',memoryType:'conversation'};
 const day='2026-04-03';
@@ -71,6 +72,37 @@ const dialog=[
   {id:'ignored2',quotes:[{role:'note',turn:0,text:'設計記録'}]},
 ];
 const captured=structuredClone(dialog);
+// A separately budgeted supplementary packet is only sent by the opt-in reader.
+assert.equal(makeSupplementedAnswerText(day,question,brief),response);
+const packet=(entry,method='source',main=brief.results)=>{
+  const results=[entry];
+  const used=Buffer.byteLength(JSON.stringify({results}));
+  return {results:main,recallId:'primary-receipt',supplement:{method,results,recallId:'supplement-receipt',
+    contextBudget:{used,limit:2048,unit:'utf8_bytes'}}};
+};
+const extra={id:brief.results[0].id,date:brief.results[0].date,quotes:[{...note,privateField:'not-a-quote-field'}]};
+const supplied=packet(extra);
+const unchanged=structuredClone(supplied);
+const combined=await readWithSupplement({day,question,brief:supplied,invoke:echo});
+assert.deepEqual(supplied,unchanged);
+assert(combined.includes(JSON.stringify(embedded)));
+assert.equal(combined.match(/"source":"S1"/g).length,2);
+assert(!combined.includes('receipt')&&!combined.includes('not-a-quote-field'));
+assert.equal(await readBrief({day,question,brief:supplied,invoke:echo}),response);
+const ten=Array.from({length:10},(_,i)=>({...brief.results[0],id:'private-key-'+i}));
+const last=makeSupplementedAnswerText(day,question,packet(extra,'next',ten));
+assert(last.includes('"source":"S11"')&&!last.includes('private-key-')&&!last.includes(extra.id));
+const wrongSize=structuredClone(supplied);
+wrongSize.supplement.contextBudget.used--;
+let forwarded=0;
+for(const bad of [wrongSize,packet({...extra,date:'2050-01-01'}),packet(extra,'next'),
+     packet({...extra,quotes:[{...note,role:'system'}]}),packet({...extra,quotes:[{...note,text:'水'.repeat(800)}]})]){
+  await assert.rejects(readWithSupplement({day,question,brief:bad,invoke:async()=>{forwarded++;}}));
+}
+assert.equal(forwarded,0);
+const oversize=packet({...extra,quotes:[{...note,text:'水'.repeat(200)}]});
+assert.throws(()=>makeSupplementedAnswerText(day,question,oversize,512));
+assert(makeSupplementedAnswerText(day,question,oversize,1024).includes('水'.repeat(200)));
 const directory=sdk.prepareConversationDirectory(seeds).rows;
 const histories=prepareSourceText(archive);
 assert(histories.includes(JSON.stringify(embedded)));
@@ -188,6 +220,25 @@ try{
   const reply=makeAnswerText(day,historyQuestion,result.results);
   assert(reply.includes(turns[1].content)&&!reply.includes(saved.id));
   console.log('PASS SDK host write, scoped review, raw transcript and malformed review fallback');
+  const [newNote]=await organizeBatch({sdk,sessions:[{date:day,turns:[
+    {role:'user',content:'I gave the rosemary bushes to a neighbour.'}
+  ]}],scope});
+  const {content:added,...moreMetadata}=newNote;
+  const another=await pond.save(added,{...moreMetadata,tags:['conversation']});
+  const dual=await pond.conversationBrief(ask,{...scope,limit:1,supplement:{strategy:'next'}});
+  assert.equal(dual.results.length,1);
+  assert.equal(dual.supplement?.results.length,1);
+  let invoked=0;
+  const answer=await readWithSupplement({day,question:ask,brief:dual,invoke:async(stage,prompt)=>{
+    invoked++;
+    assert.equal(stage,'answer');
+    assert(prompt.includes('"source":"S1"')&&prompt.includes('"source":"S2"'));
+    assert(prompt.includes(turns[0].content)&&prompt.includes('to a neighbour.'));
+    for(const hidden of ['HIDDEN_GARDEN',saved.id,another.id,dual.recallId,dual.supplement.recallId])assert(!prompt.includes(hidden));
+    return 'ok';
+  }});
+  assert.equal(answer,'ok');assert.equal(invoked,1);
+  console.log('PASS one answer input includes both authorized packets, temporary citations and separate budgets');
 }finally{
   await pond.close();
   await rm(root,{recursive:true,force:true});

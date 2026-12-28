@@ -1234,7 +1234,10 @@
     state.appView=id;
     window.MindPondWorkspace.activate(id);
     el('officeToggleRoomList').hidden=id!=='officeRooms';
-    if(id==='officeInsights')window.MindPondInsights?.mount(api,{officeName:id=>state.data?.offices?.find(o=>o.id===id)?.title});
+    if(id==='officeInsights')window.MindPondInsights?.mount(api,{
+      officeName:id=>state.data?.offices?.find(o=>o.id===id)?.title,
+      openRecording:()=>{showAppView('officeSetup');document.querySelector('[aria-controls="officeRecording"]')?.click();}
+    });
     if(id==='officeOperations')void window.MindPondOfficeOperations?.refresh();
     for(const panel of document.querySelectorAll('[data-app-view]'))panel.hidden=panel.dataset.appView!==id;
     if(id!=='officeRooms'){

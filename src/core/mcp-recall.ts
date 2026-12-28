@@ -19,7 +19,7 @@ export function conciseEntry(hit:SearchResult, placement?:{
   const dates=node.sourceRefs?.flatMap(({effectiveFrom,effectiveUntil},index)=>
     effectiveFrom||effectiveUntil?[{index,effectiveFrom,effectiveUntil}]:[]);
   return {
-    id:node.id,updatedAt:node.updatedAt,content:node.content,
+    ...(hit.episodeUse?{episodeUse:hit.episodeUse}:{}),id:node.id,updatedAt:node.updatedAt,content:node.content,
     ...(different?{owner}:{}),
     ...(!placement&&(node.domain.kind!=='personal'||node.domain.id!=='default')?{domain:node.domain}:{}),
     ...(node.kind==='event'||node.layer==='L0'?{kind:'event'}:{}),
@@ -34,11 +34,11 @@ export function conciseEntry(hit:SearchResult, placement?:{
   };
 }
 
-type Page<T>={recallId:string;results:T[];remaining?:number;nextCursor?:string|null;
+type Page<T>={supplementAvailable?:boolean;recallId:string;results:T[];remaining?:number;nextCursor?:string|null;
   retrieval?:RetrievalDiagnostics;contextBudget?:RecallBudget;expansionHint?:string;
   suggestions?:Array<{kind:string;ids:string[];basis:string}>};
 
-export function conciseRecall<T extends RecallPresentation>(page:Page<T>,explicitBudget=false){
+export function conciseRecall<T extends RecallPresentation>(page:Page<T>,explicitBudget=false,situation?:readonly unknown[]){
   const {recallId,results,nextCursor,retrieval,contextBudget:budget}=page;
   const check=page.suggestions?.filter(s=>s.kind==='compare_versions'||s.kind==='possible_conflict');
   const fallback=retrieval?.profile?.fallbackReason;
@@ -48,13 +48,21 @@ export function conciseRecall<T extends RecallPresentation>(page:Page<T>,explici
   const omitted=budget?.omitted??[];
   return {
     recallId,results,
-    ...(page.expansionHint?{expansionHint:'For missing details use memory_expand or memory_get(nodeId=id).'}:{}),
+    // Only suggest a mode on a real supplement receipt. A caller looking
+    // for a situated link can go straight there. Auto can also choose a
+    // source or the next ordinary result. Never echo the supplied facts.
+    ...(page.expansionHint?{expansionHint:'For missing details use memory_expand or memory_get(nodeId=id).'}:
+      page.supplementAvailable&&(results.length||omitted.length)?{expansionHint:situation?.length
+        ?'Links? memory_expand({recallId, supplement:"episode"}).'
+        :'If needed, memory_expand({recallId,supplement:"auto"}).'}:{}),
     ...(nextCursor?{nextCursor}:{}),
     ...(retrieval?.degraded||fallback?{degraded:fallback||unavailable?.join(', ')||true}:{}),
     ...(check?.length?{suggestions:check}:{}),
     ...(budget&&(explicitBudget||omitted.length)?{contextBudget:{used:budget.used,limit:budget.limit,
       ...(omitted.length?{omitted:omitted.slice(0,5).map(({memoryId,requiredBytes})=>({memoryId,requiredBytes})),
         ...(omitted.length>5?{moreOmitted:omitted.length-5}:{}),
-        retry:'Use memory_get or a larger contextBudgetBytes.'}:{})}}:{}),
+        retry:omitted.some(o=>o.reason==='result_limit')
+          ?'Raise limit for complete groups or use memory_expand with enough contextBudgetBytes.'
+          :'Use memory_get or a larger contextBudgetBytes.'}:{})}}:{}),
   };
 }

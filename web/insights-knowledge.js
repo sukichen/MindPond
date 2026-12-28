@@ -5,7 +5,21 @@ window.MindPondKnowledge=(()=>{
   const stages={presented:'已展示',selected:'候选提示',delivered:'宿主报告送达',expanded:'展开',used:'报告采用',rejected:'报告拒绝',
     recalled:'已召回',unassessed:'未评价',verified:'用户核对'};
   const {node} = window.MindPondUI;
-  async function mount(container,api){
+  function openReceipt(id,origin){
+    // One ephemeral selector. The memory page checks its own authorization.
+    // No credentials, transcript, URL parameters or browser storage.
+    const child=window.open(window.MindPondWorkspace?.routes.get('usage')?.href||'./#usage','_blank');
+    if(!child)throw Error('新标签页被浏览器拦截。可在使用反馈中按任务编号查找。');
+    const stop=()=>{clearTimeout(timeout);window.removeEventListener('message',ready);};
+    function ready(e){
+      if(e.origin!==location.origin||e.source!==child||e.data?.type!=='mindpond:usage-ready')return;
+      stop();
+      if(origin.isConnected)child.postMessage({type:'mindpond:open-receipt',id},location.origin);
+    }
+    const timeout=setTimeout(stop,120000);
+    window.addEventListener('message',ready);
+  }
+  async function mount(container,api,context={}){
     const status=node('p'),controls=node('div'),main=node('div'),admin=node('div');
     const root=node('section');root.className='office-continuity';status.setAttribute('role','status');
     root.append(controls,status,main,admin);container.replaceChildren(root);
@@ -37,6 +51,17 @@ window.MindPondKnowledge=(()=>{
     const typename=s=>scopes[s.split(':')[0]];
     async function load(valid,initial){
       state=await call('spaces');if(!valid())return;
+      if(context.activity){
+        const scopes=select('记忆归属',[['','全部归属'],...state.spaces.map(s=>[s.space,typename(s.space)+' · '+s.title])]);
+        if(initial)scopes.value=initial;
+        const reload=v=>load(v,scopes.value);
+        const guide=node('a','复盘示例');guide.href='./collaboration/guide#feedback';guide.target='_blank';guide.rel='noopener';
+        const bar=row(scopes,button('刷新复盘',reload),guide);
+        if(context.task)bar.append(node('strong',context.task.title||'已限定单项任务'),button('查看所有任务',()=>context.openActivity()));
+        controls.replaceChildren(bar);
+        scopes.onchange=()=>run(v=>effects(v,scopes.value));
+        return effects(valid,scopes.value);
+      }
       const spaces=select('知识归属',state.spaces.map(s=>[s.space,typename(s.space)+' · '+s.title]));
       if(initial)spaces.value=initial;
       const create=field('新共享空间名称');
@@ -123,49 +148,198 @@ window.MindPondKnowledge=(()=>{
         button('移除引用',v=>connect('unlink',link.id,v))));
       main.replaceChildren(detail);
     }
-    async function effects(valid,space,roleId){
-      const data=await call('effects',{space,roleId});if(!valid())return;
+    function usageLink(){
+      const a=node('a','打开使用反馈');
+      a.href=window.MindPondWorkspace?.routes.get('usage')?.href||'./#usage';
+      a.target='_blank';a.rel='noopener';return a;
+    }
+    async function effects(valid,space,roleId,retain){
+      main.replaceChildren();admin.replaceChildren();
+      const data=await call(context.activity?'activity':'effects',{space:space||undefined,roleId,uid:context.task?.uid});
+      if(!valid())return;
+      const back=button('返回',v=>load(v,space));
+      main.dataset.recordingWindow=data.recording.revision;
+      if(data.recording.mode!=='deep'){
+        const lead=data.recording.mode==='off'?'效能记录目前关闭。':'基础统计只记录任务表现。';
+        main.append(card(node('strong',lead),node('p','核对某一次检索，可以直接去「使用反馈」查看已保存的搜索词和 Agent 反馈，无需改变记录设置。'),
+          row(usageLink(),...(!context.activity?[back]:[])),
+          node('p','要按任务追踪记忆，可到「连接设置 → 效能记录」了解深度评估。启用后只统计新的执行，且会切换所有角色的记录窗口。'),
+          ...(context.openRecording?[row(button('查看记录设置',context.openRecording))]:[])));
+        return;
+      }
       const who=select('筛选角色',[['','全部角色'],...roles()]);who.value=roleId??'';
       const scenarios=[...new Set(data.records.map(r=>JSON.parse(r.classification||'{}').workType).filter(Boolean))];
       const scene=select('任务类型',[['','全部类型'],...scenarios.map(name=>[name,name])]);
-      const versions=new Map(data.records.map(r=>[r.id+'@'+r.sha256,(r.title||'来源不可复现').slice(0,36)+' · v'+r.version+' · '+r.sha256.slice(0,8)]));
+      const key=r=>JSON.stringify([r.space,r.kind,r.id,r.version,r.sha256]);
+      const versionName=r=>r.kind==='native'?new Date(r.version).toLocaleString('zh-CN',{hour12:false}):'v'+r.version;
+      const versions=new Map(data.records.map(r=>[key(r),(r.title||'来源不可复现').slice(0,36)+' · '+versionName(r)+' · '+r.sha256.slice(0,8)]));
       const version=select('资产版本',[['','全部版本'],...versions]);
-      const results=node('div');
-      main.replaceChildren(row(who,scene,version,button('返回',v=>load(v,space))),
-        node('p','当前深度记录窗口内最近 200 条。按任务和版本去重。未记录的环节为未知。拒绝与失败可用于排查，不能单靠这些记录判定因果。'),results);
-      who.onchange=()=>run(v=>effects(v,space,who.value||undefined));
-      function draw(){
-        const groups=new Map();
-        let bytes=0;
-        for(const item of data.records){
-          if(scene.value&&JSON.parse(item.classification||'{}').workType!==scene.value)continue;
-          if(version.value&&item.id+'@'+item.sha256!==version.value)continue;
-          if(item.stage==='delivered')bytes+=item.bytes||0;
-          const key=JSON.stringify([item.roleId,item.uid,item.id,item.version,item.sha256]);
-          if(!groups.has(key))groups.set(key,{item,stages:new Set()});
-          groups.get(key).stages.add(item.stage);
-        }
-        const count=stage=>[...groups.values()].filter(g=>g.stages.has(stage)).length;
-        results.replaceChildren();
-        if(!groups.size)results.append(node('p','尚无满足当前权限与记录条件的样本。'));
-        else results.append(card(node('strong','任务与版本组合 '+groups.size+' · 有人工核对 '+count('verified')+' · 主动拒绝 '+count('rejected')),
-          node('p','短提示入选 '+count('selected')+' · 宿主回报送达 '+count('delivered')+' · 累计提示正文 '+bytes+' 字节'),
-          node('small','字节数仅为提示正文大小，不折算成模型计费 Token。')));
-        for(const {item,stages:seen} of groups.values()){
-          const title=item.reproducible?item.title:'来源版本不可复现';
-          const box=card(node('strong',title+' · v'+item.version),
-            node('p',(roles().find(([id])=>id===item.roleId)?.[1]??'')+' · '+item.uid),
-            node('p',[...seen].map(k=>stages[k]??k).join(' · ')+(item.kind==='hint'&&item.bytes?' · 提示 '+item.bytes+' 字节':'')),
-            node('small',Object.values(JSON.parse(item.classification||'{}')).join(' / ')+' · '+({accept:'通过',revise:'返工',reject:'拒绝'})[item.verdict]));
-          if(!item.verdict||item.verdict==='unknown')box.lastChild.textContent='任务结果未验证';
-          if(item.reproducible&&!seen.has('verified'))box.append(button('我已核对实际用途',async v=>{
-            await call('verify',{space,id:item.id,uid:item.uid,roleId:item.roleId,version:item.version,fingerprint:item.sha256});
-            if(v())await effects(v,space,roleId);
-          }));
-          results.append(box);
+      const search=field('查找任务、记忆、原因或编号');search.type='search';search.autocomplete='off';
+      const status=select('筛选记忆影响',[['','全部记录'],['returned','当次返工或未通过'],['rejected','有未采用'],['used','有采用'],['unknown','缺少使用判断'],['unchecked','尚未人工核对']]);
+      const results=node('div'),advanced=node('details');
+      advanced.append(node('summary','按角色、任务类型和版本筛选'),row(who,scene,version));
+      main.append(row(search,status,...(context.activity?[]:[back])),advanced,results);
+      if(retain){
+        search.value=retain.query;advanced.open=retain.advanced;
+        for(const [field,choice] of [[status,retain.impact],[scene,retain.scene],[version,retain.version]]){
+          if(choice&&Array.from(field.options).some(o=>o.value===choice))field.value=choice;
         }
       }
-      scene.onchange=version.onchange=draw;draw();
+      const filters=()=>({query:search.value,impact:status.value,advanced:advanced.open,scene:scene.value,version:version.value});
+      who.onchange=()=>run(v=>effects(v,space,who.value||undefined,filters()));
+      const tasks=new Map(),roleNames=new Map(roles()),spaceNames=new Map(state.spaces.map(s=>[s.space,typename(s.space)+' · '+s.title]));
+      for(const item of data.records){
+        const taskKey=JSON.stringify([item.roleId,item.uid]);
+        if(!tasks.has(taskKey))tasks.set(taskKey,{task:item,groups:new Map()});
+        const {groups}=tasks.get(taskKey),k=JSON.stringify([key(item),item.runId]);
+        if(!groups.has(k))groups.set(k,{item,seen:new Set(),events:[]});
+        const g=groups.get(k);g.seen.add(item.stage);g.events.push(item);
+      }
+      const describe=raw=>{
+        const info=JSON.parse(raw||'{}');
+        const dims={workType:'任务',specialty:'专业',difficulty:'难度',risk:'风险',workload:'工作量',verifiability:'可验证性'};
+        const terms=new Map([['normal','常规'],['low','低'],['medium','中'],['high','高']]);
+        return Object.entries(dims).filter(([k])=>info[k]).map(([k,label])=>
+          label+' '+(['difficulty','risk','workload'].includes(k)?terms.get(info[k])||info[k]:info[k]));
+      };
+      const outcome=v=>({accept:'通过',revise:'要求返工',reject:'未通过',unknown:'未验证'})[v]||'暂无验收结论';
+      const known=g=>g.seen.has('used')||g.seen.has('rejected');
+      const returned=g=>known(g)&&g.item.delivery&&['reject','revise'].includes(g.item.deliveryVerdict);
+      const priority=g=>returned(g)?0:g.seen.has('rejected')?1:g.seen.has('used')?2:3;
+      const time=n=>new Date(n).toLocaleString('zh-CN',{hour12:false});
+      function deliveryLine(g,n){
+        const {item}=g;
+        const when=item.delivery?'本次交付 v'+item.delivery+' · '+outcome(item.deliveryVerdict):'本次使用没有可核实的对应交付';
+        const later=item.delivery&&item.latestVersion>item.delivery?' · 后续版本的验收不计入本次':'';
+        const notice=node('p',when+(n>1?' · 涉及 '+n+' 条记忆':'')+later,'mp-effect-delivery');
+        if(returned(g))notice.classList.add('mp-effect-returned');
+        return notice;
+      }
+      function line(g,shared=false){
+        const {item,seen,events}=g;
+        const box=node('div',null,'mp-effect-item'),bar=node('div',null,'mp-effect-head');
+        const used=seen.has('used'),rejected=seen.has('rejected');
+        const disposition=used&&rejected?'有采用也有拒用':rejected?'未采用':used?'已采用':'用途未确认';
+        const title=item.reproducible?item.title:'来源版本不可复现';
+        box.dataset.impact=rejected?'rejected':used?'used':'unknown';
+        bar.append(node('b',disposition),node('strong',title));
+        if(seen.has('verified'))bar.append(node('small','已人工核对'));
+        box.append(bar);
+        const decisions=['rejected','used'].filter(stage=>seen.has(stage)).map(stage=>
+          events.find(e=>e.stage===stage&&e.reason)||events.find(e=>e.stage===stage&&e.recallId)||events.find(e=>e.stage===stage));
+        if(decisions.length&&!shared)box.append(deliveryLine(g,1));
+        for(const e of decisions)if(e.reason)box.append(node('p',(e.stage==='used'?'采用理由 · ':'未采用理由 · ')+e.reason));
+        if(!item.reproducible)box.append(node('p','来源已变化或不可访问，无法用当前正文还原当时的内容。'));
+        else if(decisions.length&&!decisions.some(e=>e.reason))box.append(node('p','记录了选择，缺少可核实的理由。'));
+        const detail=node('details'),traces=new Map();
+        // A more recent unassessed recall may describe a different situation.
+        // Link the displayed reason to that same report, never a later search.
+        for(const e of events)if(e.recallId&&!traces.has(e.recallId))traces.set(e.recallId,e);
+        const controls=row(),direct=decisions.length?decisions:[traces.values().next().value];
+        for(const e of direct)if(e?.recallId){
+          const label=direct.length===1?'查看这次检索':e.stage==='used'?'查看采用时的检索':'查看拒用时的检索';
+          controls.append(button(label,()=>openReceipt(e.recallId,box)));
+        }
+        const labels=[spaceNames.get(item.space),kinds[item.kind]||item.kind].filter(Boolean).join(' · ');
+        detail.append(node('summary','核对用途与版本'),node('p',labels+' · '+versionName(item)),
+          node('p',[...seen].map(k=>stages[k]||k).join(' · ')),
+          node('small','任务 '+item.uid+' · 来源 '+item.id+' · SHA-256 '+item.sha256));
+        for(const e of events.filter(e=>e.stage==='used'||e.stage==='rejected')){
+          const delivery=e.delivery?' · 对应交付 v'+e.delivery+' '+outcome(e.deliveryVerdict):' · 未锁定交付版本';
+          detail.append(node('p',time(e.at)+' · '+stages[e.stage]+delivery+(e.reason?' · '+e.reason:'')));
+        }
+        if(!traces.size&&item.kind==='native')detail.append(node('p','没有与本次执行和当前来源版本同时匹配的回执。'));
+        if(traces.size>1||[...traces.keys()].some(id=>!direct.some(e=>e?.recallId===id))){
+          for(const [id,e] of traces)detail.append(button('查看检索 · '+time(e.at)+' · '+stages[e.stage],()=>openReceipt(id,box)));
+        }
+        if(item.reproducible&&!seen.has('verified')){
+          detail.append(node('p','核对任务、适用条件和实际选择后再确认。该操作只标记已核对，不代表有帮助。'),
+            button('我已核对实际用途',async v=>{
+              await call('verify',{space:item.space,id:item.id,uid:item.uid,runId:item.runId,roleId:item.roleId,version:item.version,fingerprint:item.sha256});
+              if(v())await effects(v,space,who.value||undefined,filters());
+            }));
+        }
+        controls.append(detail);box.append(controls);
+        return box;
+      }
+      function draw(){
+        const q=search.value.trim().toLowerCase(),shown=[];
+        for(const {task,groups} of tasks.values()){
+          const matches=[...groups.values()].filter(g=>{
+            if(scene.value&&JSON.parse(g.item.classification||'{}').workType!==scene.value)return false;
+            if(version.value&&key(g.item)!==version.value)return false;
+            if(status.value==='returned'&&!returned(g))return false;
+            if(status.value==='unknown'&&known(g))return false;
+            if(status.value==='unchecked'&&g.seen.has('verified'))return false;
+            if(['used','rejected'].includes(status.value)&&!g.seen.has(status.value))return false;
+            return !q||[task.taskTitle,task.uid,roleNames.get(task.roleId),g.item.title,g.item.id,...g.events.map(e=>e.reason)]
+              .some(text=>text?.toLowerCase().includes(q));
+          }).sort((a,b)=>priority(a)-priority(b));
+          if(matches.length)shown.push({task,matches});
+        }
+        shown.sort((a,b)=>priority(a.matches[0])-priority(b.matches[0]));
+        results.replaceChildren();
+        if(!shown.length){
+          const empty=data.records.length?'没有匹配的记录，请调整上方的筛选条件。':
+            '当前深度记录窗口内没有可核对的使用记录。角色需要在一项明确进行中的任务里调用记忆，并报告实际使用情况。并行任务归属不清时不会自动关联。';
+          results.append(node('p',empty));
+          if(!data.records.length)results.append(row(usageLink()));
+          if(search.value||status.value||scene.value||version.value||who.value)
+            results.append(button('清除筛选',v=>effects(v,space)));
+          return;
+        }
+        const groups=shown.flatMap(t=>t.matches),count=stage=>groups.filter(g=>g.seen.has(stage)).length;
+        // A single returned delivery may have many associated memories.
+        const returnedCount=new Set(groups.filter(returned).map(({item})=>JSON.stringify([item.uid,item.delivery]))).size;
+        const totals=node('div',null,'mp-effect-totals');
+        for(const [name,n] of [['任务',shown.length],['已采用',count('used')],['未采用',count('rejected')],['用途未确认',groups.filter(g=>!known(g)).length]]){
+          const metric=node('span',name);metric.append(node('b',String(n)));totals.append(metric);
+        }
+        if(returnedCount){
+          const only=status.value==='returned';
+          const toggle=button('返工或未通过的交付 · '+returnedCount+(only?'　取消筛选':''),()=>{
+            status.value=only?'':'returned';draw();status.focus({preventScroll:true});
+          });
+          toggle.classList.add('mp-effect-attention');totals.append(toggle);
+        }
+        const stats=node('details'),bytes=groups.flatMap(g=>g.events).reduce((n,e)=>n+(e.stage==='delivered'?e.bytes||0:0),0);
+        stats.append(node('summary','查看统计口径与送达情况'),node('p','当前深度记录窗口内最近 200 条事件。按任务、角色、执行和来源版本去重，相同版本可能既被采用又被拒用。只召回或展示时用途未知。返工和未通过只统计有使用判断的交付，同一任务每个交付版本只算一次。'),
+          node('p','共 '+groups.length+' 条分组记录 · 人工核对 '+count('verified')+' · 短提示入选 '+count('selected')+' · 宿主报告送达 '+count('delivered')+' · 提示正文 '+bytes+' 字节。字节数不折算为模型计费 Token。'));
+        const next=returnedCount?'先查当次返工或未通过的原因。可能只是缺少验收材料，仍要核对记忆是否有用。':
+          count('rejected')?'先看未采用的理由。任务最终通过，也可能有记忆不适用。':
+          count('used')?'对照采用理由和当次交付，核对这条记忆帮到了哪一步。':'这些记录尚无使用判断。仅凭送达或召回无法确定是否有用。';
+        results.append(totals,node('p',next+(data.hasMore?'仅含最近 200 条事件，请按归属或角色缩小范围。':''),'mp-effect-note'),stats);
+        for(const {task,matches} of shown){
+          const panel=node('article',null,'mp-effect-task'),head=node('div',null,'mp-effect-head');
+          head.append(node('strong',task.taskTitle||'当前任务名不可用'),node('span',
+            (task.taskStatus==='done'?'任务最终验收 · ':'最近一次交付 · ')+outcome(task.verdict)+(task.latestVersion?' · v'+task.latestVersion:'')),
+            button('查看任务详情',()=>window.MindPondTaskInsights.open(api,task.taskSource)));
+          panel.append(head,node('small',[roleNames.get(task.roleId),time(task.at),...describe(task.classification)].filter(Boolean).join(' · ')));
+          const unknown=matches.filter(g=>!known(g));
+          const runs=new Map();
+          for(const g of matches.filter(known)){
+            const {runId,delivery,deliveryVerdict}=g.item;
+            const key=runId&&delivery?JSON.stringify([runId,delivery,deliveryVerdict]):g;
+            if(!runs.has(key))runs.set(key,[]);
+            runs.get(key).push(g);
+          }
+          for(const group of runs.values()){
+            if(group.length===1){panel.append(line(group[0]));continue;}
+            const block=node('div',null,'mp-effect-run'),header=deliveryLine(group[0],group.length);
+            block.setAttribute('role','group');block.setAttribute('aria-label',header.textContent);
+            block.append(header,...group.map(g=>line(g,true)));panel.append(block);
+          }
+          if(unknown.length){
+            const more=node('details',null,'mp-effect-unknown');
+            more.append(node('summary',unknown.length+' 条缺少使用判断'));
+            for(const g of unknown)more.append(line(g));
+            more.open=unknown.length===matches.length;
+            panel.append(more);
+          }
+          results.append(panel);
+        }
+      }
+      search.oninput=scene.onchange=version.onchange=status.onchange=draw;draw();
     }
     async function preview(valid,roleId){
       const data=await call('preview',{roleId});if(!valid())return;

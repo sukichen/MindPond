@@ -269,6 +269,9 @@ try{
     await click('#usageRows button');await visible('#usageCandidate');
     await el('#usageCandidate').selectOption({index:1});await visible('#usageDetail .usage-chooser details');
     await visible('#usageDetail .usage-chooser .usage-query:has-text("蓝莓计划")');
+    await visible('#usageDetail .usage-compare:has-text("检索文字相同")');
+    assert.deepEqual(await page.locator('#usageDetail .usage-compare tr').filter({hasText:'检索词'}).locator('td').allTextContents(),['蓝莓计划','蓝莓计划']);
+    assert(await el('#usageDetail .usage-chooser .primary').isDisabled());
     await fit('follow-up');
     await el('#usageDetail .check input').check();
     await click('#usageDetail .usage-chooser .primary');

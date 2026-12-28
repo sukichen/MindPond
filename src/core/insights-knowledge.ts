@@ -4,6 +4,7 @@ import type {Database} from 'sqlite';
 import type {TrustedCallContext} from './trust.js';
 import type {GraphMemory} from './graph-memory.js';
 import {MindPondError} from './errors.js';
+import {contextJoin,localText} from './usage-context.js';
 import {memoryAccess} from './memory-access.js';
 import {initKnowledge} from './insights-knowledge-schema.js';
 import {cloneChanges} from './insights-knowledge-clones.js';
@@ -21,9 +22,9 @@ export const knowledgeShape={
   query:id.optional(),otherId:id.optional(),afterId:id.optional(),offset:rev.optional(),
   feedback:z.enum(['used','rejected','unassessed']).optional(),key:id.optional()
 };
-const input=z.object({...knowledgeShape,action:z.enum([...knowledgeShape.action.options,'create','grant','effects','inventory','verify','preview','sync','promote']),
+const input=z.object({...knowledgeShape,action:z.enum([...knowledgeShape.action.options,'create','grant','activity','effects','inventory','verify','preview','sync','promote']),
   roleId:z.string().uuid().optional(),level:z.enum(['read','contribute','maintain','none']).optional(),
-  fingerprint:z.string().length(64).optional(),uid:id.optional(),approved:z.literal(true).optional(),
+  fingerprint:z.string().length(64).optional(),uid:id.optional(),runId:id.optional(),approved:z.literal(true).optional(),
   selected:z.array(z.string().uuid()).max(100).optional(),onClaim:z.boolean().optional()
 }).strict();
 type Input=z.infer<typeof input>;
@@ -181,6 +182,10 @@ export class KnowledgeInsights {
         if(!i.roleId)bad('Select an active clone.');
         return cloneChanges(this.db,this.graph,{...i,roleId:i.roleId},this.clock());
       }
+      if(!chat&&i.action==='activity'){
+        if(i.space&&!spaces.has(i.space))denied();
+        return this.effects(i,i.space,ctx!,spaces);
+      }
       const space=i.space??'role:'+actor,scope=spaces.get(space);
       if(!scope)denied();
       if(i.action==='policy')return policyFor(space);
@@ -204,7 +209,7 @@ export class KnowledgeInsights {
         return {space,roleId:i.roleId,level:i.level,revision};
       }
       if(i.action==='inventory')return this.inventory(i,space);
-      if(i.action==='effects'||i.action==='verify')return this.effects(i,space,ctx!);
+      if(i.action==='effects'||i.action==='verify')return this.effects(i,space,ctx!,spaces);
       if(i.action==='list'){
         const rows=await this.db.all(`SELECT a.id,a.kind,v.title,v.revision version,v.sha256,v.created_at at
           FROM knowledge_assets a JOIN knowledge_versions v ON v.asset=a.id AND v.revision=a.revision
@@ -333,9 +338,18 @@ export class KnowledgeInsights {
     return {assets,nextAfterId:rows.length>20?rows[19].cursor:null};
   }
 
-  private async effects(i:Input,space:string,manager:TrustedCallContext){
+  private async effects(i:Input,space:string|undefined,manager:TrustedCallContext,scopes:Map<string,Grant>){
+    // Live management projection. Neither task titles, lookup handles nor
+    // reasons enter stored performance reports, events or the MCP catalog.
+    const recording=await this.db.get('SELECT mode,revision FROM task_recording_policy WHERE id=1');
     const rows=await this.db.all(`SELECT e.asset id,e.kind,e.revision version,e.fingerprint sha256,e.stage,e.source,e.bytes,e.run_id runId,
-        r.uid,r.role_id roleId,e.created_at at,d.classification,
+        e.space,r.uid,r.role_id roleId,e.created_at at,d.classification,
+        t.title taskTitle,t.task_id taskId,t.guided_id guidedId,t.office_id officeId,t.status taskStatus,paired.version delivery,
+        (SELECT max(last.version) FROM task_deliveries last WHERE last.uid=t.uid) latestVersion,
+        (SELECT a.verdict FROM task_assessments a WHERE a.uid=r.uid AND a.version=paired.version
+          ORDER BY a.revision DESC LIMIT 1) deliveryVerdict,
+        CASE WHEN x.focus->>'uid'=r.uid AND x.focus->>'runId'=e.run_id THEN c.recall_id END recallId,
+        fback.reason usageReason,
         (SELECT a.verdict FROM task_deliveries t LEFT JOIN task_assessments a USING(uid,version)
           WHERE t.uid=r.uid ORDER BY t.version DESC,a.revision DESC LIMIT 1) verdict,
         coalesce(v.title,h.hint,substr(n.content,1,64),s.filename,
@@ -345,8 +359,15 @@ export class KnowledgeInsights {
           CASE WHEN g.role_id IS NOT NULL THEN g.text WHEN f.revision=e.revision THEN f.rules END) original
       FROM knowledge_events e JOIN task_runs r ON r.id=e.run_id
       JOIN task_recording_policy p ON p.mode='deep' AND p.revision=r.policy_revision
-      JOIN task_current c ON c.uid=r.uid AND c.role_id=r.role_id
-      LEFT JOIN task_definitions d ON d.uid=r.uid AND d.revision=c.revision
+      JOIN task_current t ON t.uid=r.uid AND t.role_id=r.role_id
+      LEFT JOIN task_definitions d ON d.uid=r.uid AND d.revision=t.revision
+      LEFT JOIN knowledge_run_delivery pin ON pin.run_id=r.id
+      LEFT JOIN task_deliveries paired ON paired.uid=r.uid AND paired.version=pin.version AND r.state='closed' AND r.event='submit'
+      LEFT JOIN memory_recalls m ON e.kind='native' AND m.id=e.receipt AND m.host_id='agent:'||r.role_id
+      LEFT JOIN memory_usage_items c ON c.recall_id=m.id
+      ${contextJoin}
+      LEFT JOIN memory_recall_feedback fback ON fback.recall_id=m.id AND fback.memory_id=e.asset
+        AND fback.host_id=m.host_id AND fback.disposition=e.stage AND e.source='role_report'
       LEFT JOIN knowledge_assets k ON k.id=e.asset AND k.active=1 AND k.space=e.space
       LEFT JOIN knowledge_versions v ON v.asset=k.id AND v.revision=e.revision
       LEFT JOIN office_scripts s ON e.kind='script' AND s.id=e.asset
@@ -360,28 +381,37 @@ export class KnowledgeInsights {
         AND n.domain_kind='personal'
         AND n.domain_id IN (SELECT domain_id FROM memory_role_namespaces WHERE 'role:'||role_id=e.space
           UNION ALL SELECT domain_id FROM memory_office_namespaces WHERE 'office:'||office_id=e.space)
-      WHERE e.space=? AND (v.asset IS NOT NULL OR n.id IS NOT NULL OR s.id IS NOT NULL OR g.role_id IS NOT NULL OR f.office_id IS NOT NULL)
+      WHERE e.space IN (SELECT value FROM json_each(?)) AND (v.asset IS NOT NULL OR n.id IS NOT NULL OR s.id IS NOT NULL OR g.role_id IS NOT NULL OR f.office_id IS NOT NULL)
         AND (? IS NULL OR e.asset=?) AND (? IS NULL OR r.role_id=?) AND (? IS NULL OR r.uid=?)
-      ORDER BY e.created_at DESC,e.rowid DESC LIMIT 201`,[space,i.id??null,i.id??null,i.roleId??null,i.roleId??null,i.uid??null,i.uid??null]);
+      ORDER BY e.created_at DESC,e.rowid DESC LIMIT 201`,[JSON.stringify(space?[space]:[...scopes.keys()]),
+      i.id??null,i.id??null,i.roleId??null,i.roleId??null,i.uid??null,i.uid??null]);
     const visible=[];
-    const grants=new Map<string,boolean>();
+    const grants=new Map<string,Map<string,Grant>>();
     for(const row of rows){
       if(!grants.has(row.roleId)){
         const role=await this.db.get("SELECT 1 FROM character_roles WHERE id=? AND state='active'",[row.roleId]);
-        grants.set(row.roleId,!!role&&(await this.spaces(memoryAccess(this.graph,{kind:'agent',id:row.roleId},manager))).has(space));
+        grants.set(row.roleId,role?await this.spaces(memoryAccess(this.graph,{kind:'agent',id:row.roleId},manager)):new Map());
       }
-      if(!grants.get(row.roleId))continue;
-      const {original,...item}=row;
+      if(!grants.get(row.roleId)?.has(row.space))continue;
+      const {original,taskId,guidedId,officeId,usageReason,recallId,...item}=row;
+      item.taskTitle=localText(item.taskTitle,200);
+      item.taskSource={kind:guidedId?'guided':'role',taskId:guidedId??taskId,officeId,roleId:item.roleId,expectedUid:item.uid};
       item.reproducible=!!original&&(['native','hint','guidance','policy'].includes(item.kind)?hash(original):original)===item.sha256;
       if(!item.reproducible)item.title=null;
+      else if(recallId){
+        item.recallId=recallId;
+        item.reason=localText(usageReason,200);
+      }
       visible.push(item);
     }
     if(i.action==='verify'){
-      const row=visible.find(r=>r.id===i.id&&r.uid===i.uid&&r.version===i.version&&r.roleId===i.roleId&&r.sha256===i.fingerprint);
+      const matching=visible.filter(r=>r.id===i.id&&r.uid===i.uid&&r.version===i.version&&r.roleId===i.roleId&&r.sha256===i.fingerprint);
+      if(!i.runId&&new Set(matching.map(r=>r.runId)).size>1)stale();
+      const row=matching.find(r=>!i.runId||r.runId===i.runId);
       if(!row||!row.reproducible)missing();
-      await this.event(row.runId,{...row,space},'verified','manager',row.sha256);
+      await this.event(row.runId,{...row,space:row.space},'verified','manager',row.sha256);
       return {recorded:true};
     }
-    return {records:visible.slice(0,200),hasMore:visible.length>200};
+    return {records:visible.slice(0,200),hasMore:rows.length>200,recording};
   }
 }

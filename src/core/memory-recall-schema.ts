@@ -1,15 +1,22 @@
 import {asOfSchema} from './evidence-context.js';
 import {z} from 'zod';
+import {situationSchema} from './episodes/model.js';
+// Models see these before the first call, including clients that ignore
+// initialize.instructions. Do not repeat them in the returned memories.
+export const briefFocus='Recall by task. Give a cue or one line on the issue and what to find.';
+export const searchFocus='Search by query. Give a cue or one line on the issue and what to find.';
 const id=z.string().min(1).max(160);
 /** Shared by HTTP/stdio MCP and the native OpenCode adapter. No identity or
  * workspace selector may enter this retrieval-only parameter set. */
 export const layeredRecallShape={
-  diagnostics:z.boolean().optional().describe('Include scores, paths, sources and full retrieval diagnostics. Default is concise.'),
+  episodes:z.boolean().optional().describe('Set false to skip optional episode recall.'),
+  situation:situationSchema.optional().describe('Exact known pairs (usually 1-3). Use purpose, environment or constraints to guide links. No grants.'),
+  diagnostics:z.boolean().optional().describe('Show scores, paths, sources and detailed diagnostics.'),
   asOf:asOfSchema,
   view:z.enum(['compact','full','excerpts']).optional().describe('compact: saved summaries or originals. excerpts: exact passages. full: originals.'),
   preferTime:z.object({from:z.number().int().nonnegative(),until:z.number().int().positive(),
     field:z.enum(['createdAt','updatedAt']).optional()}).strict().optional().describe('Prefer records in [from,until) Unix ms. Does not filter out older evidence.'),
-  cursor:z.string().min(1).max(128).optional().describe('Repeat the same search with nextCursor for more results.'),
+  cursor:z.string().min(1).max(128).optional().describe('Repeat the search with nextCursor.'),
   queries:z.array(z.string().min(1).max(10000)).max(4).optional(),
   dimension:z.union([id,z.array(id).min(1).max(10)]).optional(),memoryType:z.union([id,z.array(id).min(1).max(10)]).optional(),tags:z.array(id).max(16).optional(),
   maxDepth:z.number().int().min(0).max(5).optional(),minScore:z.number().min(0).max(1).optional(),useAnchors:z.boolean().optional(),sourceContext:z.string().min(1).max(256).optional(),

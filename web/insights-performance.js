@@ -36,7 +36,9 @@ window.MindPondPerformance=(()=>{
   const dimensions={quality:'质量',robustness:'鲁棒性',efficiency:'效率',documentation:'文档'};
   const kinds={error:'确认错误',corrected:'已修正',supervision:'主管纠偏',clarification:'澄清',authorization:'必要授权',dependency:'外部阻塞'};
   const facets={specialty:'专业',workType:'任务',difficulty:'难度',risk:'风险',workload:'工作量',verifiability:'可验证性'};
-  const scenario=labels=>Object.entries(facets).filter(([k])=>labels[k]).map(([k,title])=>title+' '+labels[k]).join(' · ')||'未分类';
+  const level=new Map([['low','低'],['medium','中'],['normal','常规'],['high','高']]);
+  const scenario=labels=>Object.entries(facets).filter(([k])=>labels[k]).map(([k,title])=>
+    title+' '+(['difficulty','risk','workload'].includes(k)?level.get(labels[k])||labels[k]:labels[k])).join(' · ')||'未分类';
   function renderGroups(container,groups,officeName){
     const search=el('input');search.type='search';search.placeholder='筛选专业、任务类型、角色或模型';
     search.setAttribute('aria-label','筛选可比组');
@@ -87,7 +89,7 @@ window.MindPondPerformance=(()=>{
       data.meters.map(r=>[r.model,meters[r.meter],phases[r.phase],r.source,r.records,r.tokens?.toLocaleString(),money(r.reported),r.missing])));
     else box.append(el('p','当前交付尚无可归属的模型用量回执。'));
   }
-  function renderProblems(box,data,submit){
+  function renderProblems(box,data,submit,api,openActivity){
     box.append(el('p','相同角色、场景和问题标签下按任务计数。修正日期前后展示各自通过率，澄清、授权和外部阻塞单列。'));
     if(data.problems.length)box.append(table(['角色 / 场景','问题标签','出错任务','标注','最近修正','修正前','修正后'],
       data.problems.map(p=>[p.name+' · '+scenario(p.labels),p.category,p.occurrences,
@@ -110,8 +112,25 @@ window.MindPondPerformance=(()=>{
     const category=field(form,'问题标签',el('input'));category.maxLength=64;category.required=true;
     const reference=field(form,'证据编号或版本',el('input'));reference.maxLength=160;reference.required=true;
     const save=el('button','记录标注');save.type='submit';form.append(save);
-    const uid=el('code'),update=()=>{uid.textContent=tasks.value;};
+    const focus=el('div',null,'mp-perf-controls'),selected=new Map();
+    const update=()=>{
+      const uid=tasks.value,task=selected.get(uid);
+      focus.replaceChildren(el('strong',task?.title||'当前交付'),el('small','编号尾号 '+uid.slice(-8)));
+      if(task)focus.append(button('查看任务详情',()=>window.MindPondTaskInsights.open(api,task.source)));
+      if(openActivity)focus.append(button('复盘这个任务的记忆',()=>openActivity({uid,title:task?.title})));
+      const more=el('details');more.append(el('summary','完整任务编号'),el('code',uid));focus.append(more);
+    };
     update();tasks.onchange=update;
+    // Names come from the current permitted task, never the stored report.
+    api('insights/task',{kind:'titles',refs:data.tasks.map(({uid,sourceRevision})=>({uid,sourceRevision}))}).then(result=>{
+      if(!box.isConnected)return;
+      for(const item of result.items)selected.set(item.uid,item);
+      for(const option of tasks.options){
+        const task=selected.get(option.value);
+        if(task?.title)option.textContent=task.title+' · '+option.textContent;
+      }
+      update();
+    }).catch(()=>{if(box.isConnected)focus.append(el('small','未能核对任务名称，可刷新重试。'));});
     let key;
     form.oninput=()=>{key=null;};
     form.onsubmit=e=>{
@@ -121,7 +140,7 @@ window.MindPondPerformance=(()=>{
         recordingRevision:data.recording.revision,key:key??=crypto.randomUUID(),category:category.value,
         kind:kind.value,reference:reference.value});
     };
-    box.append(el('h3','按交付版本追加标注'),form,uid);
+    box.append(el('h3','按交付版本追加标注'),focus,form);
   }
   function renderPolicy(box,data,submit){
     const p=data.policy;
@@ -184,6 +203,13 @@ window.MindPondPerformance=(()=>{
           card('最终通过',rate(m.final),'验收覆盖 '+percent(m.coverage)),
           card('首次通过',rate(m.first),'返工 '+m.reworked+' · 延迟退回 '+m.lateReturns),
           card('已知 Token',m.withTokens?m.knownTokens.toLocaleString():'未知','实报金额小计 '+money(m.reported)));
+        if(!candidates&&!id&&context.openActivity){
+          const help=el('div',null,'mp-perf-start'),intro=el('div');
+          intro.append(el('strong','从一次任务看记忆的作用'),el('p',data.recording.mode==='deep'?
+            '下面统计交付与验收。要查 Agent 采用、放弃了哪条记忆，先打开记忆复盘。':
+            '当前只记录基础统计。查看记忆复盘可以了解需要哪些记录。'));
+          help.append(intro,button('查看记忆复盘',()=>context.openActivity()));content.append(help);
+        }
         content.append(controls);
         if(m.tasks)content.append(overview);
         const omitted=data.tasks?.filter(t=>t.warnings.length).length;
@@ -206,7 +232,7 @@ window.MindPondPerformance=(()=>{
           }
           if(tab!=='settings')body.append(el('small','表格可横向滚动查看全部列。','mp-perf-scroll'));
           if(tab==='cost')renderExpenses(body,data);
-          else if(tab==='problems')renderProblems(body,data,submit);
+          else if(tab==='problems')renderProblems(body,data,submit,api,context.openActivity);
           else renderGroups(body,data.groups,context.officeName);
         }
         content.append(nav,body,el('small','生产观察 · 自建任务不计正式通过率。自选评价和抽查均可能存在偏差，不能据此推断角色或记忆带来的增益。'));

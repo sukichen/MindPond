@@ -239,6 +239,10 @@ try {
     notify('notifications/initialized');
     const tools = await rpc('tools/list');
     const names: string[] = tools.tools.map((t: any) => t.name);
+    for(const name of ['memory_brief','memory_search']){
+      const t=tools.tools.find((entry:any)=>entry.name===name);
+      assert(t.description.includes('what to find')&&t.inputSchema.properties.situation.description.includes('purpose'));
+    }
     const saveTool = tools.tools.find((t: any) => t.name === 'memory_save');
     assert(Buffer.byteLength(saveTool.description, 'utf8') <= 800, 'save tool metadata must stay short');
     assert(saveTool.description.includes('memory_save_policy'), 'full save rules remain discoverable');

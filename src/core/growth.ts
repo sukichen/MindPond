@@ -58,6 +58,11 @@ export const digest = (value: unknown) => createHash('sha256').update(stableJSON
 /** A role/office observation must never overwrite another owner's source
  * status merely because they refer to the same repository and checkout. */
 export const sourceObservationContext=(context:string,domain?:MemoryDomainRef)=>domain?'owner:'+JSON.stringify([domain.kind,domain.id,context]):context;
+function sameSource(ref:SourceReference,observation:SourceReference) {
+  return ref.fingerprint && observation.fingerprint
+    ? ref.fingerprint===observation.fingerprint
+    : ref.revision===observation.revision;
+}
 export function normalizeSources(input: unknown): SourceReference[] {
   if (input === undefined) return [];
   if (!Array.isArray(input) || input.length > 64) throw new Error('sourceRefs must contain at most 64 references');
@@ -191,7 +196,7 @@ export class GrowthStore {
         hasEvidence=true;
         const o=observed.get(stableJSON([ref.memoryId,ref.uri,context ?? ref.context]));
         if(!o) {unknown=true;reasons.push('source_unchecked:'+ref.uri);continue;}
-        const same=ref.fingerprint && o.fingerprint ? ref.fingerprint===o.fingerprint : ref.revision===o.revision;
+        const same=sameSource(ref,o);
         if(o.status==='missing' || !same) {stale=true;reasons.push('source_changed:'+ref.uri);}
       }
     }
@@ -257,9 +262,23 @@ export class GrowthStore {
     if((old?.version ?? 0)!==input.expectedVersion) throw new Error('stale_observation: reload current source observation');
     const version=input.expectedVersion+1;
     await this.db.run('INSERT INTO source_observations(uri,context,version,payload) VALUES (?,?,?,?) ON CONFLICT(uri,context) DO UPDATE SET version=excluded.version,payload=excluded.payload',[ref.uri,storedContext,version,stableJSON(payload)]);
-    const rows=await this.db.all('SELECT s.memory_id,s.payload,m.id FROM memory_sources s JOIN memory_memberships m ON m.memory_id=s.memory_id JOIN nodes n ON n.id=s.memory_id WHERE m.active=1'+(domain?' AND n.domain_kind=? AND n.domain_id=?':''),domain?[domain.kind,domain.id]:[]);
+    const rows=await this.db.all('SELECT s.memory_id,s.payload,m.id,n.domain_kind,n.domain_id FROM memory_sources s JOIN memory_memberships m ON m.memory_id=s.memory_id JOIN nodes n ON n.id=s.memory_id WHERE m.active=1'+(domain?' AND n.domain_kind=? AND n.domain_id=?':''),domain?[domain.kind,domain.id]:[]);
     const direct=rows.filter(r=>(JSON.parse(r.payload) as SourceReference[]).some(s=>s.uri===ref.uri && s.context===ref.context)).map(r=>r.id);
     const affectedProfileIds=await this.ancestors(direct);
+    // A confirming observation cannot invalidate its own evidence. A scoped
+    // observation takes precedence over a legacy unscoped one, as in freshness().
+    // Once contradicted, freeze the complete dependent trail for human review.
+    const overrides=domain?undefined:new Set((await this.db.all(
+      'SELECT context FROM source_observations WHERE uri=?',[ref.uri])).map(row=>row.context));
+    const changed=rows.filter(r=>!overrides?.has(sourceObservationContext(ref.context,{kind:r.domain_kind,id:r.domain_id}))
+      &&(JSON.parse(r.payload) as SourceReference[]).some(s=>s.uri===ref.uri&&s.context===ref.context&&
+        (payload.status==='missing'||!sameSource(s,ref)))).map(r=>r.id);
+    if(changed.length)await this.db.run(`UPDATE memory_episodes SET state='stale',cause='source',
+      revision=revision+1,updated_at=? WHERE state IN ('active','pending') AND id IN (
+        WITH RECURSIVE affected(id) AS (
+          SELECT value FROM json_each(?) UNION SELECT p.profile_id FROM profile_supports p JOIN affected a ON p.source_id=a.id
+        ) SELECT episode FROM episode_members WHERE placement IN (SELECT id FROM affected))`,
+      [this.clock(),JSON.stringify(changed)]);
     await this.audit('source_observed',{...payload,version,affectedProfileIds});
     await this.bump();
     return {version,changed:true,affectedProfileIds};

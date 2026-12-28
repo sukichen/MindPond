@@ -4,6 +4,7 @@ import {z} from 'zod';
 import type {Database} from 'sqlite';
 import type {GraphMemory} from './graph-memory.js';
 import type {TrustedCallContext} from './trust.js';
+import {localText} from './usage-context.js';
 import {MindPondError} from './errors.js';
 
 const uid=z.string().regex(/^task_[a-f0-9]{32}$/),roleId=z.string().uuid();
@@ -12,6 +13,7 @@ const page={expectedUid:uid.optional(),before:z.number().int().positive().option
 const catalog=z.object({roleId,after:z.object({uid,at:z.number().int().nonnegative()}).strict().optional()}).strict();
 const request=z.union([
   catalog,
+  z.object({kind:z.literal('titles'),refs:z.array(z.object({uid,sourceRevision:z.number().int()}).strict()).min(1).max(500)}).strict(),
   z.object({kind:z.literal('guided'),taskId:roleId,officeId:id,roleId:roleId.optional(),...page}).strict(),
   z.object({kind:z.literal('role'),taskId:id,officeId:id.nullable(),roleId,...page}).strict()
 ]);
@@ -55,6 +57,15 @@ export class TaskInsights {
         throw new MindPondError('scope_denied','查看统一任务详情需要有效的管理会话。');
       const i=request.parse(value);
       if(!('kind' in i))return this.catalog(i);
+      if(i.kind==='titles'){
+        // Resolve a live name only for a matching delivery selector.
+        // Keep this read separate from pinned comparison reports.
+        const rows=await this.db.all(`SELECT t.uid,t.title,t.task_id taskId,t.guided_id guided,t.office_id officeId,t.role_id roleId
+          FROM json_each(?) j JOIN task_current t ON t.uid=j.value->>'uid' AND t.source_revision=j.value->>'sourceRevision'
+          JOIN character_roles c ON c.id=t.role_id AND c.state='active' WHERE t.title IS NOT NULL`,[JSON.stringify(i.refs)]);
+        return {items:rows.map(t=>({uid:t.uid,title:localText(t.title,200),
+          source:{kind:t.guided?'guided':'role',roleId:t.roleId,taskId:t.guided??t.taskId,officeId:t.officeId,expectedUid:t.uid}}))};
+      }
       const {officeId,taskId,before}=i;
       const source=i.kind==='role'?{kind:i.kind,roleId:i.roleId,officeId,taskId}:{kind:i.kind,officeId,taskId};
       const registry=await this.graph.taskRegistry.get({source},ctx);

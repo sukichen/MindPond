@@ -143,8 +143,18 @@ try{
   assert.equal((await preview(content,{dimensions:[different.id]})).linkReview,undefined);
   // Execute the packaged skill examples against the advertised tool surface.
   const skill=await readFile(new URL('../docs/skills/mindpond-memory/SKILL.md',import.meta.url),'utf8');
-  const [check,example]=[...skill.matchAll(/```json\n([\s\S]*?)\n```/gu)].map(m=>JSON.parse(m[1]));
+  const examples=[...skill.matchAll(/```json\n([\s\S]*?)\n```/gu)].map(m=>JSON.parse(m[1]));
+  const briefExample=examples.find(a=>typeof a.task==='string'&&Array.isArray(a.situation));
+  const check=examples.find(a=>a.tool==='memory_save_validate');
+  const example=examples.find(a=>typeof a.content==='string'&&Array.isArray(a.related));
+  assert(briefExample&&check&&example,'publish a contextual lookup, a save preview and a linked save');
   const original=await save('西库的手持机只显示本地批次表。','warehouse',{},'skill');
+  const lookedUp=await call('memory_brief',briefExample,'skill');
+  const searched=await call('memory_search',{query:briefExample.task,situation:briefExample.situation},'skill');
+  for(const reply of [lookedUp,searched]){
+    assert(reply.recallId&&Array.isArray(reply.results));
+    assert(!('situation' in reply),'keep input context out of a compact response');
+  }
   const opened=await get(original.id,'skill');
   const offered=await call('memory_action',check,'skill');
   assert(offered.valid);
@@ -153,7 +163,7 @@ try{
   const applied=await call('memory_save',example,'skill');
   assert.equal(applied.edgesCreated,1);
   assert.equal((await call('memory_connections',{nodeId:original.id},'skill')).total,1);
-  console.log('PASS published working memory preview and in-save link examples');
+  console.log('PASS published contextual lookup, working memory preview and in-save link examples');
 
   let now=0;
   const tracker=new ChatReads(()=>now);

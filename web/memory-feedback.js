@@ -1,7 +1,7 @@
 /* Human management only. Keep notes and individual receipts out of downloads,
  * navigation URLs, console output and browser storage. */
 'use strict';
-window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button,state,notice,when,confirm}) {
+window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,empty,text,button,state,notice,when,confirm}) {
   const send = input => api('./api/memory/usage',input);
   const dialog=$('usageDialog'),body=$('usageDetail'),filters=$('usageFilter'),build=$('usageBuild');
   const labels={
@@ -11,7 +11,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
     memory:'修正或补充记忆',association:'调整关联',curation:'调整整理方式',retrieval:'调整检索',
     guidance:'调整 Agent 指引',upgrade:'升级服务版本',helped:'复验有帮助',recurred:'问题复发',
     brief:'任务简报',search:'记忆搜索',workbench:'工作台搜索',conversation:'对话回忆',api:'其他接口',legacy:'版本未知',
-    used:'采用',rejected:'不适用',unassessed:'未判断',completed:'完成',partial:'部分完成',failed:'失败',
+    used:'采用',rejected:'未采用',unassessed:'未判断',completed:'完成',partial:'部分完成',failed:'失败',
     unknown:'未知',mixed:'报告不一致',pending:'待复核',reviewed:'已复核',deferred:'推迟',dismissed:'已搁置',
     missing_anchor:'缺少入口',open:'待处理',waiting:'待复验',verified:'复验有帮助',rated:'已评价',
     ready:'有新检索可核对',suggested:'Agent 提醒',new:'待评价',uncertain:'证据不足',stale:'需要重新预览'
@@ -31,8 +31,24 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
   const field=(title,control)=>{const l=text('label',title);l.append(control);return l;};
   const heading=(title,value)=>{const row=text('div','','usage-line');row.append(text('span',title),text('span',value));return row;};
   let summaryRequest=0,listRequest=0,detailRequest=0,before,report=null,connection=0,searchTerm='';
+  const relation=t=>({same_task:'同一任务',same_run:'同一次执行',other_run:'同一任务的另一次执行',other_task:'其他任务',unknown:'任务归属不明'})[t.relation];
   const sourceLabel=s=>({codex:'Codex 线程',opencode:'OpenCode 会话',session:'MindPond 会话'})[s]||'会话';
   const prompt=r=>r.prompt||r.taskTitle||r.reportedTask;
+
+  $('usageJump').onclick=()=>$('usageSummary').scrollIntoView({block:'start'});
+  $('usageBack').onclick=()=>$('usageInbox').scrollIntoView({block:'start'});
+
+  function scene(facts,limit=12){
+    const box=text('div','','usage-facts');
+    const names=new Map([['environment','环境'],['constraint','约束'],['purpose','目标'],['problem','问题']]);
+    for(const {key,value} of facts.slice(0,limit)){
+      const chip=text('span');
+      chip.append(text('small',names.get(key)||key),document.createTextNode(value));
+      box.append(chip);
+    }
+    if(facts.length>limit)box.append(text('small','另有 '+(facts.length-limit)+' 项'));
+    return box;
+  }
 
   let attentionVersion=0,searchVersion=0;
   function attentionCount(n){
@@ -48,6 +64,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
   }
   async function readyCases(){filters.value='ready';await show('usage');}
   function search(pages){
+    episodeUI.search(pages);
     const version=++searchVersion;
     const box=$('searchFeedback');
     box.replaceChildren();box.hidden=!pages.length;
@@ -87,7 +104,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
       metric('用户认为有帮助',ratio(c.ratings.helpful,count),caption(c.ratings.helpful,count,' 次有需求的评价'),amount(p.ratings.helpful,previous)));
     const foot=hint(title+'。未反馈的结果保留为未知。'+
       (c.builds>1||c.channels.legacy?'本期包含多个构建或旧记录，请核对版本。':'')+
-      (c.recalls&&!total(c.ratings)?'可在下方选择一次检索，留下首条评价。':''));
+      (c.recalls&&!total(c.ratings)?'可在上方选择一次检索，留下首条评价。':''));
     all.replaceChildren(cards,foot);
     $('usageBreakdown').replaceChildren(
       heading('检索入口',summary(c.channels)+' · 翻页 '+c.continuations),
@@ -118,7 +135,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
     ++attentionVersion;attentionCount(data.queue.ready);
     $('usageQueue').replaceChildren(...['suggested','open','waiting','ready','verified'].map(key=>{
       const b=button(phrase(key)+' '+data.queue[key],async()=>{filters.value=key;await list();});
-      b.dataset.filter=key;b.setAttribute('aria-pressed',String(key===filters.value));return b;
+      b.dataset.filter=key;b.dataset.count=String(data.queue[key]);b.setAttribute('aria-pressed',String(key===filters.value));return b;
     }));
     report=data.report;
     $('usageExport').disabled=false;
@@ -131,20 +148,92 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
     const data=await send({action:'overview',days:Number($('usageDays').value),build:build.value});
     if(version===summaryRequest)renderOverview(data);
   }
+  let learningVersion=0;
+  function renderLearning({periods,inventorySince}){
+    const view=$('learningView'),latest=periods.at(-1),prior=periods.at(-2);
+    const date=ms=>new Date(ms).toISOString().slice(0,10);
+    const delta=prior.stock&&latest.stock?latest.stock.bodies-prior.stock.bodies:null;
+    const change=delta===null?'长期记忆从 '+date(inventorySince)+' 起计数':
+      delta===0?'长期记忆数量与上期持平':'长期记忆比上期'+(delta>0?'多':'少')+Math.abs(delta)+' 条';
+    const facts=[change,latest.assessedReads?'本期 '+latest.assessedReads+' 次检索有明确判断，采用了 '+latest.adopted+' 条不同记忆':'本期尚无 Agent 明确判断',
+      latest.checked?'本期复验 '+latest.checked+' 个问题，'+(latest.recurred?'仍有 '+latest.recurred+' 个待改进':'最近一次都有效'):'本期尚无复验'];
+    const table=text('table','','learning-table');
+    const head=table.createTHead().insertRow();
+    const top=text('th','每期截至');top.scope='col';head.append(top);
+    for(const p of periods){
+      const cell=text('th'),end=date(p.until-1);
+      cell.scope='col';cell.title=date(p.from)+' 至 '+end;
+      cell.append(text('small',end.slice(0,4)),text('span',end.slice(5).replace('-','/')));head.append(cell);
+    }
+    const rows=table.createTBody();
+    const line=(label,value,scale,style='')=>{
+      const tr=rows.insertRow(),key=text('th',label);key.scope='row';tr.append(key);
+      if(style)tr.className=style;
+      const max=scale?Math.max(1,...periods.map(p=>scale(p)??0)):1;
+      for(const p of periods){
+        const cell=tr.insertCell(),v=value(p);
+        cell.append(text('span',String(v??'—')));
+        if(scale&&v!=null){
+          const bar=document.createElement('meter');
+          bar.max=max;bar.value=scale(p);bar.setAttribute('aria-hidden','true');cell.append(bar);
+        }
+      }
+    };
+    line('长期记忆',p=>p.stock?.bodies,p=>p.stock?.bodies,'learning-main');
+    if(periods.some(p=>p.stock?.assets))line('在用知识条目',p=>p.stock?.assets);
+    line('完成整理批次',p=>p.batches);
+    if(periods.some(p=>p.feedbackBatches))line('其中复查反馈',p=>p.feedbackBatches);
+    line('采用不同记忆',p=>p.assessedReads?p.adopted:null,p=>p.adopted,'learning-main');
+    line('其中上期也用过',p=>p.assessedReads?p.alsoPrevious:null);
+    if(periods.some(p=>p.onlyLater))line('仅补读后采用',p=>p.assessedReads?p.onlyLater:null);
+    line('有判断的检索',p=>p.assessedReads);
+    const share=(n,d)=>d?n+' / '+d:null;
+    line('用户有帮助',p=>share(p.helpful,p.rated),p=>p.rated?p.helpful/p.rated:0,'learning-main');
+    line('复验有帮助',p=>share(p.helped,p.checked),p=>p.checked?p.helped/p.checked:0,'learning-main');
+    line('改善后又复发',p=>p.checked?p.relapsed:null);
+    line('复发后又改善',p=>p.checked?p.recovered:null);
+    view.replaceChildren(text('p',facts.join('。')+'。','learning-note'),table,
+      hint('“—” 表示缺少记录。末两项按问题分别计数。条形只在同一行比较，反馈和复验显示有帮助的数量与总数。'));
+  }
+  async function learning(){
+    const version=++learningVersion;
+    const panel=$('usageLearning'),view=$('learningView');
+    if(!panel.open)return;
+    view.replaceChildren(hint('正在读取本机历史…'));
+    try{
+      const data=await send({action:'learning',days:Number($('learningDays').value)});
+      if(panel.open&&version===learningVersion)renderLearning(data);
+    }catch{
+      if(panel.open&&version===learningVersion)view.replaceChildren(hint('暂时无法读取本机历史。'),button('重新读取',learning));
+    }
+  }
+  $('usageLearning').ontoggle=()=>void learning();
+  $('learningDays').onchange=()=>void learning();
+  for(const b of $('usageLearning').querySelectorAll('[data-learning-filter]')){
+    b.onclick=()=>run(async()=>{
+      searchTerm='';$('usageSearch').value='';filters.value=b.dataset.learningFilter;
+      await list();$('usageInbox').scrollIntoView({block:'start'});
+    },b);
+  }
+
   async function list(more=false){
     const version=++listRequest,filter=filters.value,container=$('usageRows');
     $('usageMore').hidden=true;
     if(!more){before=undefined;container.replaceChildren();}
     for(const b of $('usageQueue').children)b.setAttribute('aria-pressed',String(b.dataset.filter===filter));
     $('usageInboxHint').textContent=({
+      declined:'请判断拒用是否合理。记忆可能准确，但适用于不同环境。',
       suggested:'这些检索有 Agent 提出的待核线索。请先核实来源和实际影响，再单独处理每条线索。',
       curator:'这里列出已交给整理角色的回执。整理建议与用户评价分别保存。',
+      experiences:'这些检索留下了待核实的经历。打开后在「回忆依据与补读」中复核，确认线索、原件和使用条件再启用。',
+      connections:'这些原件通过有向连接找到，Agent 已说明是否采用。打开后查看「回忆依据与补读」，核实连接有无帮助。未采用不必扣分。',
       waiting:'用同一读取范围完成一次新的相似任务，然后在原问题中选择这次检索。请留出新检索给复验，勿重复评价。',
       open:'先核对当时交付的材料。修正记忆或调整软件后，再在这里登记改动。',
       ready:'同一读取范围里有新的检索首页。请确认任务确实可比，再记录复验。',
+      recurred:'最近一次复验仍有问题。对照当时的任务和原文，实施改动后再登记，保留之前的复验结果。',
       verified:'遇到相似任务时，选择新的检索记录，核对改动是否持续有效或发生复发。',
       empty:'没有返回结果本身不代表漏召回。只有实际缺失时才标记问题。'
-    })[filter]||'选择一条记录核对详情。这里展示升级后的检索和手动报告的遗漏。';
+    })[filter]||'检索词与会话 ID 仅保存在本机，不进入开发反馈。信息不足时可以暂不评价。';
     $('usageClear').hidden=!searchTerm;
     const data=await send({action:'list',filter,before,search:searchTerm||undefined});
     if(version!==listRequest)return;
@@ -153,52 +242,113 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
     }
     if(!data.rows.length&&!more)container.append(empty(filter==='recent'?'还没有可评价的检索':'当前没有此类记录',
       filter==='recent'?'完成一次搜索或任务简报后，在这里查看。':'可切换筛选条件查看其他记录。'));
+    if(!data.rows.length&&!more&&filter==='recent')
+      container.append(button('去搜索记忆',()=>show('search')));
     for(const r of data.rows){
-      const item=text('article','','usage-record'),left=text('div'),badges=text('div','','row');
-      left.append(text('strong',prompt(r)||describe(r),'usage-prompt'));
-      if(prompt(r))left.append(hint(describe(r)));
-      const task=r.taskTitle||r.reportedTask;
-      if(task&&task!==prompt(r))left.append(text('p','任务 · '+task,'muted usage-prompt'));
-      if(r.sessionId)left.append(text('p',sourceLabel(r.sessionSource)+' · '+r.sessionId,'muted usage-session-id'));
-      else if(!prompt(r))left.append(hint(r.recallId?'原始检索词未留存 · 回执 '+short(r.recallId):'无检索回执'));
+      const item=text('article','','usage-record'),left=text('div'),impact=text('div','','usage-impact');
+      const task=r.taskTitle||r.reportedTask,manual=r.channel==='manual';
+      const lead=task||r.prompt||(manual?phrase(r.verdict):'检索内容未留存');
+      left.append(text('strong',lead,task?'usage-task':'usage-prompt'));
+      if(r.prompt&&r.prompt!==task&&task){
+        const line=text('div','','usage-question');
+        line.append(text('span','搜过'),text('span',r.prompt,'usage-prompt'));left.append(line);
+      }
+      if(r.situation?.length)left.append(scene(r.situation,3));
+      const meta=hint(describe(r));
+      if(r.sessionId){
+        meta.classList.add('usage-session-id');
+        meta.append(document.createTextNode(' · '+sourceLabel(r.sessionSource)+' '+r.sessionId));
+      }
+      left.append(meta);
+      const badges=text('div','','row');
+      if(r.suggestions)badges.append(text('span',r.suggestions+' 条建议待核','usage-flag'));
       if(r.curator)badges.append(text('span','整理角色 · '+phrase(r.curator),'usage-tag'));
-      if(r.used||r.rejected||r.unassessed)badges.append(text('span',summary({used:r.used,rejected:r.rejected,unassessed:r.unassessed}),'muted'));
-      if(r.suggestions)badges.append(text('span',r.suggestions+' 条线索','badge'));
-      badges.append(text('span',r.verdict?phrase(r.verdict):'待评价',r.verdict?'usage-tag':'muted'));
-      const action=button(r.rootId?'跟进记录':'查看并评价',()=>inspect(r.recallId||r.rootId));
-      item.append(left,badges,action);container.append(item);
+      if(!manual&&r.verdict)badges.append(text('span',phrase(r.verdict),'usage-tag'));
+      if(badges.childElementCount)impact.append(badges);
+      if(r.example?.reason){
+        const line=text('p','','usage-reason');
+        line.append(text('b',r.example.disposition==='rejected'?'未采用 · ':'已采用 · '),document.createTextNode(r.example.reason));
+        impact.append(line);
+      }
+      if(r.used||r.rejected||r.unassessed)impact.append(hint(summary({used:r.used,rejected:r.rejected,unassessed:r.unassessed})));
+      else if(!r.verdict)impact.append(hint(r.returned?'尚无逐条反馈，请对照实际任务。':'没有返回记忆，请核实是否有遗漏。'));
+      const action=button(r.rootId?'跟进记录':'查看并评价',()=>inspect(r.recallId||r.rootId),r.suggestions?'primary':'');
+      item.append(left,impact,action);container.append(item);
     }
     before=data.before;$('usageMore').hidden=!before;
   }
-  async function load(){await Promise.all([metrics(),list()]);}
+  // No evidence or login credentials pass to the opener. Accept one
+  // transient selector after the destination has authenticated independently.
+  let requested=false;
+  function receive(e){
+    if(!window.opener||e.source!==window.opener||e.origin!==location.origin||!requested||
+        e.data?.type!=='mindpond:open-receipt'||typeof e.data.id!=='string'||e.data.id.length!==36)return;
+    window.removeEventListener('message',receive);
+    if(state.view==='usage'&&body.isConnected)run(()=>inspect(e.data.id));
+  }
+  async function load(){
+    const epoch=connection;
+    await Promise.all([metrics(),list(),learning()]);
+    if(epoch===connection&&state.view==='usage'&&window.opener&&!requested){
+      requested=true;
+      window.addEventListener('message',receive);
+      window.opener.postMessage({type:'mindpond:usage-ready'},location.origin);
+      setTimeout(()=>window.removeEventListener('message',receive),10000);
+    }
+  }
+
+  function deliverySummary(d){
+    const box=text('div','','usage-delivery');
+    const status={accept:'通过',revise:'要求返工',reject:'未通过',unknown:'未验证'}[d.verdict]||'暂无验收结论';
+    const source={manager:'人工',supervisor:'主管'}[d.source]||'';
+    const review=d.revision?' · '+source+'复核第 '+d.revision+' 次':'';
+    box.append(text('strong','本次交付 v'+d.version+' · '+status+review));
+    if(d.gates?.length){
+      const result={pass:'通过',fail:'未通过',unknown:'未确认'};
+      box.append(text('p','验收项 · '+d.gates.map(g=>g.name+'（'+result[g.result]+'）').join('、')));
+    }
+    box.append(hint(d.latestVersion>d.version?'任务后来提交了 v'+d.latestVersion+'，这里仍按当次版本核对。':
+      '仅说明这次交付的验收情况。其他操作是否完成、哪条记忆有帮助，需要另行核对。'));
+    return box;
+  }
 
   function callContext(data){
     const {receipt:r,context:c}=data,box=text('section','','usage-context');
     if(!c)return box;
     const input=c.input||{},f=c.focus;
     const task=input.task||(r.channel==='brief'&&!f?.id?input.query:undefined);
-    box.append(text('span',task===input.query&&task?'任务简报':'检索内容','muted'));
-    if(input.query)box.append(text('p',input.query,'usage-query'));
-    else if(input.nodeId)box.append(heading('起点记忆',input.nodeId));
+    const title=f?.title||task||c.tasks.find(t=>t.task)?.task;
+    if(title&&title!==input.query)box.append(text('strong',title,'usage-task'));
+    if(task&&title!==task&&task!==input.query)box.append(heading('发起任务',task));
+    if(f?.ambiguous)box.append(hint('当时有多个任务并行，无法确认这次检索归属哪个任务。'));
+    if(input.query){
+      const q=heading(task===input.query?'任务简报':'检索内容',input.query);
+      q.lastChild.classList.add('usage-query');box.append(q);
+    }else if(input.nodeId)box.append(heading('起点记忆',input.nodeId));
     else box.append(hint('该回执没有留存原始检索词。'));
-    if(task&&task!==input.query)box.append(heading('发起任务',task));
-    if(input.queries?.length)box.append(heading('补充搜索',input.queries.join(' · ')));
+    if(input.situation?.length)box.append(scene(input.situation));
+    if(!title&&!input.situation?.length)box.append(hint('没有记录任务或使用情境。若无法从会话判断，可以暂不评价。'));
+    for(const t of c.tasks)box.append(heading('Agent 报告',phrase(t.outcome)+(t.task&&t.task!==title?' · '+t.task:'')));
+    if(c.moreTasks)box.append(hint('只展示最近 8 份任务报告。'));
+    if(data.delivery)box.append(deliverySummary(data.delivery));
+    else if(c.tasks.length)box.append(hint('没有可直接对应的交付验收记录。以上工作结果由 Agent 自报。'));
+    const detail=document.createElement('details');
+    detail.append(text('summary','查询条件、会话与任务编号'));
+    if(input.queries?.length)detail.append(heading('补充搜索',input.queries.join(' · ')));
     const conditions=Object.entries({spaceId:'范围',memoryType:'类型',tags:'标签',dimension:'维度',layer:'层级',asOf:'截至'})
       .flatMap(([k,label])=>input[k]?[label+' '+[input[k]].flat().join('、')]:[]);
     if(input.events)conditions.push('原始事件');
-    if(conditions.length)box.append(heading('筛选条件',conditions.join(' · ')));
-    if(f?.ambiguous)box.append(hint('当时有多个任务并行，无法确认这次检索归属哪个任务。'));
+    if(conditions.length)detail.append(heading('筛选条件',conditions.join(' · ')));
+    if(input.situation?.length)detail.append(heading('情境原始字段',input.situation.map(c=>c.key+'='+c.value).join(' · ')));
     if(f?.id){
-      box.append(heading(f.source==='guided'?'关联任务':'当时执行中',f.title||f.id));
-      box.append(heading('任务 ID',f.id));
-      if(f.runId)box.append(heading('执行 ID',f.runId));
+      detail.append(heading(f.source==='guided'?'关联任务':'当时执行中',f.title||f.id),heading('任务 ID',f.id));
+      if(f.uid)detail.append(heading('任务 UID',f.uid));
+      if(f.runId)detail.append(heading('执行 ID',f.runId));
     }
-    for(const t of c.tasks)box.append(heading('任务 · '+phrase(t.outcome),t.task||'未记录说明'));
-    if(c.moreTasks)box.append(hint('只展示最近 8 份任务报告。'));
-    if(c.hostId)box.append(heading('调用方',c.hostId));
-    if(c.runId)box.append(heading('运行 ID',c.runId));
+    if(c.hostId)detail.append(heading('调用方',c.hostId));
+    if(c.runId)detail.append(heading('运行 ID',c.runId));
     if(c.sessionId){
-      box.append(heading(sourceLabel(c.sessionSource),c.sessionId));
+      detail.append(heading(sourceLabel(c.sessionSource),c.sessionId));
       const row=text('div','','row'),panel=text('div','','usage-trace');
       panel.hidden=true;
       const reveal=button('查看会话上下文',async()=>{
@@ -212,7 +362,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
         }else panel.append(hint('本机没有可读取的对话片段。以下仅展示这个会话里的记忆调用。'));
         const item=t=>{
           const part=text('div');
-          part.append(hint(when(t.createdAt)+' · '+phrase(t.channel)),text('p',t.query||t.task||'未留存检索词'));
+          part.append(hint([when(t.createdAt),phrase(t.channel),relation(t)].filter(Boolean).join(' · ')),text('p',t.query||t.task||'未留存检索词'));
           if(t.query&&t.task&&t.task!==t.query)part.append(hint(t.task));
           part.append(button('查看这次检索',()=>inspect(t.recallId),'text-btn'));
           panel.append(part);
@@ -224,58 +374,285 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
         else panel.append(hint('最多显示前后各 4 次检索。同一会话可能涉及多个任务。'));
         panel.hidden=false;reveal.textContent='收起会话上下文';
       });
-      row.append(reveal);
+      row.append(reveal,text('span',sourceLabel(c.sessionSource)+' · '+c.sessionId,'muted usage-session-id'));
       box.append(row,panel);
     }else box.append(hint('未记录会话 ID，无法定位到具体对话。'));
+    if(detail.childElementCount>1)box.append(detail);
     return box;
   }
 
-  function curatorPanel(data){
-    const {receipt:{recallId},review}=data;
+  function reviewPreview(p){
+    const block=text('div','','usage-assignment usage-manifest');
+    if(p.sessionId)block.append(heading(sourceLabel(p.sessionSource),p.sessionId));
+    if(p.focus?.title)block.append(heading('当时任务',p.focus.title));
+    if(p.focus?.ambiguous)block.append(hint('多项任务并行，归属未确认。'));
+    if(p.input?.task)block.append(heading('发起任务',p.input.task));
+    if(p.input?.query)block.append(heading('检索内容',p.input.query));
+    if(p.input?.queries?.length)block.append(heading('补充检索',p.input.queries.join(' · ')));
+    if(p.input?.situation?.length)block.append(scene(p.input.situation));
+    if(p.conditionsOnly)block.append(hint('只核对适用条件。已隐藏采用标签、任务结果和验收。'));
+    for(const t of p.reports)block.append(heading(p.conditionsOnly?'报告中的任务':'任务报告 · '+phrase(t.outcome),t.task||'没有说明'));
+    if(p.delivery)block.append(deliverySummary(p.delivery));
+    for(const t of p.earlier||[])block.append(heading('此前检索',[relation(t),t.query,t.task].filter(Boolean).join(' · ')||'无文字'));
+    for(const t of p.scenes||[])block.append(heading('会话片段',t.text));
+    for(const e of p.entries){
+      const parts=e.withheld?['未共享原始事件片段']:[
+        e.preview?(e.representation==='summary'?'摘要 · ':'原文 · ')+e.preview:'无可核实片段',
+        e.context&&'报告情境 · '+e.context,e.reason&&'报告理由 · '+e.reason];
+      block.append(heading('第 '+e.position+' 条 · '+(p.conditionsOnly?'待核对条件':e.disposition?phrase(e.disposition):'无反馈'),parts.filter(Boolean).join('\n')));
+    }
+    if(p.returned>p.entries.length)block.append(hint('共有 '+p.returned+' 条，仅分享列出的 '+p.entries.length+' 条。优先保留有明确判断的记忆。'));
+    const all=document.createElement('details');
+    all.append(text('summary','完整字段、标识和时间'),text('pre',JSON.stringify(p,null,2),'usage-packet'));
+    block.append(all);return block;
+  }
+
+  function checkedAdvice(check){
+    const box=text('article','','usage-check'),choice=phrase(check.disposition);
+    box.dataset.alignment=check.alignment;
+    const fit={applies:'适用',excluded:'不适用',unknown:'证据不足'}[check.fit];
+    box.append(text('strong','第 '+check.position+' 条 · '+choice+' · 角色判断'+fit));
+    if(check.fit==='unknown'){
+      const step={version:'原件已变化或不可读，请核对当时版本。',
+        withheld:'这次没有分享原始片段，可先在本机核对。',
+        original:'请核对当时的原件，摘要本身无法还原适用条件。',
+        observation:'缺少现场依据。可查看同次执行的任务记录。',
+        excerpt:'材料包含节选或已隐藏的内容，请查看本机原文与现场依据。',
+        interpretation:'请核对实际情境是否满足原文条件，尤其要看例外。'};
+      box.append(hint((step[check.gap]||'无法核对适用条件。')+'可以暂不评价。'));
+      return box;
+    }
+    const source={context:'Agent 报告的情境',reason:'Agent 报告的理由',situation:'检索条件 · '+check.key}[check.via];
+    box.append(heading(check.whole?'记忆原文':'原文摘引',check.condition),heading(source,check.fact));
+    if(check.alignment==='conflict')box.append(hint('条件可能不满足却采用了。请先核对是否另有例外。'));
+    if(check.alignment==='ask')box.append(hint('条件可能满足。请查看是否因别的约束未采用。'));
+    return box;
+  }
+
+  function curatorPanel(recallId,review,refresh){
     if(review?.status==='suggested'){
       const message=text('section','','usage-reply');
-      message.append(text('strong','整理角色建议 · '+phrase(review.verdict)),text('p',review.reason,'usage-record-text'),
-        hint(when(review.at)+' · 仅供核对，不计入用户评价。'));
+      if(review.checks){
+        const uncertain=review.checks.filter(c=>c.fit==='unknown').length;
+        message.append(text('strong','整理角色逐条复核 · '+review.checks.length+' 条'+(uncertain?'，其中 '+uncertain+' 条证据不足':'')),
+          hint('系统核实了引文出处。适用性由整理角色判断，工作结果要另查验收记录。'));
+        for(const c of review.checks)message.append(checkedAdvice(c));
+      }else if(review.checksUnavailable){
+        message.append(text('strong','此次复核的依据已变化或不可读'),hint('已隐藏原判断。请结合当前版本和新的使用记录再复核。'));
+      }else{
+        message.append(text('strong','整理角色建议 · '+phrase(review.verdict)),text('p',review.reason,'usage-record-text'),
+          hint('这是角色的整体意见，系统未逐条核对引文。'));
+      }
+      message.append(hint(when(review.at)+' · 仅供核对，不计入用户评价。'));
       return message;
     }
     const d=document.createElement('details'),panel=text('div','','usage-assignment');
     d.append(text('summary',review?'整理角色复核 · '+(review.status==='pending'?'已授权':'需要重新预览'):'请整理角色协助复核'),panel);
     if(review){
+      if(review.status==='pending'){
+        const prompt='请通过 memory_action 调用 memory_curator 的 feedback，reviewId 为 '+review.reviewId+
+          '。按 next 提示用 feedback_review 提交。要求 checks 时，逐条比较适用条件，用 via 指向现场依据。缺证据时只填位置和 unknown。若要求整体意见，证据不足填 uncertain。不要抄写原文。不能仅凭 Agent 报告确认任务结果。';
+        const copy=button('复制本次复核提示',async()=>{
+          try{await navigator.clipboard.writeText(prompt);notice('已复制提示，请粘贴到指定聊天。');}
+          catch{
+            const fallback=text('textarea');fallback.value=prompt;fallback.readOnly=true;
+            fallback.setAttribute('aria-label','本次复核提示');copy.replaceWith(fallback);fallback.select();
+            notice('已选中提示文字，请手动复制。');
+          }
+        });
+        panel.append(hint((review.limited?'只授权本次材料。':'')+'在指定聊天请角色领取复核。工作台不会自动发送消息或启动模型。'),copy);
+      }
       panel.append(hint(review.status==='pending'?review.curator+'（'+review.host+' · '+review.chat+'）可以在 '+when(review.expires)+' 前查阅已确认的材料。':
         '授权已过期或材料已变化。请撤回后重新预览。'),
+        button('查看复核进度',()=>refresh('check')),
         button('撤回复核',async()=>{
           await send({action:'withdrawReview',recallId,reviewId:review.reviewId});
-          if(d.isConnected){await inspect(recallId);if(state.view==='usage')await list();}
+          if(d.isConnected)await refresh('withdraw');
         }));
       return d;
     }
-    panel.append(hint('先在「整理记忆」授权专属整理角色。确认后，指定角色可读取这次预览的内容，给出建议。'));
-    const preview=text('div','','usage-assignment');
-    let attempt=0;
-    const loadPreview=async(includeScenes=false)=>{
+    panel.append(hint('选一个角色聊天，预览后再确认。只授权本次复核，最长 1 小时。已有整库权限单独管理。'));
+    const preview=text('div','','usage-assignment'),picker=text('select'),help=hint('');
+    picker.setAttribute('aria-label','本次复核聊天');
+    const propose=button('预览复核材料',()=>loadPreview());
+    propose.disabled=picker.disabled=true;
+    const bar=text('div','','row usage-recipient');
+    bar.append(picker,propose);
+    let attempt=0,targets,loading=false;
+    function resetPreview(){
+      attempt++;preview.replaceChildren();propose.disabled=!picker.value;
+      help.textContent=picker.value&&picker.value===targets?.selected?'此聊天已有整库整理权限。本次只分享下面确认的材料。':
+        '角色不能凭会话 ID 翻阅整段对话。若无法判断，可请角色注明证据不足。';
+    }
+    picker.onchange=resetPreview;
+    d.ontoggle=()=>{if(d.open&&!targets&&!loading)void run(async()=>{
+      loading=true;help.textContent='正在核对可用聊天…';
+      try{
+        const data=await send({action:'reviewTargets'});
+        if(!d.isConnected)return;
+        targets=data;
+        picker.replaceChildren(new Option(data.choices.length?'选择本次复核聊天':'尚无可选聊天',''),
+          ...data.choices.map(c=>new Option(c.name+' · '+c.host+' · '+c.chat,c.binding)));
+        picker.value=data.selected||'';picker.disabled=!data.choices.length;
+        resetPreview();
+        if(!data.choices.length)help.textContent='请先连接 Codex 或 OpenCode，绑定并批准可用角色。无需打开整库整理授权。';
+      }catch(e){help.textContent='请重新展开本栏以重试。';throw e;}
+      finally{loading=false;}
+    });};
+
+    const loadPreview=async(includeScenes=false,earlier,focusId,includeDelivery=false,conditionsOnly=false)=>{
+      const chosen=targets?.choices.find(c=>c.binding===picker.value);
+      if(!chosen)return;
+      const target={binding:chosen.binding,epoch:chosen.epoch,earlier};
       const ticket=++attempt;
       preview.replaceChildren();
-      const result=await send({action:'reviewPreview',recallId,includeScenes});
+      const result=await send({action:'reviewPreview',recallId,includeScenes,includeDelivery,conditionsOnly,target});
       if(ticket!==attempt||!d.isConnected)return;
-      const {packet,curator,host,chat,expires,fingerprint,canIncludeScenes}=result;
-      preview.append(text('strong','发给 '+curator+' 的全部材料'),heading('接收会话',host+' · '+chat),
-        hint('授权至 '+when(expires)+'。请核对检索词、任务、会话标识和记忆片段，确保适合分享。'));
+      const {packet,curator,host,chat,expires,fingerprint,canIncludeScenes,canIncludeDelivery,canCheckConditions,priorOptions=[]}=result;
+      const chosenIds=priorOptions.filter(t=>t.chosen).map(t=>t.recallId);
+      const controls=[];
+      let returnFocus;
+      if(canCheckConditions){
+        const choice=document.createElement('input');choice.type='checkbox';choice.checked=conditionsOnly;
+        const holder=text('label','','check');
+        holder.append(choice,text('span','先只核对适用条件，提交后再对照实际选择'));
+        choice.onchange=()=>run(()=>loadPreview(includeScenes,chosenIds,'conditions',false,choice.checked));
+        preview.append(holder,hint('仅发有明确选择的条目，隐藏采用标签、任务结果与验收。理由或会话文字仍可能透露当时的选择。'));
+        controls.push(choice);
+        if(focusId==='conditions')returnFocus=choice;
+      }
+      if(priorOptions.length){
+        const options=document.createElement('details');options.className='usage-previous';
+        options.open=!!focusId&&priorOptions.some(t=>t.recallId===focusId);
+        options.append(text('summary','选择此前检索 · 已选 '+chosenIds.length+' / '+priorOptions.length),
+          hint('默认只选同一次工作的检索。其他任务、其他执行和归属不明的记录需另行勾选。未勾选的内容只有你能看到。'));
+        for(const t of priorOptions){
+          const choice=document.createElement('input');choice.type='checkbox';choice.checked=t.chosen;
+          const label=text('label','','check');
+          label.append(choice,text('span',[relation(t),t.query,t.task].filter(Boolean).join(' · ')));
+          choice.onchange=()=>run(()=>loadPreview(includeScenes,
+            choice.checked?[...chosenIds,t.recallId]:chosenIds.filter(id=>id!==t.recallId),t.recallId,includeDelivery,conditionsOnly));
+          options.append(label);controls.push(choice);
+          if(focusId===t.recallId)returnFocus=choice;
+        }
+        preview.append(options);
+      }
+      if(canIncludeDelivery&&!conditionsOnly){
+        const choice=document.createElement('input');choice.type='checkbox';choice.checked=includeDelivery;
+        const holder=text('label','','check');
+        holder.append(choice,text('span','同时分享本次交付版本、验收项与结论，不附评语及凭证路径'));
+        choice.onchange=()=>run(()=>loadPreview(includeScenes,chosenIds,'delivery',choice.checked));
+        preview.append(holder);controls.push(choice);
+        if(focusId==='delivery')returnFocus=choice;
+      }
       if(canIncludeScenes){
         const choice=document.createElement('input');choice.type='checkbox';choice.checked=includeScenes;
         const holder=text('label','','check');
         holder.append(choice,text('span','同时分享检索前的本机会话片段和本次返回的原始事件片段'));
-        choice.onchange=()=>run(()=>loadPreview(choice.checked));
-        preview.append(holder);
+        choice.onchange=()=>run(()=>loadPreview(choice.checked,chosenIds,'scene',includeDelivery,conditionsOnly));
+        preview.append(holder);controls.push(choice);
+        if(focusId==='scene')returnFocus=choice;
       }
+      preview.append(text('strong','发给 '+curator+' 的全部材料'),heading('接收会话',host+' · '+chat),
+        hint('授权至 '+when(expires)+'。请核对检索词、任务、会话标识和记忆片段，确保适合分享。'));
       const approve=button('确认分享本次材料',async()=>{
         if(ticket!==attempt||!d.isConnected)return;
-        await send({action:'shareReview',recallId,includeScenes,fingerprint,confirmed:true});
-        if(d.isConnected){await inspect(recallId);if(state.view==='usage')await list();}
+        picker.disabled=propose.disabled=approve.disabled=true;
+        for(const input of controls)input.disabled=true;
+        try{
+          await send({action:'shareReview',recallId,includeScenes,includeDelivery,conditionsOnly,fingerprint,confirmed:true,target:{...target,earlier:chosenIds,expires}});
+          if(d.isConnected)await refresh('share');
+        }finally{
+          picker.disabled=propose.disabled=approve.disabled=false;
+          for(const input of controls)input.disabled=false;
+        }
       });
-      preview.append(text('pre',JSON.stringify(packet,null,2),'usage-packet'),approve);
+      preview.append(hint('将分享 '+packet.entries.length+' 条返回记录、'+(packet.earlier?.length||0)+' 次此前检索和 '+(packet.scenes?.length||0)+' 段历史对话。下方列出完整内容。'),
+        hint('分享材料还包含回执编号、时间和已记录的任务标识。展开「完整字段」可逐项核对。'),reviewPreview(packet),approve);
+      returnFocus?.focus({preventScroll:true});
     };
-    panel.append(button('预览复核材料',()=>loadPreview()),preview);
+    panel.append(bar,help,preview);
     return d;
+  }
+  // Keep unsent human choices and notes local to the current dialog. On
+  // return to this tab, refresh only an outstanding review, never the form.
+  let pendingReview;
+  window.addEventListener('focus',()=>{
+    if(document.visibilityState==='visible'&&dialog.open&&pendingReview)
+      void pendingReview('return').catch(()=>{ /* manual check remains available */ });
+  });
+  function mountCurator(recallId,initial,open,version){
+    let current,review=initial,ticket=0;
+    const live=()=>version===detailRequest&&dialog.open&&current.isConnected;
+    const refresh=async reason=>{
+      if(!live()||reason==='return'&&(review?.status!=='pending'||dialog.dataset.saving==='true'))return;
+      const pass=++ticket;
+      const result=await send({action:'reviewStatus',recallId});
+      if(!live()||pass!==ticket)return;
+      if(review?.reviewId===result.review?.reviewId&&review?.status===result.review?.status){
+        if(reason==='check')notice(review?.status==='pending'?'还在等待整理角色提交建议。':'授权已失效，请重新预览。');
+        return;
+      }
+      const previous=current;
+      const focused=previous.contains(document.activeElement);
+      review=result.review;
+      previous.replaceWith(render());
+      if(reason==='share'||reason==='check')jumpToCurator();
+      else if(focused)current.focus({preventScroll:true});
+      if(reason==='return')notice(review?.status==='suggested'?'整理角色已提交建议，点「查看建议」核对。':'复核授权已变化，请核对。');
+      if(state.view==='usage')await list();
+    };
+    function render(){
+      current=curatorPanel(recallId,review,refresh);
+      current.classList.add('usage-curator');current.tabIndex=-1;
+      open.textContent=!review?'请角色复核':review.status==='suggested'?'查看建议':'查看授权';
+      pendingReview=review?.status==='pending'?refresh:undefined;
+      return current;
+    }
+    return render();
+  }
+  function jumpToCurator(){
+    const section=body.querySelector('.usage-curator');
+    if(!section)return;
+    if(section.tagName==='DETAILS')section.open=true;
+    const target=section.querySelector('summary')||section;
+    target.focus({preventScroll:true});target.scrollIntoView({block:'start'});
+  }
+
+  // Show both sides even when the marked result is buried deep in the list.
+  // A task outcome alone cannot establish the usefulness of any memory.
+  function decisions(data){
+    const panel=text('section','','usage-decisions');
+    const marked=data.entries.filter(n=>n.id&&(n.disposition==='used'||n.disposition==='rejected'));
+    if(!marked.length){
+      panel.append(hint(data.receipt.returned?'尚无逐条采用说明。请对照返回内容和实际工作，单凭检索命中无法判断帮助。':'这次没有返回记忆。确认存在该找的材料时，再标记漏查。'));
+      return panel;
+    }
+    panel.append(text('h3','哪些记忆影响了这次工作？'));
+    const picks=['rejected','used'].map(k=>marked.find(n=>n.disposition===k)).filter(Boolean);
+    for(const n of picks){
+      const box=text('div','','usage-decision');
+      box.dataset.choice=n.disposition;
+      const row=text('div','','row');
+      row.append(text('b',n.disposition==='used'?'Agent 已采用':'Agent 未采用'),text('span','第 '+n.position+' 条','muted'));
+      box.append(row);
+      if(n.reason)box.append(text('p',n.reason,'usage-record-text'));
+      if(n.context)box.append(hint('报告中的情境 · '+n.context));
+      if(n.preview)box.append(text('p',(n.representation==='summary'?'记忆摘要 · ':n.representation==='excerpts'?'原文片段 · ':'记忆原文 · ')+n.preview,'usage-quote'));
+      else box.append(hint(n.changed?'记忆已修改，当时的原文无法核实。':'没有可核实的原文片段。'));
+      const actions=text('div','','row');
+      actions.append(button(n.changed?'查看现有版本':'打开记忆',()=>openMemory(n.id),'text-btn'));
+      if(n.reviewSpace&&state.view!=='review')actions.append(button('在整理资料中核对',async()=>{
+        if(!dialog.open||!panel.isConnected||dialog.dataset.saving==='true')return;
+        if(body.querySelector('textarea')?.value||$('usageVerdict')?.value||$('usageChange')?.value){
+          if(!await confirm('前往整理资料会清除尚未保存的输入。',{title:'离开这次评价？',accept:'继续'}))return;
+        }
+        if(dialog.open&&panel.isConnected){dialog.close();await locate({...n,recallId:data.receipt.recallId});}
+      },'text-btn'));
+      box.append(actions);panel.append(box);
+    }
+    if(marked.length>picks.length)panel.append(hint('还有 '+(marked.length-picks.length)+' 条判断可在全部记忆中查看。'));
+    return panel;
   }
 
   function evidence(data){
@@ -298,11 +675,20 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
       d.append(sample);
     }
     for(const p of data.reports)d.append(hint('Agent 报告 · '+phrase(p.outcome)+' × '+p.n));
-    if(data.signals.length)d.append(text('strong','Agent 建议 · 需核实，最多显示 50 条'));
+    return d;
+  }
+
+  function signals(data){
+    const d=text('section','','usage-suggestions'),r=data.receipt;
+    d.append(text('h3','Agent 建议你核对的地方'));
     for(const s of data.signals){
-      const mark=hint(phrase(s.status)+' · '+s.reason);d.append(mark);
+      const issue=['missing_anchor','outdated','incorrect','incomplete','bad_link'].find(k=>s.reason?.startsWith(k+': '));
+      const description=issue?phrase(issue)+' · '+s.reason.slice(issue.length+2):s.reason;
+      const mark=hint(phrase(s.status)+' · '+description);d.append(mark);
       if(s.context&&!data.entries.some(n=>n.context===s.context))d.append(heading('适用情境',s.context));
       if(s.status!=='pending')continue;
+      if(s.checkedAt!=null)d.append(hint('增量整理已于 '+when(s.checkedAt)+' 核对过原文。是否解决仍需按实际使用判断。'));
+      else if(s.retryAt!=null)d.append(hint('增量整理已推迟，'+when(s.retryAt)+' 后可再次复查。'));
       const controls=document.createElement('details');
       const status=fixed(['reviewed','deferred','dismissed']),reason=document.createElement('input');reason.maxLength=240;
       controls.append(text('summary','处理这条建议'),field('已核实的处理结果',status),field('简述依据',reason),
@@ -310,7 +696,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
         button('确认处理建议',async()=>{
           if(!status.value||!reason.value.trim())throw Error('请填写处理结果和依据。');
           const result=await send({action:'resolve',recallId:r.recallId,signalId:s.id,status:status.value,reason:reason.value});
-          mark.textContent=phrase(result.status)+' · '+s.reason;controls.remove();
+          mark.textContent=phrase(result.status)+' · '+description;controls.remove();
           if(state.view==='usage')await load();
         }));
       d.append(controls);
@@ -346,17 +732,29 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
 
   async function inspect(recallId,preferred){
     const v=++detailRequest;
+    pendingReview=undefined;
     const data=await send({action:'detail',itemId:recallId});
     if(v!==detailRequest)return;
     const {receipt:r,events,state:phase}=data;
     const rootId=r.rootId||recallId,last=events.at(-1),expected=last?.id;
     $('usageTitle').textContent='使用反馈 · '+phrase(phase);
-    body.replaceChildren(text('strong',describe(r)),hint('构建 '+short(r.buildId)+' · 反馈仅保存在这台服务上。'));
+    const head=text('div','','between');
+    head.append(hint(describe(r)));
+    const actionsBar=text('div','','row');
+    const openReview=button('请角色复核',jumpToCurator,'text-btn');
+    if(r.recallId)actionsBar.append(openReview);
+    if(phase==='new')actionsBar.append(button('前往评价',()=>$('usageVerdict')?.focus(),'text-btn'));
+    if(actionsBar.childElementCount)head.append(actionsBar);
+    body.replaceChildren(head);
     if(r.rootId&&r.rootId!==r.recallId&&r.recallId)body.append(button('查看最初报告的问题',()=>inspect(r.rootId),'text-btn'));
     if(r.recallId){
       const records=evidence(data);
-      records.open=!!data.signals.length||r.returned<=4;
-      body.append(callContext(data),records,curatorPanel(data));
+      records.open=r.returned>0&&r.returned<=4&&!r.used&&!r.rejected;
+      body.append(callContext(data),decisions(data));
+      if(data.signals.length)body.append(signals(data));
+      if(r.returned)body.append(records);
+      body.append(episodeUI.receipt(r.recallId,data.context?.input?.situation,scene,data.entries),
+        mountCurator(r.recallId,data.review,openReview,v));
     }
     if(events.length){
       const history=text('ol','','usage-history');
@@ -369,7 +767,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
           const panel=text('div');
           line.append(button('核对此次复验',async()=>{
             const follow=await send({action:'detail',itemId:e.receiptId});
-            if(v===detailRequest)panel.replaceChildren(hint(describe(follow.receipt)+' · '+short(follow.receipt.buildId)),callContext(follow),evidence(follow));
+            if(v===detailRequest)panel.replaceChildren(compareUse(data,follow),hint(describe(follow.receipt)+' · '+short(follow.receipt.buildId)),callContext(follow),evidence(follow));
           },'text-btn'),panel);
         }
         history.append(line);
@@ -397,7 +795,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
     };
     if(phase==='new'){
       const verdict=fixed(r.returned?assessments:['missed','neutral']);verdict.id='usageVerdict';
-      body.append(field('对实际工作的影响',verdict),field('本地备注',input),
+      body.append(text('h3','你会怎样评价这次检索？'),field('对实际工作的影响',verdict),field('本地备注',input),
         hint('如果这是为旧问题做的复验，请从「待复验」中选择这次检索，保留这条回执。'),
         button('记录评价',()=>{
           if(!verdict.value)throw Error('请先选择对任务的影响。');
@@ -407,7 +805,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
       const prompt=phase==='waiting'?'选择改动后的相似任务':'再次核对是否持续有效';
       const chooser=text('div','','usage-chooser');
       body.append(text('h3',prompt),hint('需要同一读取范围、尚未评价的新检索首页。相似性和实际帮助由你核实。'),chooser);
-      await followups(chooser,rootId,expected,phase,save,input,()=>v===detailRequest,preferred);
+      await followups(chooser,rootId,expected,phase,save,input,()=>v===detailRequest,preferred,data);
       if(v!==detailRequest)return;
     }
     if(phase==='open'||phase==='waiting'){
@@ -426,10 +824,56 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
       if(await confirm('删除本问题的评价、备注、改动和复验历史。原检索、Agent 报告和记忆内容会保留。',{title:'清除这组反馈？',accept:'确认清除',danger:true}))
         await save('forget',{confirmed:true});
     },'text-btn'));
+    body.append(hint('构建 '+short(r.buildId)+' · 反馈仅保存在这台服务上。'));
     if(!dialog.open)dialog.showModal();
     body.scrollTop=0;
   }
-  async function followups(box,rootId,expected,phase,save,input,current,preferred){
+  // A matching read scope only qualifies a candidate for review. Show the
+  // literal task, filters and differences without inferring a match or cause.
+  function compareUse(original,later){
+    const box=text('section','','usage-compare');
+    const table=text('table'),head=table.createTHead().insertRow(),body=table.createTBody();
+    for(const label of ['核对项','原问题','新检索']){
+      const th=text('th',label);th.scope='col';head.append(th);
+    }
+    const line=(key,a,b,status)=>{
+      const tr=body.insertRow(),title=text('th',key);
+      title.scope='row';
+      if(status){title.append(text('small',status));tr.className='usage-difference';}
+      tr.append(title);
+      for(const value of [a,b]){
+        const td=tr.insertCell(),shown=value||'未记录';
+        if(shown.length>96){
+          const full=text('details');
+          full.append(text('summary',Array.from(shown).slice(0,60).join('')+'…'),text('span',shown));td.append(full);
+        }else td.textContent=shown;
+      }
+    };
+    const a=original.context?.input||{},b=later.context?.input||{};
+    const title=d=>d.context?.focus?.title||d.context?.input?.task;
+    const comparable=v=>v&&!v.includes('〔已隐藏')&&!v.endsWith('…〔节选〕');
+    const same=comparable(a.query)&&a.query===b.query;
+    if(original.receipt.channel==='manual')box.append(hint('原问题由人工报告，没有当时的检索记录。'));
+    if(title(original)||title(later))line('任务',title(original),title(later));
+    line('检索词',a.query,b.query);
+    line('返回',original.receipt.channel==='manual'?'无检索':original.receipt.returned+' 条',later.receipt.returned+' 条');
+    const names=new Map([['environment','环境'],['constraint','约束'],['purpose','目标'],['problem','问题']]);
+    const facts=v=>new Map((v.situation||[]).map(c=>[c.key,c.value]));
+    const left=facts(a),right=facts(b),keys=new Set([...left.keys(),...right.keys()]);
+    for(const key of keys){
+      const x=left.get(key),y=right.get(key);
+      line(names.get(key)||key,x,y,!x||!y?'只记录一侧':x!==y?'文字不同':null);
+    }
+    for(const [key,label] of Object.entries({queries:'补充检索',tags:'标签',layer:'层级',asOf:'截至',dimension:'维度',events:'仅事件'})){
+      if(JSON.stringify(a[key])===JSON.stringify(b[key]))continue;
+      const show=v=>v===true?'是':v?[v].flat().join('、'):null;
+      line(label,show(a[key]),show(b[key]),a[key]&&b[key]?'筛选不同':'只记录一侧');
+    }
+    box.prepend(text('strong','这两次工作可以比较吗？'));
+    box.append(table,hint((same?'检索文字相同，仍请核对场景。':'')+'只记录一侧的条件不能视为相反。请根据实际工作判断帮助，返回数量仅供参考。'));
+    return box;
+  }
+  async function followups(box,rootId,expected,phase,save,input,current,preferred,original){
     const picker=fixed([]),items=new Map(),details=text('div');
     picker.id='usageCandidate';
     const same=document.createElement('input');same.type='checkbox';
@@ -441,36 +885,79 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
       if(!picker.value||!same.checked)throw Error('请先选择新检索，核对实际效果并确认任务可比。');
       return save('verify',{value,recallId:picker.value,sameTask:true});
     }
-    let before;
-    const more=button('更早的可用检索',()=>page());
-    async function page(){
-      const res=await send({action:'candidates',rootId,expected,before});
-      if(!current())return;
-      for(const row of res.rows){
-        items.set(row.recallId,row);
-        picker.append(new Option((prompt(row)?prompt(row).slice(0,60)+' · ':'')+describe(row)+' · '+short(row.recallId),row.recallId));
+    let before,reading=0,canHelp=false,filter='';
+    const content=text('div','','usage-choices');
+    const more=button('更早的可用检索',()=>page(false));
+    const refresh=button('刷新可复验的检索',()=>page(true),'text-btn');
+    const form=text('form','','usage-candidate-filter'),term=document.createElement('input');
+    term.type='search';term.maxLength=256;term.autocomplete='off';term.placeholder='检索词、任务、情境或会话编号';
+    term.setAttribute('aria-label','筛选可复验的检索');
+    const apply=text('button','筛选','smallbtn');apply.type='submit';
+    const clear=button('全部候选',()=>page(true,''),'text-btn');
+    const applied=text('small');applied.setAttribute('role','status');
+    form.hidden=true;form.append(term,apply);
+    const query=original.context?.input?.query;
+    if(query&&query.length<=term.maxLength&&!query.includes('〔已隐藏')&&!query.endsWith('…〔节选〕'))
+      form.append(button('用原检索词筛选',()=>page(true,query)));
+    form.append(clear,applied);
+    form.onsubmit=event=>{event.preventDefault();void run(()=>page(true,term.value.trim()),apply);};
+    function enable(){
+      fail.disabled=same.disabled||!same.checked;
+      pass.disabled=fail.disabled||!canHelp;
+    }
+    function reset(){
+      reading++;canHelp=false;same.checked=false;same.disabled=true;enable();details.replaceChildren();
+    }
+    same.onchange=enable;
+    async function page(first,next=filter){
+      if(refresh.disabled)return;
+      refresh.disabled=more.disabled=term.disabled=true;
+      for(const b of form.querySelectorAll('button'))b.disabled=true;
+      if(first){reset();picker.disabled=true;picker.selectedIndex=0;}
+      try{
+        const res=await send({action:'candidates',rootId,expected,before:first?undefined:before,search:next||undefined});
+        if(!current())return;
+        if(first){
+          filter=next;term.value=filter;
+          items.clear();picker.options.length=1;
+          form.hidden=!filter&&res.rows.length<2;
+          clear.hidden=!filter;applied.hidden=!filter;applied.textContent=filter?'正在筛选「'+filter+'」':'';
+        }
+        for(const row of res.rows){
+          items.set(row.recallId,row);
+          picker.append(new Option((prompt(row)?prompt(row).slice(0,60)+' · ':'')+describe(row)+' · '+short(row.recallId),row.recallId));
+        }
+        before=res.before;more.hidden=!before;
+        if(first){
+          content.replaceChildren();
+          if(!items.size)content.append(hint(filter?'没有匹配的检索。可以改换关键词或查看全部候选。':'还没有符合条件的新检索。下次使用后点刷新。'));
+          else content.append(field('新检索',picker),more,details,label);
+          if(phase==='waiting'||items.size)content.append(field('本地备注',input));
+          if(items.size)content.append(actions);
+        }
+      }finally{
+        refresh.disabled=more.disabled=picker.disabled=term.disabled=false;
+        for(const b of form.querySelectorAll('button'))b.disabled=false;
       }
-      before=res.before;more.hidden=!before;
     }
     picker.onchange=()=>run(async()=>{
-      const recallId=picker.value;same.checked=false;same.disabled=true;
-      details.replaceChildren();pass.disabled=fail.disabled=true;
+      reset();
+      const recallId=picker.value,n=reading;
       if(!recallId)return;
       const result=await send({action:'detail',itemId:recallId});
-      if(!current()||picker.value!==recallId)return;
+      if(!current()||picker.value!==recallId||n!==reading)return;
       const records=evidence(result);records.open=true;
-      details.replaceChildren(hint('检索构建 '+short(result.receipt.buildId)),callContext(result),records);
-      pass.disabled=!result.receipt.returned;fail.disabled=false;same.disabled=false;
+      details.replaceChildren(compareUse(original,result),hint('检索构建 '+short(result.receipt.buildId)),callContext(result),records);
+      canHelp=!!result.receipt.returned;same.disabled=false;enable();
     });
-    await page();
-    if(!current())return;
-    if(!items.size)box.append(hint('还没有符合条件的新检索。下次任务完成后再打开本问题。'));
-    else box.append(field('新检索',picker),more,details,label);
-    if(phase==='waiting'||items.size)box.append(field('本地备注',input));
-    if(items.size){same.disabled=pass.disabled=fail.disabled=true;box.append(actions);}
-    if(preferred&&items.has(preferred)){picker.value=preferred;await picker.onchange();}
+    box.append(refresh,form,content);
+    await page(true);
+    if(current()&&preferred&&items.has(preferred)){picker.value=preferred;await picker.onchange();}
   }
   function clear(){
+    window.removeEventListener('message',receive);
+    pendingReview=undefined;episodeUI.clear();
+    ++learningVersion;$('usageLearning').open=false;$('learningView').replaceChildren();
     ++connection;++detailRequest;++summaryRequest;++listRequest;++attentionVersion;attentionCount(0);
     report=null;before=undefined;$('usageId').value='';searchTerm='';$('usageSearch').value='';$('usageClear').hidden=true;
     for(const node of [dialog,$('usagePreview')])if(node.open)node.close();
@@ -479,7 +966,7 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
     $('usageExport').disabled=true;$('usageMore').hidden=true;search([]);
   }
   dialog.addEventListener('cancel',e=>{if(dialog.dataset.saving==='true')e.preventDefault();});
-  dialog.addEventListener('close',()=>{if(!dialog.open){++detailRequest;body.replaceChildren();}});
+  dialog.addEventListener('close',()=>{if(!dialog.open){pendingReview=undefined;++detailRequest;body.replaceChildren();}});
   $('usageFind').onsubmit=event=>{
     event.preventDefault();searchTerm=$('usageSearch').value.trim();void run(()=>list(),event.submitter);
   };
@@ -509,5 +996,5 @@ window.MindPondFeedback = function ({$,api,run,show,openMemory,empty,text,button
     link.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
   };
   $('usagePreview').addEventListener('close',()=>{$('usageJson').textContent='';});
-  return {load,search,clear,attention};
+  return {load,search,clear,attention,inspect};
 };

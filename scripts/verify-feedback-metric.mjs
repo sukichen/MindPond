@@ -1,0 +1,31 @@
+// This probe does not receive examples or labels from the evaluation corpus.
+import assert from 'node:assert/strict';
+import {fit} from './eval/feedback-metric.mjs';
+const unit=a=>a.map(x=>x/Math.hypot(...a));
+const a=unit([4,1,0]),b=unit([4,-1,0]),c=unit([-4,0,-1]),d=unit([-4,0,1]);
+const map=new Map([['a',a],['b',b],['c',c],['d',d]]);
+const query=unit([-3,1,0]);
+const history=[[a,unit([-4,1,0])],[b,unit([-4,-1,0])]];
+const none={pc:null,full:null};
+const saved=JSON.stringify([[...map],history,query]);
+assert.deepEqual(fit(new Map())(query),none);
+assert.deepEqual(fit(new Map([['a',a]]))(query),none);
+assert.deepEqual(fit(map,[[a,b]])(query).full,null);
+assert.deepEqual(fit(map,[[a],[b]])(query),none);
+assert.deepEqual(fit(map)([1,NaN,0]),none);
+assert.deepEqual(fit(map)([1,0]),none);
+assert.deepEqual(fit(map)([2,0,0]),none);
+assert.deepEqual(fit(map,[[a,b],[c,[2,0,0]]])(query),none);
+assert.deepEqual(fit(map,[[a,a],[b,b]])(query).full,null);
+const candidate=fit(map,history);
+assert.equal(candidate(query).pc,'a');
+assert.equal(candidate(a).full,'a');
+assert.equal(candidate(b).full,'b');
+const rotation=([x,y,z])=>[-z,x,-y];
+const rotated=fit(new Map([...map].reverse().map(([id,x])=>[id,rotation(x)])),
+  history.map(group=>group.map(rotation)).reverse());
+for(const v of [...map.values(),query])assert.deepEqual(rotated(rotation(v)),candidate(v));
+const ambiguous=new Map([...map,['e',a]]);
+assert.equal(fit(ambiguous,history)(a).full,null);
+assert.equal(JSON.stringify([[...map],history,query]),saved);
+console.log('PASS local metric — abstention, rotation, duplicates, independent history and immutability');

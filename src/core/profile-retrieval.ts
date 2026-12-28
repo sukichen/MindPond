@@ -1,5 +1,6 @@
 /** Additive, versioned vector spaces. Legacy vectors remain a rollback target. */
 import {localInferenceStatus,loadOnnxRuntime} from './local-inference.js';
+import type {CueEncoder} from './episodes/cue-index.js';
 import type {SemanticModel} from './semantic-index.js';
 import type { Database } from 'sqlite';
 import {GraphSimilarity} from './graph-similarity.js';
@@ -272,6 +273,23 @@ export class ProfileRetrieval {
     return {queryVector:vectors[0],body:indexes.body.search(vectors[0],eligible,limit*4,0.3),anchors:indexes.anchor.search(vectors[0],anchorIds,limit*4,0.3),
       algorithm:indexes.body.status(),runtime:this.encoder(entry).status()};
   }
+  // Cues are search entrances. Respect a profile's anchor/query prefixes
+  // and never mix vectors belonging to two encoders or artifact revisions.
+  async cueEncoder(profile?:string):Promise<CueEncoder|undefined>{
+    const selection=await this.select(profile);
+    if(selection.fallback)return;
+    if(selection.id==='legacy'){
+      const service=getEmbeddingService();
+      if(!localInferenceStatus().enabled||service.status().state==='unavailable')return;
+      return {label:service.getModelName(),space:'cue1:'+service.identity(),dimensions:service.getDimensions(),
+        encode:text=>service.generateEmbedding(text)};
+    }
+    const entry=this.entry(selection.id);
+    if(!entry.spaceKey)return;
+    return {label:selection.id,space:'cue1:profile:'+entry.spaceKey,dimensions:entry.profile.dimensions,
+      encode:async(text,role)=>(await this.encode(entry,text,role)).vectors[0]};
+  }
+
   // Reuse the active profile's worker and its document space. Body windows
   // already live in memory_profile_vectors and must not be duplicated.
   factorModel(id:string):SemanticModel|undefined{

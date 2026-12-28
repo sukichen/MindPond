@@ -1,5 +1,5 @@
 window.MindPondInsights=(()=>{
-  const panes=[['生产表现','MindPondPerformance'],['知识与效果','MindPondKnowledge'],
+  const panes=[['生产表现','MindPondPerformance'],['记忆复盘','MindPondKnowledge'],['知识与效果','MindPondKnowledge'],
     ['对照实验','MindPondExperiments'],['岗位与迁移','MindPondMembership']];
   const content=document.getElementById('insightContent'),nav=document.getElementById('insightPanes');
   const refresh=document.getElementById('refreshInsights');
@@ -10,15 +10,16 @@ window.MindPondInsights=(()=>{
   function mount(api,context){
     if(mounted)return;
     mounted=true;
-    async function show(index){
+    async function show(index,task){
       selected=index;
       // Performance and knowledge each refresh their current filters in place.
-      refresh.hidden=index<2;
+      refresh.hidden=index<3;
       [...nav.children].forEach((button,i)=>button.setAttribute('aria-pressed',String(i===index)));
       const pane=document.createElement('div');
       pane.dataset.insight=panes[index][1];
       content.replaceChildren(pane);
-      try{await window[panes[index][1]].mount(pane,api,context);}
+      try{await window[panes[index][1]].mount(pane,api,{...context,
+        activity:index===1,task,openActivity:filter=>show(1,filter)});}
       catch(error){pane.textContent=error.message;if(pane.isConnected)refresh.hidden=false;}
     }
     panes.forEach(([title],i)=>{

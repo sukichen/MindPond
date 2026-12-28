@@ -431,7 +431,7 @@ export class GraphRetrieval {
     return status?.status === 'active' || status?.status === 'paused';
   }
 
-  private matchesMembershipScope(membership: Pick<MemoryMembership,'active'|'spaceId'|'memoryType'>, query: MemoryQuery): boolean {
+  matchesMembershipScope(membership: Pick<MemoryMembership,'active'|'spaceId'|'memoryType'>, query: MemoryQuery): boolean {
     if (!membership.active) return false;
     if (query.spaceId) {
       const spaces = Array.isArray(query.spaceId) ? query.spaceId : [query.spaceId];

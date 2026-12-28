@@ -1,3 +1,5 @@
+import {supplementSchema} from './episodes/model.js';
+import type {Grants} from './episodes/ledger.js';
 import {sourceLocator} from './conversation-memory.js';
 import {relativeRelations} from './evidence-context.js';
 import { z } from 'zod';
@@ -7,6 +9,8 @@ import { MindPondError } from './errors.js';
 
 const id=z.string().trim().min(1).max(160);
 export const expandShape={
+  supplement:supplementSchema.optional().describe('First recallId reuses situation. Use episode for links, source for detail, next for more, auto if unsure.'),
+  maxGroups:z.number().int().min(1).max(8).optional().describe('Supplement groups sharing one budget. Default 1.'),
   nodeId:id.optional().describe('Read one complete record. With contextBudgetBytes, returns a budgeted one-item batch.'),
   items:z.array(z.object({
     id,ref:id.optional(),query:z.string().trim().min(1).max(500).optional(),
@@ -21,6 +25,11 @@ type Input=z.infer<typeof expandSchema>;
 type Item=NonNullable<Input['items']>[number];
 
 export function normalizeExpansion(a:Input):Input{
+  if(a.supplement){
+    if(!a.recallId||a.nodeId||a.items)throw new MindPondError('invalid_input','A supplement requires recallId without nodeId or items.');
+    return a;
+  }
+  if(a.maxGroups!==undefined)throw new MindPondError('invalid_input','maxGroups requires supplement.');
   if(a.nodeId ? a.items||a.recallId : !a.items)
     throw new MindPondError('invalid_input','Use nodeId for one full record, or items with an optional recallId. Both accept contextBudgetBytes.');
   if(a.nodeId&&a.contextBudgetBytes!==undefined)
@@ -92,7 +101,8 @@ function passages(body:string,item:Item,prior:string[],location?:Location){
 
 // Deduplication is local to this request and its explicit receipt. It must
 // never hide evidence merely because a different chat read the same record.
-export async function expandBatch(graph:GraphMemory,input:Input,context:DomainReadContext|undefined){
+export async function expandBatch(graph:GraphMemory,input:Input,context:DomainReadContext|undefined,
+  tracking?:{grants:Grants;hostId?:string;guard?:()=>Promise<void>}){
   const items=normalizeExpansion(input).items;
   if(!items)throw new MindPondError('invalid_input','Batch expansion requires items.');
   const nodes=new Map<string,MemoryNode>();
@@ -151,5 +161,7 @@ export async function expandBatch(graph:GraphMemory,input:Input,context:DomainRe
     if(mode==='full')complete.add(id);
     if(quotes.length)seen.set(id,[...(seen.get(id)??[]),...quotes]);
   }
-  return {results,omitted,contextBudget:{used:size(results),limit,unit:'utf8_bytes',appliesTo:'JSON.stringify({results})'}};
+  const opened=results.filter((r):r is {id:string;updatedAt:number;representation:string}=>'representation' in r);
+  const recallId=await graph.trackExpansion(opened,tracking?.grants??context??{},tracking?.hostId,input.recallId,tracking?.guard);
+  return {...(recallId?{recallId}:{}),results,omitted,contextBudget:{used:size(results),limit,unit:'utf8_bytes',appliesTo:'JSON.stringify({results})'}};
 }

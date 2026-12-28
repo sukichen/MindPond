@@ -33,7 +33,14 @@ try{
  const schema=await call('memory_action',{tool:'memory_save',describe:true});assert(!schema.inputSchema.properties.domain&&!schema.inputSchema.properties.roleId);
  assert(schema.inputSchema.properties.related&&schema.inputSchema.properties.anchors,'Native schema preserves scored graph saving');
  const capabilities=await call('memory_capabilities');assert(capabilities.actions.some((a:any)=>a.name==='memory_finish'));
+ assert.deepEqual([...capabilities.directTools].sort(),Object.keys(plugin.tool).sort(),'Native discovery matches callable tools');
+ assert(capabilities.actions.some((a:any)=>a.name==='memory_save'));
+ assert((await call('memory_capabilities',{detail:true})).actions.find((a:any)=>a.name==='memory_save').description);
  const advanced=await call('memory_action',{tool:'memory_edit_history',describe:true});assert(advanced.inputSchema.properties.nodeId);
+ for(const t of [plugin.tool.memory_brief,plugin.tool.memory_search]){
+   assert(t.description.includes('what to find'));
+   assert(t.args.situation.description?.includes('purpose'));
+ }
  for(const field of ['queries','maxDepth','useAnchors','retrievalProfile','sourceContext','diagnostics'])assert(field in plugin.tool.memory_search.args,'Native direct search omitted '+field);
  const saved=await call('memory_action',{tool:'memory_save',arguments:{content:'Native A role knowledge',idempotencyKey:'save'}});
  assert.equal(saved.owner.id,roles[0].roleId);assert.equal((await graph.getNodeById(saved.id))!.domain.id,'agent:'+roles[0].roleId);

@@ -152,7 +152,166 @@ try {
     const choice=status.choices.find(c=>c.roleId===a.roleId);
     assert(choice);
     const curatorGrant={binding:choice.binding,epoch:choice.epoch};
+    {
+      // A single human preview should not require a full library grant.
+      const manage=(input:unknown):Promise<any>=>graph.manageUsage(input,admin);
+      const recipient=status.choices.find(c=>c.roleId===b.roleId)!;
+      const forB={binding:recipient.binding,epoch:recipient.epoch};
+      const {recallId}=(await call(memory,'memory_search',{query:'Using relay42',maxDepth:0},'chat-b')).data;
+      const previous=(await call(memory,'memory_search',{query:'Unrelated goal in the same chat'},'chat-b')).data.recallId;
+      const nextRead=(await call(memory,'memory_search',{query:'Check the queue again'},'chat-b')).data.recallId;
+      const bounded={action:'reviewPreview',recallId:nextRead,target:curatorGrant};
+      const onlyCurrent=await manage(bounded);
+      assert(onlyCurrent.priorOptions.some((e:any)=>e.recallId===previous&&!e.chosen&&e.relation==='unknown'));
+      assert(!JSON.stringify(onlyCurrent.packet).includes('Unrelated goal'));
+      await assert.rejects(manage({...bounded,target:{...curatorGrant,earlier:[nextRead]}}),{code:'stale_version'});
+      await assert.rejects(manage({...bounded,recallId,target:{...curatorGrant,earlier:[previous]}}),{code:'stale_version'});
+      await assert.rejects(manage({...bounded,target:{...curatorGrant,earlier:[previous,previous]}}),{code:'stale_version'});
+      const withPrior=await manage({...bounded,target:{...curatorGrant,earlier:[previous]}});
+      const choose={action:'shareReview',confirmed:true,recallId:nextRead,fingerprint:withPrior.fingerprint,
+        target:{...curatorGrant,expires:withPrior.expires,earlier:[previous]}};
+      await assert.rejects(manage({...choose,target:{...choose.target,earlier:[]}}),{code:'stale_version'});
+      const delivered=await manage(choose);
+      const received=(await curate({action:'feedback',reviewId:delivered.reviewId})).data.packet;
+      assert.deepEqual(received,JSON.parse(JSON.stringify(withPrior.packet)));
+      assert.equal(received.earlier.length,1);
+      assert.equal(received.earlier[0].query,'Unrelated goal in the same chat');
+      assert.equal(received.earlier[0].relation,'unknown');
+      assert(!JSON.stringify(received).includes(previous));
+      // Reopen a pre-selection development database. An old assignment
+      // cannot establish which earlier lookups its owner actually approved.
+      const db=(graph as any).db as import('sqlite').Database;
+      await db.exec('ALTER TABLE memory_usage_review_targets DROP COLUMN prior_ids');
+      await graph.curation.init();
+      const migrated=await db.get('SELECT invalidated,prior_ids FROM memory_usage_reviews u JOIN memory_usage_review_targets t ON t.review_id=u.id WHERE u.id=?',[delivered.reviewId]);
+      assert.deepEqual(migrated,{invalidated:1,prior_ids:'[]'});
+      assert.equal((await manage({action:'reviewStatus',recallId:nextRead})).review.status,'stale');
+      assert((await curate({action:'feedback',reviewId:delivered.reviewId})).r.isError);
+      await manage({action:'withdrawReview',recallId:nextRead,reviewId:delivered.reviewId});
+      console.log('PASS upgrading old feedback assignments requires a fresh selection and confirmation');
+      const ask={action:'reviewPreview',recallId,target:curatorGrant};
+      const preview=await manage(ask);
+      assert(preview.limited && preview.chat==='chat-a');
+      assert((await curate({action:'feedback'})).r.isError);
+      assert((await curate({action:'list'})).r.isError);
+      const share={action:'shareReview',recallId,fingerprint:preview.fingerprint,confirmed:true,
+        target:{...curatorGrant,expires:preview.expires}};
+      await assert.rejects(manage({...share,target:{...forB,expires:preview.expires}}),{code:'stale_version'});
+      await assert.rejects(manage({...share,target:{...curatorGrant,expires:preview.expires+1}}),{code:'stale_version'});
+      await assert.rejects(manage({...share,includeScenes:true}),{code:'stale_version'});
+      const {reviewId}=await manage(share);
+      await graph.curation.init();
+      assert.deepEqual(await manage(share),{reviewId});
+      assert.equal((await graph.curation.status()).selected,null);
+      const detail=(await manage({action:'detail',itemId:recallId})).review;
+      assert(detail.limited&&detail.status==='pending'&&detail.chat==='chat-a');
+      const readReviewStatus=()=>manage({action:'reviewStatus',recallId});
+      assert.deepEqual(await readReviewStatus(),{review:detail});
+      await assert.rejects(manage({action:'reviewStatus',recallId,includeScenes:true}),{code:'invalid_input'});
+      assert.match((await call(memory,'memory_identity',{},'chat-a')).data.feedbackReview,/memory_curator/);
+      assert.equal((await call(memory,'memory_identity',{},'chat-b')).data.feedbackReview,undefined);
+      assert((await curate({action:'feedback',reviewId},'chat-b')).r.isError);
+      assert((await curate({action:'field_next'})).r.isError);
+      assert((await curate({action:'read',nodeId:otherRole.data.id})).r.isError);
+      assert((await curate({action:'list'})).r.isError);
+      assert.deepEqual((await curate({action:'feedback'})).data.packet,JSON.parse(JSON.stringify(preview.packet)));
+      await manage({action:'withdrawReview',recallId,reviewId});
+      assert.deepEqual(await readReviewStatus(),{review:null});
+      assert((await curate({action:'feedback',reviewId})).r.isError);
+      await assert.rejects(manage(share),{code:'stale_version'});
+      const next=await manage(ask);
+      const pending=await manage({...share,target:{...curatorGrant,expires:next.expires},fingerprint:next.fingerprint});
+      const advice={action:'feedback_review',reviewId:pending.reviewId,verdict:'uncertain',reason:'Check the deployment first.'};
+      assert((await curate(advice,'chat-b')).r.isError);
+      offset=3600001;
+      try{
+        assert((await curate(advice)).r.isError);
+        assert((await curate({action:'feedback'})).r.isError);
+        assert.equal((await manage({action:'detail',itemId:recallId})).review.status,'stale');
+        assert.equal((await manage({action:'list',filter:'curator'})).rows[0].curator,'stale');
+        assert.deepEqual(await readReviewStatus(),{review:{reviewId:pending.reviewId,status:'stale'}});
+        await manage({action:'withdrawReview',reviewId:pending.reviewId,recallId});
+      }finally{offset=0;}
+      const fresh=await manage(ask);
+      const approved=await manage({...share,target:{...curatorGrant,expires:fresh.expires},fingerprint:fresh.fingerprint});
+      const submit={...advice,reviewId:approved.reviewId};
+      assert((await curate(submit)).data.submitted);
+      assert((await curate(submit)).data.submitted);
+      assert((await curate({action:'feedback',reviewId:approved.reviewId})).r.isError);
+      assert.deepEqual(await readReviewStatus(),{review:(await manage({action:'detail',itemId:recallId})).review});
+      assert.equal((await readReviewStatus()).review.reason,submit.reason);
+      assert.equal((await manage({action:'detail',itemId:recallId})).state,'new');
+      {
+        const sibling=await call(memory,'memory_save',{content:'Using relay42 requires a cool spare before swapping',idempotencyKey:'checked-choice'},'chat-b');
+        const search=(await call(memory,'memory_search',{query:'Using relay42',maxDepth:0,view:'full',
+          situation:[{key:'rack',value:'warm backup'}]},'chat-b')).data;
+        const receipt=search.recallId;
+        const logged=await call(memory,'memory_use_report',{reportId:'same-call-evidence',recallId:receipt,
+          task:'Inspect a spare',outcome:'completed',observations:[
+            {memoryId:otherRole.data.id,disposition:'used',reason:'Verified spare type',context:'Before the swap'},
+            {memoryId:sibling.data.id,disposition:'rejected',reason:'No cool unit available'}
+          ]},'chat-b');
+        assert(!logged.r.isError,JSON.stringify(logged.data));
+        const target={...curatorGrant,earlier:[]};
+        const material=await manage({action:'reviewPreview',recallId:receipt,target,conditionsOnly:true});
+        assert(!('checked' in material));
+        assert(material.canCheckConditions&&material.packet.conditionsOnly);
+        assert.equal(material.packet.entries.length,2);
+        assert(!JSON.stringify(material.packet).includes('disposition'));
+        assert(!JSON.stringify(material.packet).includes('outcome'));
+        const sendCheck={action:'shareReview',recallId:receipt,confirmed:true,fingerprint:material.fingerprint,
+          target:{...target,expires:material.expires}};
+        await assert.rejects(manage(sendCheck),{code:'stale_version'});
+        await assert.rejects(manage({...sendCheck,conditionsOnly:true,includeDelivery:true}),{code:'invalid_input'});
+        const sent=await manage({...sendCheck,conditionsOnly:true});
+        const poll=()=>manage({action:'reviewStatus',recallId:receipt});
+        const issued=(await curate({action:'feedback',reviewId:sent.reviewId})).data;
+        assert.match(issued.next,/checks/);
+        assert.deepEqual(issued.packet,JSON.parse(JSON.stringify(material.packet)));
+        assert(!('checked' in issued));
+        assert((await curate({...advice,reviewId:sent.reviewId})).r.isError);
+        const row=(d:string)=>issued.packet.entries.find((e:any)=>e.reason===(d==='used'?'Verified spare type':'No cool unit available'));
+        const used={position:row('used').position,fit:'applies',via:'context'};
+        const excluded={position:row('rejected').position,fit:'excluded',condition:'cool spare',via:'situation',fact:'warm backup'};
+        const correct={action:'feedback_review',reviewId:sent.reviewId,checks:[used,excluded]};
+        for(const wrong of [{...correct,verdict:'helpful'},{...correct,reason:'Looks fine'},
+          {...correct,action:'feedback'},{...correct,checks:[used]},{...correct,checks:[used,used]},
+          {...correct,checks:[used,{...excluded,condition:'needs validation'}]},
+          {...correct,checks:[used,{...excluded,via:'reason',fact:'Verified spare type'}]},
+          {...correct,checks:[used,{...excluded,via:'context'}]},
+          {...correct,checks:[used,{...excluded,disposition:'used'}]}])assert((await curate(wrong)).r.isError);
+        assert((await curate(correct,'chat-b')).r.isError);
+        assert.equal((await poll()).review.status,'pending');
+        assert((await curate(correct)).data.submitted);
+        assert((await curate({...correct,checks:[excluded,used]})).data.submitted);
+        assert((await curate({...correct,checks:[{...used,fit:'excluded'},excluded]})).r.isError);
+        assert((await curate({...advice,reviewId:sent.reviewId})).r.isError);
+        const after=await manage({action:'detail',itemId:receipt});
+        assert.deepEqual((await poll()).review,after.review);
+        assert.equal(after.review.checks.find((e:any)=>e.position===excluded.position).key,'rack');
+        assert(after.review.checks.find((e:any)=>e.position===used.position).whole);
+        assert(after.review.checks.every((e:any)=>e.alignment==='consistent'));
+        assert.equal(after.state,'new');assert.equal(after.events.length,0);
+        const storage=await db.get('SELECT * FROM memory_usage_review_checks WHERE review_id=?',[sent.reviewId]);
+        assert(storage&&!/cool spare|warm backup|Before the swap|validation/.test(JSON.stringify(storage)));
+        const original=search.results.find((e:any)=>e.id===sibling.data.id);
+        const edit=await call(memory,'memory_update',{nodeId:original.id,expectedUpdatedAt:original.updatedAt,
+          reason:'Superseded requirements',content:'Check the revised switch procedure.'},'chat-b');
+        assert(!edit.r.isError,JSON.stringify(edit.data));
+        assert((await poll()).review.checksUnavailable);
+        assert(!(await poll()).review.checks);
+        console.log('PASS MCP checked advice requires exact consent, original and observation, is idempotent, remains advisory and withholds stale citations');
+      }
+      // Changing the library grant cannot inherit or revive this assignment.
+      const different=(await call(memory,'memory_search',{query:'Using relay42 again'},'chat-a')).data.recallId;
+      const shown=await manage({...ask,recallId:different,target:forB});
+      const old=await manage({...share,recallId:different,target:{...forB,expires:shown.expires},fingerprint:shown.fingerprint});
+      assert.equal((await curate({action:'feedback'},'chat-b')).data.reviewId,old.reviewId);
+      console.log('PASS one-receipt review: native chat isolation, no library grant, pinned target and deadline, expiry, withdrawal and advisory retry');
+    }
     const granted=await graph.curation.configure(status.revision,curatorGrant);
+    assert((await curate({action:'feedback'},'chat-b')).r.isError);
+    assert.equal((await curate({action:'feedback'})).data.done,true);
     {
       const manage=(input:unknown):Promise<any>=>graph.manageUsage(input,admin);
       const prev=(await call(memory,'memory_brief',{task:'Relay42 deploy preconditions'},'chat-b')).data;
@@ -231,7 +390,9 @@ try {
     assert(job);
     const queued=await graph.curation.assign(granted.revision,job.id);
     const skill=await fs.readFile(new URL('../docs/skills/mindpond-memory/SKILL.md',import.meta.url),'utf8');
-    const start=JSON.parse([...skill.matchAll(/```json\n([\s\S]*?)\n```/gu)].at(-1)![1]);
+    const start=[...skill.matchAll(/```json\n([\s\S]*?)\n```/gu)].map(m=>JSON.parse(m[1]))
+      .find(a=>a.tool==='memory_curator'&&a.arguments?.action==='next');
+    assert(start,'publish the curator next-job example');
     const fetched=await call(memory,'memory_action',start,'chat-a');
     assert.equal(fetched.data.jobId,job.id,JSON.stringify(fetched.data));
     assert.match(fetched.data.prompt,/memory_curator/);

@@ -103,7 +103,8 @@ import { memorySavePolicyPayload } from './core/save-policy.js';
 import { organizationPolicyPayload, organizationTask } from './core/organization-policy.js';
 import { httpStatus, MindPondError, toStructuredError, httpError } from './core/errors.js';
 import type { DomainReadContext, MemoryDomainRef } from './core/domain.js';
-import { narrowTrustedContext, narrowTrustedSaveContext, narrowTrustedDomains, narrowTrustedDomain, narrowTrustedSession, verifyContextToken, type TrustedCallContext } from './core/trust.js';
+import {trustedOrigin,withRecallOrigin} from './core/usage-context.js';
+import { narrowTrustedContext, narrowTrustedSaveContext, narrowTrustedDomains, narrowTrustedDomain, narrowTrustedSession, verifyRequestToken, type TrustedCallContext } from './core/trust.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Keep an existing legacy DB, otherwise use the user data directory.
@@ -209,8 +210,9 @@ app.use('/api', (req, res, next) => {
     // Without signed agent contexts these REST routes belong to the human
     // manager. A service key alone cannot bypass a configured management key.
     if (OPERATOR_KEY && !requireOperator(req,res)) return;
-    return next();
+    return withRecallOrigin({fence:'http-local'},next);
   }
+  let correlation:Partial<TrustedCallContext>|undefined;
   const header = req.header('x-mindpond-context');
   if (!header) {
     if(process.env.MEMORY_ALLOW_ANONYMOUS!=='1' && !keyMatches(req.header('x-operator-key'),OPERATOR_KEY)) {
@@ -219,14 +221,16 @@ app.use('/api', (req, res, next) => {
     req.trusted = { ...ANONYMOUS_CONTEXT };
   } else {
     try {
-      req.trusted = verifyContextToken(header, CONTEXT_SECRET);
+      const verified=verifyRequestToken(header,CONTEXT_SECRET);
+      req.trusted=verified.context;
+      correlation=verified.correlation;
     } catch (err) {
       failErr(res, err, 403);
       return;
     }
   }
   if (keyMatches(req.header('x-operator-key'), OPERATOR_KEY)) req.trusted.operator = true;
-  next();
+  withRecallOrigin(trustedOrigin('http',{...req.trusted,...correlation}),next);
 });
 
 // Check persisted ownership for both shared operations and REST aliases.
@@ -383,6 +387,12 @@ app.get('/api/memory/actionstream', async (req, res) => {
   await poll();
 });
 
+// Recheck signed read permission at delivery, after any slow ranking work.
+function authorizeRecall(req:express.Request){
+  return async()=>{
+    if(req.trusted&&req.trusted.expiresAt<=Date.now())throw new MindPondError('scope_denied','The trusted context expired.');
+  };
+}
 app.post('/api/memory/search', async (req, res) => {
   try {
     const { query, asOf, preferTime, cursor, retrievalProfile, vectorAlgorithm, reranker, queries, candidateLimit, limit, sessionId, domains, dimension, layer, spaceId, memoryType, minScore, maxDepth, includeL0, includeEvents, useAnchors, sourceContext, runId, hostId, contextBudgetBytes } = req.body ?? {};
@@ -398,6 +408,7 @@ app.post('/api/memory/search', async (req, res) => {
     const ownerContext=await humanOwnerFilter(req,req.body);
     const recall = await graphMemory.recallPresented({
       query, asOf, preferTime, cursor, retrievalProfile, vectorAlgorithm, reranker,
+      situation:req.body.situation,episodes:req.body.episodes===false?false:undefined,
       ...(!CONTEXT_SECRET||req.trusted?.operator?{operatorAll:!ownerContext}:{}),
       limit: typeof limit === 'number' ? limit : 10,
       sessionId: readCtx.sessionId,
@@ -409,7 +420,7 @@ app.post('/api/memory/search', async (req, res) => {
       minScore,
       maxDepth,
       candidateLimit, queries, includeL0, includeEvents, useAnchors, sourceContext, runId, hostId, contextBudgetBytes,
-    }, async result=>({...recallEntry(result),...await graphMemory.memoryOwners.present(result.node)}),undefined,undefined,
+    }, async result=>({...recallEntry(result),...await graphMemory.memoryOwners.present(result.node)}),authorizeRecall(req),undefined,
       req.body.workbench===true&&(!CONTEXT_SECRET||req.trusted?.operator)?'workbench':'search');
     ok(res, recall);
   } catch (err) {
@@ -422,6 +433,25 @@ app.post('/api/memory/knowledge-review', async (req,res)=>{
   if(!requireMemoryManager(req,res))return;
   try {ok(res,await graphMemory.knowledgeReview.manage(req.body,humanOperator));}
   catch(err){failErr(res,err);}
+});
+
+app.post('/api/memory/episodes', async (req,res)=>{
+  if(!requireMemoryManager(req,res))return;
+  try {ok(res,await graphMemory.manageEpisodes(req.body,req.trusted??humanOperator));}
+  catch(err){failErr(res,err);}
+});
+
+// Standalone HTTP host. Never widen a trusted caller to the scope in an
+// earlier receipt. The workbench may follow only its own operator searches.
+app.post('/api/memory/supplement', async (req,res)=>{
+  try {
+    const {recallId,supplement,contextBudgetBytes,maxGroups,sessionId,domains}=req.body??{};
+    if(typeof recallId!=='string'||!recallId||recallId.length>160)return fail(res,400,'recallId required');
+    if(domains!==undefined&&!Array.isArray(domains))return fail(res,400,'domains must be an array');
+    if(domains?.length===0)throw new MindPondError('scope_denied','The requested read scope is empty.');
+    const scope=callerContext(req,{sessionId,domains})??{sessionId,domains,operatorAll:!domains&&!sessionId&&(!CONTEXT_SECRET||!!req.trusted?.operator)};
+    ok(res,await graphMemory.expandRecall({recallId,supplement,contextBudgetBytes,maxGroups},scope,authorizeRecall(req)));
+  }catch(err){failErr(res,err);}
 });
 
 app.post('/api/memory/usage', async (req,res)=>{

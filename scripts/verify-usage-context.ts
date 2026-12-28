@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
+import {offerReview} from '../src/core/usage-review.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
 import {createOwnerMemoryServer} from '../src/role-memory-service.js';
 import {toolJson} from './helpers/tool-json.js';
@@ -45,6 +46,19 @@ try{
   const history=await session(empty.recallId);
   assert.deepEqual(history.timeline.map((x:any)=>x.recallId),[first.recallId]);
   assert.deepEqual(history.scenes,[],'a native chat never opens a same-named logical session');
+  // A common title and a common chat must never override recorded identity.
+  const setFocus=(r:any,uid?:string,runId?:string)=>db.run(`UPDATE memory_usage_context SET focus=?
+    WHERE seq=(SELECT seq FROM memory_usage_items WHERE recall_id=?)`,
+    [uid?JSON.stringify({uid,runId,title:'Repeated title'}):null,r.recallId]);
+  await setFocus(empty,'task-a','run-a');
+  for(const [uid,run,relation] of [['task-a','run-a','same_run'],['task-a','run-b','other_run'],
+    ['task-b','run-a','other_task'],['task-a',undefined,'unknown'],[undefined,undefined,'unknown']]){
+    await setFocus(first,uid,run);
+    assert.equal((await session(empty.recallId)).timeline[0].relation,relation);
+  }
+  await setFocus(first,'task-a');await setFocus(empty,'task-a');
+  assert.equal((await session(empty.recallId)).timeline[0].relation,'same_task');
+  await setFocus(first);await setFocus(empty);
   assert.equal((await session(second.recallId)).timeline.length,0);
   assert.equal((await search('routing evidence')).rows.length,2);
   assert.equal((await search('query')).rows.length,0,'field names do not match input searches');
@@ -58,7 +72,8 @@ try{
   const body='Only version 3 has a supported release marker. '+('Detailed evidence. '.repeat(90));
   const m=await graph.saveMemory(body,{dimensions:['fact'],memberships:[placement],
     anchors:[{...placement,text:query,basis:'Only version 3',summary}]});
-  const brief=await graph.taskBrief(goal,{query,queries:['alternate-context-term'],sessionId,runId:'local-run-72',hostId:'host-a',...placement});
+  const situation=[{key:'constraint',value:'preserve rollback archive'}];
+  const brief=await graph.taskBrief(goal,{query,situation,queries:['alternate-context-term'],sessionId,runId:'local-run-72',hostId:'host-a',...placement});
   assert.equal(brief.results[0].representation,'summary');
   await graph.saveMessage(sessionId,'Later information unavailable when searching.','assistant','msg-after');
   const earlier=await session(brief.recallId);
@@ -70,6 +85,12 @@ try{
   assert.equal(d.context.hostId,'host-a');assert.equal(d.context.runId,'local-run-72');
   assert.equal(d.context.input.task,goal);assert.equal(d.context.input.query,query);
   assert.equal(d.context.sessionSource,'session');
+  assert.deepEqual(d.context.input.situation,situation);
+  const episode=()=>graph.manageEpisodes({action:'receipt',recallId:brief.recallId},manager);
+  assert.deepEqual((await episode()).situation,situation);
+  const scene=(await search('rollback archive')).rows;
+  assert.equal(scene.length,1);assert.equal(scene[0].recallId,brief.recallId);
+  assert.deepEqual(scene[0].situation,situation);
   assert.equal(d.entries[0].preview,summary);
   assert(!JSON.stringify(d).includes('Detailed evidence.'));
   assert.equal((await search('alternate-context-term')).rows[0].recallId,brief.recallId);
@@ -80,12 +101,17 @@ try{
     recallId:withReport.recallId,observations:[{memoryId:m.id,disposition:'rejected' as const,
       reason:'Applies to another version',issue:'outdated' as const,context:'Version 4 was deployed.'}]};
   await graph.reportMemoryUse(feedback);
+  const declined=await manage({action:'list',filter:'declined'});
+  assert.equal(declined.rows.length,1);
+  assert.equal(declined.rows[0].example.disposition,'rejected');
+  assert.equal(declined.rows[0].example.reason,feedback.observations[0].reason);
   await db.run('DELETE FROM memory_usage_context WHERE seq=(SELECT seq FROM memory_usage_items WHERE id=?)',[withReport.recallId]);
   await db.run(`UPDATE memory_recalls SET result_ids=json_remove(result_ids,
     '$[0].representation','$[0].summaryHash','$[0].shown') WHERE id=?`,[withReport.recallId]);
   const old=await detail(withReport.recallId);
   assert.equal(old.entries[0].representation,'unknown');
   assert.equal(old.entries[0].preview,undefined,'a historical summary cannot be replaced by an original');
+  assert.equal((await manage({action:'list',filter:'declined'})).rows[0].example,undefined);
   assert.equal(old.context.input,null);assert.equal(old.context.tasks[0].task,feedback.task);
   assert.equal(old.entries[0].reason,feedback.observations[0].reason);
   assert.equal(old.entries[0].context,feedback.observations[0].context);
@@ -144,11 +170,37 @@ try{
   await graph.setSessionState(sessionId,'closed');
   await assert.rejects(session(brief.recallId),{code:'not_found'});
   assert.equal((await detail(brief.recallId)).context.input,null);
+  assert.equal((await search('rollback archive')).rows.length,0,'closed situations cannot match even by exact value');
+  // The separate episode panel must enforce the same visibility as the
+  // primary context. A temporary close must not destroy the receipt.
+  assert.deepEqual(await episode(),{points:[],paths:[]},'closed session context must stay hidden in episode evidence');
+  await graph.setSessionState(sessionId,'active');
+  assert.deepEqual((await episode()).situation,situation);
+  await graph.setSessionState(sessionId,'closed');
   await graph.purgeClosedSession(sessionId);
+  assert.deepEqual(await episode(),{points:[],paths:[]});
   assert.equal((await db.get('SELECT COUNT(*) n FROM memory_usage_context WHERE session_domain=?',[sessionId])).n,0);
   assert.equal((await session(first.recallId)).timeline[0].recallId,empty.recallId);
   const overview=JSON.stringify((await manage({action:'overview'})).report);
-  for(const word of [goal,query,sessionId,token,feedback.task,'routing evidence','local-run-72'])assert(!overview.includes(word));
+  for(const word of [goal,query,sessionId,token,feedback.task,'routing evidence','local-run-72','rollback archive','Version 4 was deployed'])assert(!overview.includes(word));
+  // A useful exception may occur well after the first page of a compact
+  // human review packet. Preserve both decisions and their exact positions.
+  for(let n=0;n<17;n++)await graph.saveMemory('migration checklist step '+n+' audit data '+(n*17+1));
+  const set=await graph.recall({query:'migration checklist',limit:16,view:'full',situation});
+  assert.equal(set.results.length,16);
+  const recallId=set.recallId,last=set.results.length;
+  await graph.reportMemoryUse({recallId,reportId:'late decisions',task:'Verify migration',outcome:'partial',
+    observations:[{memoryId:set.results[last-2].node.id,disposition:'used',reason:'Checked final report'},
+      {memoryId:set.results[last-1].node.id,disposition:'rejected',reason:'Target is offline'}]});
+  const preview=await offerReview(db,{revision:1,expires:Date.now()+1000,
+    selected:{name:'Reviewer',roleId:'fixture',host:'test',chat:'isolated'}},{recallId,includeScenes:false});
+  assert('packet' in preview&&preview.packet);
+  assert.equal(preview.packet.entries.length,12);
+  assert.equal(preview.packet.returned,last);
+  assert.deepEqual(preview.packet.entries.slice(-2).map(e=>[e.position,e.disposition]),[[last-1,'used'],[last,'rejected']]);
+  assert.deepEqual(preview.packet.input.situation,situation);
+  assert(!JSON.stringify(preview.packet).includes(set.results[last-1].node.id));
+  assert(!JSON.stringify(preview.packet).includes('reviewSpace'));
   const node=await graph.getNodeById(m.id,{trackAccess:false});
   await graph.editMemory(m.id,{expectedUpdatedAt:node!.updatedAt,anchors:[],content:'A changed release note.',reason:'Version changed.'});
   const changed=(await detail(withReport.recallId)).entries[0];

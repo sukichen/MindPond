@@ -54,8 +54,9 @@ export const classificationRank=`ROW_NUMBER() OVER (PARTITION BY m.memory_id ORD
   COALESCE(m.last_reviewed_at,0), (m.space_id='memory'), m.updated_at, m.id)`;
 
 // Prevent a second reviewer from editing a different placement of a leased body.
-export const availableForOrganization=`NOT EXISTS (
+export const availableBody=(alias:'m'|'b')=>`NOT EXISTS (
   SELECT 1 FROM memory_memberships peer
   JOIN organization_job_members jm ON jm.membership_id=peer.id
   JOIN organization_jobs j ON j.id=jm.job_id
-  WHERE peer.memory_id=m.memory_id AND j.status='leased' AND j.cancelled_at IS NULL AND j.lease_expires_at>=?)`;
+  WHERE peer.memory_id=${alias}.memory_id AND j.status='leased' AND j.cancelled_at IS NULL AND j.lease_expires_at>=?)`;
+export const availableForOrganization=availableBody('m');

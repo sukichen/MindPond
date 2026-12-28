@@ -1,4 +1,5 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
+import type {TrustedCallContext} from './trust.js';
 import type {Database} from 'sqlite';
 import {resolveReadDomains} from './domain.js';
 import type {MemoryQuery} from './graph-types.js';
@@ -7,6 +8,7 @@ import {digest} from './growth.js';
 type Origin={
   chat?:{source:'opencode'|'codex';id:string};
   fence:string;
+  subject?:string;
   binding?:{roleId:string;bindingId:string;bindingEpoch:number;officeIds:string[]};
 };
 export type RecallIntent={task?:string;guidedTaskId?:string};
@@ -15,6 +17,27 @@ export type RecallIntent={task?:string;guidedTaskId?:string};
 // access domains, usage scope or pagination. Multiplexed calls stay isolated.
 const origin=new AsyncLocalStorage<Origin>();
 export function withRecallOrigin<T>(value:Origin,run:()=>T){return origin.run(value,run);}
+
+// A role can learn from earlier tasks, but cannot borrow a different
+// principal's decisions just because both can read the same documents.
+export function recallSubject(){
+  const v=origin.getStore();
+  return digest(v?[v.subject??v.fence]:['embedded']);
+}
+
+export function trustedOrigin(transport:'http'|'host',t:TrustedCallContext):Origin{
+  const actor=[transport,t.principal,t.agentId,t.roleId,!!t.operator];
+  return {subject:JSON.stringify(actor),
+    fence:JSON.stringify([...actor,t.credentialId,t.connectionId,t.runtimeId,t.nativeChatId,t.sessionId,
+      t.roleBindingId,t.roleBindingEpoch,t.workSessionId,t.assignmentId,t.bindingRevision])};
+}
+
+// An opaque transport binding for following a recall. Never trust a chat
+// label supplied as a tool argument, and never use it as a domain grant.
+export function recallFence(){
+  const v=origin.getStore();
+  return digest(v?[v.fence,v.chat??null,v.binding??null]:['embedded']);
+}
 
 export const usageContextSchema=`
   CREATE TABLE IF NOT EXISTS memory_usage_context(
@@ -31,7 +54,7 @@ export const usageContextSchema=`
 export function localText(value:unknown,max=2000){
   if(typeof value!=='string'||!value.trim())return undefined;
   const s=value.trim();
-  if(/-----BEGIN [A-Z ]*PRIVATE KEY-----|\bbearer\s+\S{8,}|\b(?:sk-[\w-]{16,}|gh[pousr]_[\w]{16,}|github_pat_\w{16,}|AKIA[A-Z0-9]{16})|(?:password|passwd|secret|api[_-]?key|token|authorization|cookie|密码|密钥)["']?\s*[:=：]\s*\S|:\/\/[^\s/:@]+:[^\s/@]+@/i.test(s))
+  if(/-----BEGIN [A-Z ]*PRIVATE KEY-----|\bbearer\s+\S{8,}|\b(?:ark-[\w-]{16,}|sk-[\w-]{16,}|gh[pousr]_[\w]{16,}|github_pat_\w{16,}|AKIA[A-Z0-9]{16})|(?:password|passwd|secret|api[_-]?key|token|authorization|cookie|密码|密钥)["']?\s*[:=：]\s*\S|:\/\/[^\s/:@]+:[^\s/@]+@/i.test(s))
     return '〔已隐藏疑似凭据〕';
   if(s.length<=max)return s;
   return s.slice(0,max).replace(/[\uD800-\uDBFF]$/,'')+'…〔节选〕';

@@ -24,6 +24,8 @@ export async function initUseIndex(db:Database){
   await db.exec(`
     -- Reports belong to an active run, before its delivery exists. Pin the
     -- next version now so a later rework cannot borrow the earlier evidence.
+    CREATE INDEX IF NOT EXISTS knowledge_native_receipt ON knowledge_events(receipt)
+      WHERE kind='native' AND source='role_report';
     CREATE TABLE IF NOT EXISTS knowledge_run_delivery(
       run_id TEXT PRIMARY KEY REFERENCES task_runs(id) ON DELETE CASCADE,
       version INTEGER NOT NULL CHECK(version>0));

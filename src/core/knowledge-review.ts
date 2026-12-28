@@ -5,6 +5,7 @@ import type {GraphMemory} from './graph-memory.js';
 import type {TrustedCallContext} from './trust.js';
 import {memoryAccess} from './memory-access.js';
 import {MindPondError} from './errors.js';
+import {localText} from './usage-context.js';
 import {digest} from './growth.js';
 import {checkTopic,denied,fieldObservation,fieldPin,invalid,policyFor,stale} from './knowledge-policy.js';
 import {authority,decide,endorse,enqueue,initReview,reviewReceipt,
@@ -21,8 +22,8 @@ const request=z.discriminatedUnion('action',[
   z.object({action:z.literal('list'),space:space.optional(),history:z.boolean().optional(),offset}).strict(),
   z.object({action:z.literal('detail'),id}).strict(),
   z.object({action:z.literal('retain'),space,pin:fieldPin}).strict(),
-  z.object({action:z.literal('reports'),space,pin:fieldPin}).strict(),
-  z.object({action:z.literal('sources'),space,offset}).strict(),
+  z.object({action:z.literal('reports'),space,pin:fieldPin,fromRecall:id.optional()}).strict(),
+  z.object({action:z.literal('sources'),space,offset,first:fieldPin.shape.id.optional()}).strict(),
   z.object({action:z.literal('assign'),space,pins:z.array(fieldPin).min(1).max(6),revision:z.number().int(),
     target:z.object({binding:id,epoch:z.number().int()}).strict().optional()}).strict(),
   z.object({action:z.literal('cancel'),jobId:id}).strict(),
@@ -194,27 +195,37 @@ export class KnowledgeReview{
       if(i.action==='retain'||i.action==='reports'){
         await authority(this.db,this.graph,i.space);
         const {sources:[s]}=await fieldSources(this.db,i.space,0,[i.pin]);
-        if(i.action==='reports')return sampleReports(this.db,i.space,s);
+        if(i.action==='reports'){
+          // An unavailable request can never silently select a different pair.
+          const anchor=i.fromRecall?(await this.db.get('SELECT seq FROM memory_usage_items WHERE recall_id=?',[i.fromRecall]))?.seq??-1:undefined;
+          return sampleReports(this.db,i.space,s,undefined,anchor);
+        }
         if(!s.reviewDue)stale();
         await markPractice(this.db,i.space,s,this.clock());
         return {retained:true};
       }
       if(i.action==='sources'){
         await authority(this.db,this.graph,i.space);
-        return {space:i.space,policy:policyFor(i.space),...await fieldSources(this.db,i.space,i.offset)};
+        return {space:i.space,policy:policyFor(i.space),...await fieldSources(this.db,i.space,i.offset,undefined,i.first)};
       }
       const {revision,selected,expires,choices}=await this.graph.curation.status();
       const jobs=await this.db.all(`SELECT id,space,binding,epoch,created,grant_until expires,reason,
         CASE WHEN state='assigned' AND grant_until<=? THEN 'expired' ELSE state END state
         FROM knowledge_field_jobs ORDER BY created DESC,rowid DESC LIMIT 10`,[this.clock()]);
-      const rows=await this.db.all(`SELECT id,space,op,title,state,author,created,decided,decision FROM knowledge_reviews
+      const rows=await this.db.all(`SELECT id,space,op,title,state,author,created,decided,decision,
+        coalesce(request->>'$.drafts[0].condition',request->>'$.input.reason',request->>'$.input.content',request->>'$.body') summary,
+        request->>'$.drafts[0].limits' limits,json_array_length(request,'$.drafts') drafts,
+        json_array_length(request,'$.pins') sources,request->>'$.kind' kind
+        FROM knowledge_reviews
         WHERE (? IS NULL OR space=?) AND (state='pending')=? ORDER BY coalesce(decided,created) DESC,rowid DESC LIMIT 21 OFFSET ?`,
         [i.space??null,i.space??null,i.history?0:1,i.offset]);
       const counts=await this.db.all("SELECT space,count(*) count FROM knowledge_reviews WHERE state='pending' GROUP BY space");
       const {spaces}=await this.graph.knowledge.run({action:'spaces'},ctx);
       const practices=!i.history&&!i.offset&&(!i.space||i.space.startsWith('role:'))?await practiceInbox(this.db,i.space):[];
       return {spaces:spaces.filter((s:{space:string})=>!s.space.startsWith('shared:')),counts,practices,
-        curator:{revision,selected,expires,choices},jobs,reviews:rows.slice(0,20),nextOffset:rows.length>20?i.offset+20:null};
+        curator:{revision,selected,expires,choices},jobs,reviews:rows.slice(0,20).map(r=>({
+          ...r,summary:localText(r.summary,150),limits:localText(r.limits,120)
+        })),nextOffset:rows.length>20?i.offset+20:null};
     });
   }
 }

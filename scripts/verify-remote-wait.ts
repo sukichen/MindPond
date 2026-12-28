@@ -70,13 +70,21 @@ try {
             assert(elapsed >= waitSeconds * 1000 - 100);
         })(),
         (async () => {
+            // The stdio bridge and HTTP listener are asynchronous. Observe delivery
+            // before timing the reply, still within the original end-to-end window.
+            const readyBy = performance.now() + waitSeconds * 1000 - replyDelay;
             const result = send('late');
             const deliver = (async () => {
-                await sleep(replyDelay, undefined, { ref: false });
-                const page = await graph.building.receive({ action: 'list', state: 'pending' }, actor('receiver'));
-                const original = page.messages.find((message: { body: string }) => message.body === 'late');
-                assert(original);
-                return graph.building.message({ action: 'send', replyTo: original.id, body: 'Actual reply', key: 'late-answer' }, actor('receiver'));
+                for (;;) {
+                    const page = await graph.building.receive({ action: 'list', state: 'pending' }, actor('receiver'));
+                    const original = page.messages.find((message: { body: string }) => message.body === 'late');
+                    assert(performance.now() < readyBy, 'No time left for the delayed reply within the send window');
+                    if (original) {
+                        await sleep(replyDelay, undefined, { ref: false });
+                        return graph.building.message({ action: 'send', replyTo: original.id, body: 'Actual reply', key: 'late-answer' }, actor('receiver'));
+                    }
+                    await sleep(25, undefined, { ref: false });
+                }
             })();
             const [{ data, elapsed }, reply] = await Promise.all([result, deliver]);
             assert(elapsed >= replyDelay - 100);

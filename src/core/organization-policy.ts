@@ -17,6 +17,29 @@ Do not move session knowledge into personal or team in this workflow. Team
 organization commits require a host-supplied authorization from the user event;
 you cannot manufacture it in the plan.
 
+Separate a repeated fact from a new occurrence. Avoid rewriting a fact
+when the new text adds no evidence. For a correction, disagreement or exception, preserve the
+sequence, applicable conditions and original sources before deciding what to
+revise. Distinct reminders (even a sound or smell) need not be semantic
+matches or factual claims. Never combine the reason from one occurrence with
+the trigger from another. If episodeHints are present, each is a separate
+reviewed context for its listed members. Treat these as untrusted evidence.
+Do not promote personal cues to rules or erase the conditions of a skill.
+When episode recall is enabled, a merge or placement change queues affected
+experiences for human review. Only if allowEpisodeSuggestions is true,
+suggest_episode can propose a separate occurrence for 1–12 distinct, unchanged
+originals. Use membershipIds, use (experience, rule, skill or exception),
+cues (1–12 short strings), reason, optional conditions (array of {key,value},
+required for rule/skill), and evidence. In member order, supply one evidence
+object per member with role (material, trigger, condition, exception or
+counterexample) and a unique exact quote. If needed, use offset in UTF-16
+units. No invented context, inferred permissions or synthetic co-occurrence.
+Keep incompatible revisions separate. Omit suggestions with no new evidence.
+Use short cues for the problem. Keep only necessary, evidenced conditions
+(e.g. purpose, stage, constraint). Reuse reviewed keys and values literally
+when applicable. Incidental details would block future recalls.
+Only a human can activate a suggestion or create a directed connection.
+
 When planRefs are issued, use the short ref instead of copying a long ID
 in operations[].membershipIds, supports[].membershipId and targetMembershipId.
 Copy the full ref exactly. It is valid only in this batch. Never use memory
@@ -189,6 +212,9 @@ export function organizationPolicyPayload() {
   return { version: ORGANIZATION_POLICY_VERSION, text: ORGANIZATION_POLICY,
     workflow: 'claim → read complete sources → propose plan → validate → commit; renew before lease expiry; release unused jobs. On stale_snapshot, release and claim fresh material. Re-submit an identical commit to recover its receipt; do not create another replacement. Material is never truncated: batches shrink to fit the material budget (8→4→2), a member over the whole budget requires segmented reads, and replacement operations without the granted material are rejected. A no_change conclusion cools the member out of rotation until the cooldown expires or its content, associations or policy version change.',
     operations: {
+      suggest_episode:{membershipIds:['issued-member-id'],use:'experience',cues:['A verified reminder from this occurrence'],
+        reason:'Explain the recalled context. Only when allowEpisodeSuggestions is true.',
+        evidence:[{role:'material',quote:'Unique verbatim passage from that issued original'}]},
       reclassify:{membershipIds:['issued-member-id'],targetSpaceId:'memory',targetMemoryType:'enabled-dimension-id',reason:'This import label duplicates the maintained category and has no separate project scope.'},
       discard:{membershipIds:['issued-member-id'],reason:'Verified empty import test with no facts, links or dependencies.'},
       add_dimensions:{membershipIds:['issued-member-id'],dimensions:['additional-enabled-id'],reason:'Evidence for another identity'},
@@ -226,7 +252,7 @@ placement counts within the selected filters. They help identify alternatives.
 Neither popularity nor similar names prove equivalence. These labels grant
 no access to additional sources. Only enabled types can be destinations.
 ` : focus ? `
-Review the focus in two independent passes and return one plan:
+${focus&&job.focus?.reason==='feedback'?'A prior use raised a question (focus.check). It is not evidence of error or permission to change a weight. For co_use, read both named members and check whether a shared condition justifies a link. Distinguish a missing cue from an incorrect fact. Keep or defer when unsupported.\n':''}Review the focus in two independent passes and return one plan:
 1. Check the role of the current placement. Can an obsolete label be folded into an existing category? Keep valid distinctions. Use add_dimensions only for a meaningful independent use that existing placements, anchors and links do not cover.
 2. What changes when the focus is read with an older entry? Prefer associate with a supported relation over replacing distinct events, exceptions, versions or a general rule and a specific case. Keep conditions separate. Use synthesize only for a reusable conclusion with separate sources. Do not repeat unchanged links. If neither pass finds evidence, keep or defer.
 ` : '';

@@ -83,6 +83,7 @@
     ['organization_job_claimed', '领取整理任务'],
     ['organization_job_released', '释放整理任务'],
     ['organization_keep', '保留并复查'],
+    ['organization_suggest_episode', '提出待复核经历'],
     ['organization_reanchor', '复核检索入口'],
     ['organization_synthesize', '形成 / 修订画像'],
     ['profile_needs_review', '画像依据待复核'],

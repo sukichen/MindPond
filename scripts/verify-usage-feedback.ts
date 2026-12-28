@@ -112,6 +112,12 @@ try {
   const next=await graph.taskBrief('Check deployment settings after rollout',{spaceId:['work']});
   assert(next.results.some(row=>row.id===a.id));
   assert.equal((await call(candidates)).rows[0].recallId,id(next));
+  assert.deepEqual((await call({...candidates,search:'AFTER rollout'})).rows.map(id),[id(next)]);
+  for(const search of [id(otherScope),id(otherSpace),id(oldPage),sensitive,'%', 'deployment__'])
+    assert.deepEqual((await call({...candidates,search})).rows,[]);
+  await assert.rejects(call({...candidates,search:'z'.repeat(257)}),invalid);
+  await assert.rejects(call({...candidates,search:id(next),expected:rated.eventId}),stale);
+  console.log('PASS literal candidate search keeps scope, chronology, pagination, visibility and stale-report checks');
   assert.equal((await cases('ready')).rows.length,1);
   assert.deepEqual(await call({action:'attention',recallId:id(next)}),{ready:1,rootId});
   assert.deepEqual(await call({action:'attention',recallId:id(otherScope)}),{ready:0});

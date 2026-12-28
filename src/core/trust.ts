@@ -63,6 +63,12 @@ export function signContextToken(context: TrustedTokenInput, secret: string, ttl
 }
 
 export function verifyContextToken(token: unknown, secret: string, now = Date.now()): TrustedCallContext {
+  return verifyRequestToken(token,secret,now).context;
+}
+
+// Correlation narrows a read receipt. It must never mint a role, credential,
+// scope or runtime on the REST request's authorization context.
+export function verifyRequestToken(token:unknown,secret:string,now=Date.now()){
   const bad = (detail: string) => new MindPondError('scope_denied', `trust context rejected: ${detail}`, { nextAction: '向宿主请求新的可信上下文令牌；不要自行构造' });
   if (typeof token !== 'string' || !token.includes('.')) throw bad('malformed context token');
   const [payload, signature, ...extra] = token.split('.');
@@ -79,7 +85,15 @@ export function verifyContextToken(token: unknown, secret: string, now = Date.no
   if (typeof parsed.sessionId === 'string' && parsed.sessionId) context.sessionId = parsed.sessionId;
   if (Array.isArray(parsed.domains)) context.domains = parsed.domains.map((d: unknown) => normalizeDomain(d, context.sessionId));
   if (parsed.operator === true) context.operator = true;
-  return context;
+  const correlation:Partial<TrustedCallContext>={};
+  for(const field of ['agentId','credentialId','connectionId','runtimeId','nativeChatId','roleId',
+    'roleBindingId','workSessionId','assignmentId'] as const){
+    if(typeof parsed[field]==='string')correlation[field]=parsed[field];
+  }
+  for(const field of ['roleBindingEpoch','bindingRevision'] as const){
+    if(Number.isSafeInteger(parsed[field]))correlation[field]=parsed[field];
+  }
+  return {context,correlation};
 }
 
 const denied = (detail: string) => new MindPondError('scope_denied', detail, { nextAction: '请求参数只能缩小可信上下文范围；需要更宽的访问请让用户/宿主签发新的上下文' });

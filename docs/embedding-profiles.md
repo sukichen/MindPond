@@ -260,11 +260,29 @@ const brief = await pond.conversationBrief(question, {
 const answer = await readBrief({ day, question, brief, invoke })
 ```
 
+### 额外补读的答题输入
+
+默认的 `readBrief` 只发送首批原文。需要在同一次答题中使用额外原文时，改用[补读示例](../examples/conversation-host/supplement.mjs)。在上例中保留已整理的档案和 `review`，将查询和答题两步替换为以下调用。
+
+```js
+import { readWithSupplement } from 'mindpond/examples/conversation-host/supplement.mjs'
+const brief = await pond.conversationBrief(question, {
+  ...scope, models: { ...localModels, review },
+  candidateLimit: 80, limit: 10, contextBudgetBytes: 30000,
+  supplement: { strategy: 'auto', contextBudgetBytes: 2048 }
+})
+const answer = await readWithSupplement({ day, question, brief, invoke, supplementBudgetBytes: 2048 })
+```
+
+仅传入本次获授权的完整 SDK 返回值。示例只发起一次答题。它为补读单独核对预算，保留原来源编号、日期、发言角色和轮次。同一发言跨两批出现时，不能按交付顺序推断发言先后。新来源追加一个临时编号。模型看不到内部 ID、回执或排序。没有可补原文时沿用原答题输入。若需自定义额度，同时设置查询和答题两侧的上限。
+
+### 会话示例的使用边界
+
 - 这段写入只适用于新建的个人库。已有库不宜重复导入。实际集成要由宿主核对身份、授权域、会话、幂等键与历史版本。调用前确认服务方可以处理这些数据。用户撤回权限后丢弃旧结果，按当前权限重新检索。
 - `curate` 只读取用户发言，按会话生成检索短语。每行须为 JSON 数组 `[会话编号, 轮次, 短语]`，编号从零开始。无效条目保留本地整理结果。请将短语视为待验证的索引，勿用作原始证据。
 - `route` 只读取候选目录与当前请求，返回最多 10 个互异整数构成的 JSON 数组。对固定批次，向 `makeReviewer` 传入可选的 `sessions` 可以额外检查样本日期、轮次、角色和文本是否属于这批记录。此检查无法替代数据库的权限校验。无效排序会退回本地结果，详见 `brief.retrieval.failed`。
 - `answer` 接收当前请求及按检索顺序排列的原文。一个片段包含发言角色、原始轮次和文本。每个来源使用当前请求内的临时编号，保留会话日期。所有问题使用同一套指令和 JSON 结构，不根据题型追加提示。该步骤无法看到数据库主键、检索短语或未返回的片段。
-- 目录和答题材料分别有 30,000 个 UTF-8 字节的上限，另计指令与问题。宿主要自行限制单次整理的输入规模和模型的输出长度。示例不缓存会话，也不负责答题判分。
+- 目录和首批答题材料分别限 30,000 个 UTF-8 字节，选择补读时另外计量新增材料。指令和问题单独计算。宿主要自行限制单次整理的输入规模和模型的输出长度。示例不缓存会话，也不负责答题判分。
 - 只做本地整理和检索时，从 `organizeBatch` 省略 `invoke`，不创建 `review`，只传本地模型或纯文本配置。到 `conversationBrief` 即可获得证据。生成回答仍需宿主提供模型。示例不会切换旧的默认检索路径。
 
 ### 沿原文线索补读

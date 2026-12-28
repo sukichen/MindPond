@@ -4,10 +4,12 @@ import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {createOwnerMemoryServer} from '../src/role-memory-service.js';
 import {toolJson} from './helpers/tool-json.js';
 import {memoryAccess} from '../src/core/memory-access.js';
+import {digest} from '../src/core/growth.js';
 import {testRole} from './helpers/role-fixture.js';
 import {approveKnowledge} from './helpers/knowledge-review.js';
 import type {FieldDraft,FieldSource} from '../src/core/knowledge-policy.js';
 import {repeatThreshold} from '../src/core/knowledge-policy.js';
+import {fieldSources,practiceInbox} from '../src/core/knowledge-sources.js';
 
 {
   await using fixture=await testRole();
@@ -159,10 +161,11 @@ import {repeatThreshold} from '../src/core/knowledge-policy.js';
   const source=async()=> (await sources(role)).find(s=>s.id==='memory:'+practice.id)!;
   const report=async(task:string,disposition:'used'|'rejected'='used',outcome:'completed'|'failed'='completed')=>{
     const hostId='agent:'+roleId;
-    const r=await graph.recall({query:'independent check',domains:[domain],hostId});
+    const r=await graph.recall({query:'independent check',domains:[domain],hostId,
+      situation:[{key:'constraint',value:'verify against frozen build'}]});
     assert(r.results.some(n=>n.node.id===practice.id));
     const input={recallId:r.recallId,hostId,reportId:r.recallId,task,outcome,observations:[
-      {memoryId:practice.id,disposition,reason:'Compared results'}]};
+      {memoryId:practice.id,disposition,reason:'Compared results',context:'Offline analysis'}]};
     await graph.reportMemoryUse(input,{domains:[domain]});
     await graph.reportMemoryUse(input,{domains:[domain]});
     return r.recallId;
@@ -209,15 +212,55 @@ import {repeatThreshold} from '../src/core/knowledge-policy.js';
   const reports=await manage('reports',{space:role,pin});
   assert.match(reports.text,/Compared results/);
   assert(!reports.text.includes('distinct task'));
+  assert.equal(reports.examples.length,3);
+  assert.equal(reports.text.match(/Compared results/g)?.length,1);
+  assert.match(reports.text,/1、2、3[.] 完成 · 采用/);
+  assert.match(reports.text,/部分节选相同/);
+  assert(!reports.text.includes('Offline analysis'));
+  assert.match(reports.withSituation.text,/Offline analysis/);
+  assert.equal(reports.withSituation.text.match(/Offline analysis/g)?.length,1);
+  assert.match(reports.withSituation.text,/部分节选相同/);
+  assert.match(reports.withSituation.text,/verify against frozen build/);
+  assert(!reports.withSituation.text.includes('distinct task'));
+  assert.notEqual(reports.fingerprint,reports.withSituation.fingerprint);
+  const focused=await manage('sources',{space:role,first:pin.id});
+  assert.equal(focused.sources[0].id,pin.id);
+  const cross=await manage('sources',{space:office,first:pin.id});
+  assert(!cross.sources.some((s:FieldSource)=>s.id===pin.id));
   await assert.rejects(manage('reports',{space:office,pin}),/stale_version/);
   const profile=await assign(role,supported);
   assert(!(await curate('field_next')).sources[0].text.includes('Compared results'));
   await manage('cancel',{jobId:profile.jobId});
   const version=(await graph.curation.status()).revision;
   await assert.rejects(manage('assign',{space:role,revision:version,pins:[{...pin,includeReports:'0'.repeat(64)}]}),/stale_version/);
+  // Preserve the exact plain-text excerpt approved before duplicate lines
+  // were folded. A legacy pin must still never receive the new conditions.
+  const text='使用说明节选（待核实）\n'+[1,2,3].map(i=>i+'. 完成 · 采用\nCompared results').join('\n');
+  const legacy=digest({space:role,source:pin.fingerprint,text});
+  assert.notEqual(legacy,reports.fingerprint);
+  const priorJob=await manage('assign',{space:role,revision:version,pins:[{...pin,includeReports:legacy}]});
+  const priorText=(await curate('field_next')).sources[0].text;
+  assert.equal(priorText,supported.text+'\n\n'+text);
+  await manage('cancel',{jobId:priorJob.jobId});
+  const expanded=await manage('assign',{space:role,revision:version,pins:[{...pin,includeReports:reports.withSituation.fingerprint}]});
+  const issued=await curate('field_next');
+  assert(issued.sources[0].text.endsWith(reports.withSituation.text));
+  for(const target of reports.examples)assert(!JSON.stringify(issued).includes(target.recallId));
+  assert(!JSON.stringify(issued).includes('distinct task'));
+  await manage('cancel',{jobId:expanded.jobId});
   const task=await manage('assign',{space:role,revision:version,pins:[{...pin,includeReports:reports.fingerprint}]});
+  assert(!JSON.stringify(await curate('field_next')).includes('Offline analysis'));
   assert.match((await curate('field_next')).sources[0].text,/Compared results/);
-  const result=await propose(task.jobId,rule);
+  assert.equal(issued.sources[0].originalLength,supported.text.length);
+  await assert.rejects(propose(task.jobId,{...rule,citations:[{id:pin.id,quote:'Compared results'}]}),/repeated positive/);
+  await assert.rejects(propose(task.jobId,{...rule,citations:[{id:pin.id,quote:'check.\n\n使用说明'}]}),/exact passage/);
+  await assert.rejects(propose(task.jobId,{...rule,citations:[{...rule.citations[0],supports:'check'}]}),/absent/);
+  const result=await propose(task.jobId,{...rule,citations:[{...rule.citations[0],supports:'content'},
+    {id:pin.id,quote:'Compared results',supports:'benefit'}]});
+  const audit=(await inspect(result.reviewId)).documents[0];
+  assert.deepEqual(audit.citationOrigins,['original','report']);
+  assert(!audit.body.includes('Compared results'));
+  console.log('PASS exact citation provenance, no stitched quotes, no rule from self-report alone and no report publication');
   assert(!(await use('list',{space:role,kind:'rule'})).assets.length);
   const published=await approveKnowledge(graph,admin,result);
   assert.equal((await mcp('memory_brief',{task:'Check output'})).approvedLibrary.entries[0].kind,'rule');
@@ -260,6 +303,21 @@ import {repeatThreshold} from '../src/core/knowledge-policy.js';
   await graph.taskRegistry.configure({source:ref,uid,expectedRevision:0,expectedSourceRevision:1,
     classification:{},parentUid:null,acceptance:{mode:'human',template:'review',version:'1'}},admin);
   await graph.roleContinuity.claim({roleId},{uid,expectedRevision:1});
+  const registered=await mcp('memory_save',{idempotencyKey:'native-record',content:'Check thermal headroom before shipping the instrument.'});
+  const registeredSource=async()=> (await sources(role)).find(s=>s.id==='memory:'+registered.id)!;
+  const recordUsage=async(label:string)=>{
+    const r=await mcp('memory_search',{query:'thermal headroom',view:'full'});
+    await mcp('memory_use_report',{recallId:r.recallId,reportId:label,task:label,outcome:'completed',
+      observations:[{memoryId:registered.id,disposition:'used',reason:'Measured headroom'}]});
+    return r.recallId;
+  };
+  const usage=(a:object):Promise<any>=>graph.manageUsage(a,admin);
+  const link=await recordUsage('first attempt');
+  const describe=async(itemId=link)=>(await usage({action:'detail',itemId})).delivery;
+  assert.equal(await describe(),undefined,'the predicted next version is not a delivery');
+  await recordUsage('different name, same attempt');
+  assert.equal((await registeredSource()).signal?.used,1,'registered tasks deduplicate renamed reports');
+  assert.equal((await registeredSource()).signal?.positive,0,'no credit before submission and assessment');
   const formal=async(id:string)=>(await sources(role)).find(s=>s.id==='asset:'+id)!;
   for(const id of [signed.id,ruleId]){
     await use('get',{space:role,id,version:1});
@@ -271,13 +329,50 @@ import {repeatThreshold} from '../src/core/knowledge-policy.js';
   assert.equal((await formal(signed.id)).signal?.positive,0,'a required assessment is still pending');
   const assess=(expectedReviewRevision:number,verdict:string)=>graph.taskRegistry.assess({source:ref,decision:{uid,version:1,
     expectedSourceRevision:3,expectedReviewRevision,verdict,key:'assess-'+expectedReviewRevision,note:'Verification result changed'}},admin);
+  const reportsForNative=async()=>{
+    const {id,fingerprint}=await registeredSource();
+    return manage('reports',{space:role,pin:{id,fingerprint}});
+  };
+  assert.equal((await describe()).version,1);
+  assert.equal((await describe()).verdict,null);
+  assert.deepEqual((await reportsForNative()).examples[0].delivery,{version:1,latestVersion:1,verdict:null});
   await assess(0,'accept');
+  assert.equal((await registeredSource()).signal?.positive,1);
+  assert.equal((await describe()).verdict,'accept');
+  const plain={action:'reviewPreview',recallId:link};
+  const noSharing=await usage(plain);
+  assert(noSharing.canIncludeDelivery&&!noSharing.packet.delivery);
+  const request={...plain,includeDelivery:true};
+  const shared=await usage(request);
+  assert.deepEqual(shared.packet.delivery,await describe());
+  assert(!JSON.stringify(shared).includes('Verification result changed'));
+  const confirm={action:'shareReview',recallId:link,fingerprint:shared.fingerprint,confirmed:true};
+  await assert.rejects(usage(confirm),/stale_version/);
+  const assigned=await usage({...confirm,includeDelivery:true});
+  const packet=await curatorTool({action:'feedback',reviewId:assigned.reviewId});
+  assert.deepEqual(packet.packet.delivery,shared.packet.delivery);
   assert.equal((await formal(ruleId)).signal?.positive,1);
   assert.equal((await formal(signed.id)).signal?.positive,1);
   const currentRule=await formal(ruleId);
   assert.equal(currentRule.assetKind,'rule');
+  const sourceSelection=[currentRule,await registeredSource(),await formal(signed.id)];
+  const selectedPins=sourceSelection.map(({id,fingerprint})=>({id,fingerprint}));
+  for(const index of [[0],[1],[2],[2,0,1]]){
+    const got=await fieldSources(db,role,0,index.map(i=>selectedPins[i]!));
+    assert.deepEqual(got.sources,index.map(i=>sourceSelection[i]),'selected grants must include all evidence of each chosen item');
+  }
+  assert.deepEqual(await practiceInbox(db,role),(await practiceInbox(db)).filter(i=>i.space===role));
+  await assert.rejects(fieldSources(db,office,0,selectedPins),/stale_version/);
   const reviewJob=await assign(role,currentRule);
   await assess(1,'reject');
+  assert.equal((await describe()).revision,2);
+  await assert.rejects(fieldSources(db,role,0,selectedPins),/stale_version/);
+  console.log('PASS scoped and pinned sources preserve exact counts, order, fingerprints, scope and live reassessment');
+  assert.equal((await registeredSource()).signal?.positive,0);
+  assert.equal((await registeredSource()).signal?.contrary,1);
+  await curatorTool({action:'feedback',reviewId:assigned.reviewId},'demo','error');
+  await usage({action:'withdrawReview',recallId:link,reviewId:assigned.reviewId});
+  await assert.rejects(usage({...confirm,includeDelivery:true}),/stale_version/);
   await assert.rejects(curate('field_next',{jobId:reviewJob.jobId}),/stale_version/);
   await manage('cancel',{jobId:reviewJob.jobId});
   for(const id of [signed.id,ruleId]){
@@ -298,16 +393,40 @@ import {repeatThreshold} from '../src/core/knowledge-policy.js';
   // that delivery does not turn the earlier attempt into a success.
   const firstRun=await db.get('SELECT id FROM task_runs WHERE uid=?',[uid]);
   await db.run('DELETE FROM knowledge_run_delivery WHERE run_id=?',[firstRun.id]);
+  assert.equal(await describe(),undefined,'do not infer a version for unpinned usage');
+  assert.equal((await reportsForNative()).examples[0].delivery,undefined);
+  assert.equal((await registeredSource()).signal?.positive,0);
   assert.equal((await formal(ruleId)).signal?.positive,1,'legacy feedback on a single unambiguous submission');
   await db.run('INSERT INTO knowledge_run_delivery VALUES(?,1)',[firstRun.id]);
   await assess(3,'revise');
   await graph.roleContinuity.claim({roleId},{uid,expectedRevision:4});
+  const secondLink=await recordUsage('after revision');
   await use('get',{space:role,id:signed.id,version:1});
   await use('feedback',{space:role,id:signed.id,version:1,feedback:'used',key:'used-again'});
   await graph.roleContinuity.updateTask({roleId},{reason:'resubmit',key:'delivery-2',task:{id:taskId,
     expectedRevision:5,title:'Inspect delivery',status:'done',progress:'Checked again'}});
   await graph.taskRegistry.assess({source:ref,decision:{uid,version:2,expectedSourceRevision:6,
     expectedReviewRevision:0,verdict:'accept',key:'accept-rework'}},admin);
+  assert.equal((await describe()).version,1);
+  assert.equal((await describe()).verdict,'revise');
+  assert.equal((await describe()).latestVersion,2);
+  assert.equal((await describe(secondLink)).verdict,'accept');
+  assert.equal((await describe(secondLink)).version,2);
+  const afterRetry=await reportsForNative();
+  assert.deepEqual(afterRetry.examples[0].delivery,{version:1,latestVersion:2,verdict:'revise'});
+  assert(!afterRetry.text.includes('revise')&&!JSON.stringify(afterRetry).includes('Verification result changed'));
+  console.log('PASS manager sees the exact returned attempt even after a successful retry, without putting the assessment into shared text');
+  const attempts=(await direct('effects',{space:role,uid}) as any).records.filter((e:any)=>e.id===registered.id&&e.stage==='used');
+  assert.equal(attempts.find((e:any)=>e.recallId===link).deliveryVerdict,'revise');
+  assert.equal(attempts.find((e:any)=>e.recallId===secondLink).deliveryVerdict,'accept');
+  const selected={space:role,id:registered.id,roleId,uid,version:attempts[0].version,fingerprint:attempts[0].sha256};
+  await assert.rejects(direct('verify',selected),/stale_version/);
+  await direct('verify',{...selected,runId:firstRun.id});
+  assert.deepEqual((await db.all("SELECT run_id FROM knowledge_events WHERE stage='verified' AND asset=?",[registered.id])),[{run_id:firstRun.id}]);
+  assert.equal((await registeredSource()).signal?.used,1);
+  assert.equal((await registeredSource()).signal?.positive,1);
+  assert.equal((await registeredSource()).signal?.contrary,1);
+  console.log('PASS registered usage separates renamed attempts, exact delivery, corrected assessment, approval scope and deliberately selected verification');
   const reused=(await formal(signed.id)).signal!;
   const dropped=(await formal(ruleId)).signal!;
   assert.equal(reused.used,1);
@@ -320,7 +439,7 @@ import {repeatThreshold} from '../src/core/knowledge-policy.js';
   console.log('PASS feedback follows the actual delivery across a task revision');
   const rows=()=>db.all('SELECT * FROM knowledge_use_index ORDER BY report,slot');
   const original=await rows();
-  assert.equal(original.length,repeatThreshold+3);
+  assert.equal(original.length,repeatThreshold+3+3); // plus the three registered recall reports
   assert(!JSON.stringify(original).includes('Compared results'));
   // Simulate opening a data file created before this version. Backfill exactly once.
   await db.exec('DROP TRIGGER knowledge_report_index; DROP TABLE knowledge_use_index');
@@ -336,6 +455,75 @@ import {repeatThreshold} from '../src/core/knowledge-policy.js';
   assert.equal((await rows()).length,original.length-1);
   assert.deepEqual(await db.all('PRAGMA foreign_key_check'),[]);
   console.log('PASS management rating isolation, versioned evidence backfill, repeat initialization and erasure');
+
+  // Clearing automatic task links must not turn a deep-recording rejection
+  // into an ordinary self-reported success. Basic recording has no automatic
+  // knowledge events. Its observations must still be usable at that level.
+  await graph.taskRecording.configure({mode:'basic',expectedRevision:1},admin);
+  assert.equal(await describe(),undefined);
+  assert.equal((await registeredSource()).signal?.positive??0,0);
+  assert.equal((await formal(signed.id)).signal?.positive??0,0);
+  const plainTask=await graph.roleContinuity.assign({roleId,human:true},{goal:'Confirm the measurement',key:'basic'});
+  await graph.roleContinuity.claim({roleId},{uid:plainTask.uid,expectedRevision:1});
+  const plainLink=await recordUsage('measurement');
+  await recordUsage('same observation');
+  assert.equal((await registeredSource()).signal?.positive,1,'basic self-reports remain usable without requirement of deep recording');
+  assert.equal(await describe(plainLink),undefined);
+  await graph.roleContinuity.updateTask({roleId},{reason:'submit',key:'measured',task:{id:plainTask.taskId,
+    expectedRevision:2,title:'Confirm the measurement',status:'done',progress:'Reviewed'}});
+  assert.equal(await describe(plainLink),undefined);
+  console.log('PASS changing recording mode clears deep links without upgrading evidence and basic self-reports still count once');
+  // Opposing observations need not fit in the same three-line overview.
+  const contrast=await mcp('memory_save',{idempotencyKey:'pairing',content:'Check the cable gauge before a load test.'});
+  const other=async(key:string,disposition:string,level:string)=>{
+    const {recallId}=await mcp('memory_search',{query:'cable gauge',view:'full',situation:[
+      {key:'environment',value:'workshop'},{key:'level',value:level},
+      ...(disposition==='used'?[{key:'comment',value:'Test pair'}]:[])]});
+    await mcp('memory_use_report',{recallId,reportId:key,task:'private-label-'+key,outcome:'completed',
+      observations:[{memoryId:contrast.id,disposition,reason:'cable-'+level,context:'test rig'}]});
+    return recallId;
+  };
+  const beforeUse=await other('used','used','1');
+  const earliest=await other('early','rejected','3');
+  for(let i=0;i<14;i++)await other('reject-'+i,'rejected','2');
+  const choice=(await sources(role)).find(s=>s.id==='memory:'+contrast.id)!;
+  const point={id:choice.id,fingerprint:choice.fingerprint};
+  const overview=await manage('reports',{space:role,pin:point});
+  const pair=overview.comparison;
+  assert(pair&&pair.receipts.used===beforeUse);
+  assert(!overview.deliveries.used&&!overview.deliveries.rejected);
+  assert(!overview.text.includes('cable-1')&&!overview.text.includes('workshop'));
+  assert.deepEqual(pair.rows.map((f:any)=>[f.key,f.status]),[['level','different'],['comment','missing'],['environment','same']]);
+  assert(pair.text.includes('cable-1')&&pair.text.includes('cable-2')&&!pair.text.includes('private-label-'));
+  assert(!pair.text.includes(beforeUse));
+  assert(!pair.text.includes('cable gauge'));
+  assert(!pair.compareFrom&&!pair.focus&&pair.receipts.rejected!==earliest);
+  const anchored=(await manage('reports',{space:role,pin:point,fromRecall:earliest})).comparison;
+  assert(anchored&&anchored.focus==='rejected'&&anchored.receipts.rejected===earliest&&anchored.compareFrom>0);
+  assert(anchored.text.includes('cable-3')&&!anchored.text.includes('cable-2'));
+  assert(!(await manage('reports',{space:role,pin:point,fromRecall:link})).comparison,'unrelated receipts must not produce a substitute');
+  const anchoredPin={...point,includeReports:anchored.fingerprint,compareFrom:anchored.compareFrom};
+  const assignPair=(pin:object)=>manage('assign',{space:role,revision:version,pins:[pin]});
+  await assert.rejects(assignPair({...anchoredPin,compareFrom:undefined}),/stale_version/);
+  await assert.rejects(assignPair({...anchoredPin,includeReports:overview.fingerprint}),/stale_version/);
+  const pairedJob=await assignPair(anchoredPin);
+  const answer=await curatorTool({action:'field_next',jobId:pairedJob.jobId});
+  assert.equal(answer.sources[0].text,choice.text+'\n\n'+anchored.text);
+  assert(!JSON.stringify(answer).includes(earliest)&&!JSON.stringify(answer).includes('compareFrom'));
+  await manage('cancel',{jobId:pairedJob.jobId});
+  console.log('PASS older direct review keeps the requested receipt across the sampling limit and issues only its approved paired excerpt');
+  for(const sample of [overview,overview.withSituation,pair]){
+    const assigned=await manage('assign',{space:role,revision:version,pins:[{...point,includeReports:sample.fingerprint}]});
+    const given=await curatorTool({action:'field_next',jobId:assigned.jobId});
+    assert.equal(given.sources[0].text,choice.text+'\n\n'+sample.text);
+    assert(!JSON.stringify(given).includes(beforeUse)&&!JSON.stringify(given).includes('private-label-'));
+    await manage('cancel',{jobId:assigned.jobId});
+  }
+  await db.run('DELETE FROM memory_usage_context WHERE seq=(SELECT seq FROM memory_usage_items WHERE recall_id=?)',[beforeUse]);
+  assert(!(await manage('reports',{space:role,pin:point})).comparison);
+  await assert.rejects(assignPair(anchoredPin),/stale_version/);
+  await assert.rejects(manage('assign',{space:role,revision:version,pins:[{...point,includeReports:pair.fingerprint}]}),/stale_version/);
+  console.log('PASS opted-in same-revision comparison preserves both choices, unknown conditions, exact grant, erasure and private receipt links');
 
   // A deleted space must not leave readable requests, or keep a curator busy.
   await use('observe',{space:office,key:'tool',observation:{...observation,topic:'tool'}});

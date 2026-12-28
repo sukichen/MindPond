@@ -1,18 +1,18 @@
 /** An ephemeral, per-chat aid to explicit association decisions. No model
  * arguments, prompts, bodies or inferred judgements are retained. */
 export type ReadSignal = 'reported_used' | 'opened' | 'presented';
-export type WorkingRead = {id:string;updatedAt:number;signal:ReadSignal};
+export type WorkingRead = {id:string;updatedAt:number;signal:ReadSignal;receipt?:string};
 type Version = Pick<WorkingRead,'id'|'updatedAt'>;
-type Entry = Version & {at:number;signal:ReadSignal|'summary'|'rejected';prompted?:boolean};
+type Entry = Version & {at:number;signal:ReadSignal|'summary'|'rejected';prompted?:boolean;receipt?:string};
 const priority={reported_used:3,opened:2,presented:1,summary:0,rejected:0};
 const lifetime=30*60_000;
 const maxEntries=48;
 
 export class ReadWindow {
   private entries=new Map<string,Entry>();
-  private receipts=new Map<string,Map<string,number>>();
+  private receipts=new Map<string,Map<string,{version:number;full:boolean}>>();
   constructor(private now:()=>number){}
-  private note(row:Version,signal:Entry['signal']){
+  private note(row:Version,signal:Entry['signal'],receipt?:string){
     if(!row.id||!Number.isSafeInteger(row.updatedAt))return;
     const existing=this.entries.get(row.id);
     const at=this.now();
@@ -22,23 +22,35 @@ export class ReadWindow {
         signal!=='rejected'&&priority[existing.signal]>priority[signal]))return;
     }
     this.entries.delete(row.id);
-    this.entries.set(row.id,{id:row.id,updatedAt:row.updatedAt,at,signal});
-    if(this.entries.size>maxEntries)this.entries.delete(this.entries.keys().next().value!);
+    this.entries.set(row.id,{id:row.id,updatedAt:row.updatedAt,at,signal,receipt});
+    if(this.entries.size>maxEntries){
+      const first=this.entries.keys().next().value!;
+      this.entries.delete(first);
+    }
   }
   recalled(receipt:string,rows:readonly (Version & {representation?:string})[]){
-    this.receipts.set(receipt,new Map(rows.map(r=>[r.id,r.updatedAt])));
+    const full=(row:typeof rows[number])=>!row.representation||row.representation==='full';
+    this.receipts.set(receipt,new Map(rows.map(r=>[r.id,{version:r.updatedAt,full:full(r)}])));
     if(this.receipts.size>8)this.receipts.delete(this.receipts.keys().next().value!);
     // Rank order is not a use decision. Partial material is not a full read.
-    for(const row of [...rows].reverse())this.note(row,row.representation?'summary':'presented');
+    for(const row of [...rows].reverse())this.note(row,full(row)?'presented':'summary',receipt);
   }
-  opened(row:Version){this.note(row,'opened');}
+  // Follow an explicit open back to the same version, even if the brief only
+  // showed a summary. A later passive listing cannot overwrite a stronger read.
+  source(row:Version){
+    const previous=this.entries.get(row.id);
+    if(previous?.updatedAt===row.updatedAt&&previous.at>this.now()-lifetime&&previous.signal!=='rejected')
+      return previous.receipt;
+  }
+  opened(row:Version,receipt?:string){this.note(row,'opened',receipt);}
   reported(receipt:string,observations:readonly {memoryId:string;disposition:string;issue?:string}[]){
     const recorded=this.receipts.get(receipt);
     for(const item of observations){
       const row=this.entries.get(item.memoryId);
-      if(!row||row.at<=this.now()-lifetime||recorded?.get(row.id)!==row.updatedAt)continue;
+      const proof=recorded?.get(item.memoryId);
+      if(!row||row.at<=this.now()-lifetime||proof?.version!==row.updatedAt)continue;
       if(item.disposition==='rejected'||item.issue)this.note(row,'rejected');
-      else if(item.disposition==='used'&&row.signal!=='summary')this.note(row,'reported_used');
+      else if(item.disposition==='used'&&proof.full)this.note(row,'reported_used',receipt);
     }
   }
   /** A passive reminder is offered once per intentional read. An explicit
@@ -47,14 +59,16 @@ export class ReadWindow {
     const row=this.entries.get(id);
     if(row?.updatedAt===version)row.prompted=true;
   }
-  snapshot(forReceipt=false){
+  snapshot(forReceipt=false,includeWitness=false){
     const current=[...this.entries.values()].reverse().filter(row=>row.at>this.now()-lifetime&&
       !(forReceipt&&row.prompted&&row.signal!=='reported_used'));
     const reads:WorkingRead[]=[];
     const rejected:string[]=[];
-    for(const {id,updatedAt,signal} of current.sort((a,b)=>priority[b.signal]-priority[a.signal])){
+    for(const {id,updatedAt,signal,receipt} of current.sort((a,b)=>priority[b.signal]-priority[a.signal])){
       if(signal==='rejected')rejected.push(id);
-      else if(signal!=='summary')reads.push({id,updatedAt,signal});
+      else if(signal!=='summary'){
+        reads.push({id,updatedAt,signal,...(includeWitness&&receipt?{receipt}:{})});
+      }
     }
     return {reads,rejected};
   }

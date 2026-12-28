@@ -1,5 +1,7 @@
 /** Advanced operations share the exact identity/authorization boundary of the
  * small direct catalog. Schemas are fetched on demand, not repeated in prompts. */
+import {describeCuratorStep} from './core/role-memory-catalog.js';
+import {conciseEntry} from './core/mcp-recall.js';
 import { expandDescription, expandShape, expandBatch, normalizeExpansion } from './core/memory-expansion.js';
 import {z} from 'zod';
 import type {GraphMemory,MemoryNode,MemoryWriteHooks} from './core/graph-memory.js';
@@ -21,6 +23,7 @@ type Actor=Extract<MemoryOwner,{kind:'agent'|'user'}>;
 type Guard=()=>Promise<void>;
 type Run=(a:any,o:Actor,g:Guard)=>Promise<unknown>;
 interface Options {
+  detailedCatalog:boolean;
   graph:GraphMemory;tool:(name:string,description:string,shape:any,fn:Run,advanced?:boolean)=>void;
   operations:Map<string,{description:string;schema:z.ZodObject<any>;fn:Run;direct:boolean}>;
   execute:(name:string,args:unknown,o:Actor,g:Guard)=>Promise<unknown>;
@@ -47,20 +50,30 @@ export function registerOwnerMemoryActions(api:Options){
     await g();await api.assertWritable(o,await graph.memoryOwners.owner(await get(nodeId,o)),nodeId);
     if(topology)await authorizeIncidentAssociations(nodeId,o,g);
   };
-  tool('memory_capabilities','Discover the actual direct tools and advanced actions. Fetch one advanced schema with memory_action(describe:true).',{},async()=>({
-    protocol:'mindpond.layered-memory.v2',instructions:api.instructions,
-    directTools:[...operations].filter(([,v])=>v.direct).map(([name])=>name),
-    actions:[...operations].filter(([,v])=>!v.direct).map(([name,v])=>({name,description:v.description})),
-    capabilities:MEMORY_CAPABILITY_CONTRACT.map(({family,public:routes,note})=>({family,routes,note})),
-    administrativeOnly:['model installation/build/activation','global dimensions and retention settings','account-wide raw transcript capture and extraction queues'],
-    removedIdentitySelectors:['workspace','domain','personalId','roleId','sessionId'],
-    note:'Advanced actions use the same current chat permissions. No host hooks, model calls, raw capture or background organization are installed automatically.'
-  }));
+  tool('memory_capabilities','List direct and advanced operations. detail:true adds instructions and policies. Get one schema via memory_action(describe:true).',
+    {detail:z.boolean().optional()},async({detail=api.detailedCatalog})=>{
+    const index={
+      protocol:'mindpond.layered-memory.v2',
+      directTools:[...operations].filter(([,v])=>v.direct).map(([name])=>name),
+      actions:[...operations].filter(([,v])=>!v.direct).map(([name,v])=>detail?{name,description:v.description}:{name}),
+      capabilities:MEMORY_CAPABILITY_CONTRACT.map(({family,public:routes,note})=>detail?{family,routes,note}:{family,routes})
+    };
+    if(!detail)return {...index,instructions:'Use memory_action with tool and describe:true for one schema, arguments to run. Set detail:true here for full guidance.'};
+    return {...index,instructions:api.instructions,
+      administrativeOnly:['model installation/build/activation','global dimensions and retention settings','account-wide raw transcript capture and extraction queues'],
+      removedIdentitySelectors:['workspace','domain','personalId','roleId','sessionId'],
+      note:'Advanced actions use the same current chat permissions. No host hooks, model calls, raw capture or background organization are installed automatically.'
+    };
+  });
   tool('memory_action','Use an advanced Memory action discovered with memory_capabilities. describe:true returns its exact schema. Use memory_task_create(goal,key) for explicit new role work only.',{
     tool:z.string().min(1).max(100),describe:z.boolean().optional(),arguments:z.record(z.string(),z.unknown()).optional()
   },async(a,o,g)=>{
     const entry=operations.get(a.tool);
     if(!entry||a.tool==='memory_action')throw new MindPondError('invalid_input','Unknown Memory tool or recursive action');
+    if(a.describe&&a.tool==='memory_curator'&&a.arguments&&Object.hasOwn(a.arguments,'forAction')){
+      if(Object.keys(a.arguments).length!==1)throw new MindPondError('invalid_input','Only forAction is needed to describe a curator action.');
+      return describeCuratorStep(entry.schema,a.arguments.forAction);
+    }
     if(a.describe)return {name:a.tool,description:entry.description,inputSchema:z.toJSONSchema(entry.schema)};
     return execute(a.tool,a.arguments??{},o,g);
   });
@@ -83,20 +96,31 @@ export function registerOwnerMemoryActions(api:Options){
     const window=api.readWindow(g);
     const input=normalizeExpansion(a);
     const scope=await context(o);
+    const grants=scope??{operatorAll:api.operatorAll(o)},hostId=o.kind+':'+o.id;
+    if(input.supplement){
+      const batch=await graph.expandRecall({recallId:input.recallId!,supplement:input.supplement,contextBudgetBytes:input.contextBudgetBytes,maxGroups:input.maxGroups},
+        {...grants,hostId},g,async hit=>conciseEntry(hit,await graph.memoryOwners.present(hit.node),o));
+      if(batch.recallId)window?.recalled(batch.recallId,batch.results);
+      for(const entry of batch.results)if(entry.representation==='full')window?.opened(entry,batch.recallId);
+      return batch;
+    }
     if(input.items){
-      const batch=await expandBatch(graph,input,scope);
+      const batch=await expandBatch(graph,input,scope,{grants,hostId,guard:g});
+      if(batch.recallId)window?.recalled(batch.recallId,batch.results.filter((r):r is {id:string;updatedAt:number;representation:string}=>'representation' in r));
       for(const entry of batch.results){
         if('representation' in entry&&entry.representation==='full'&&
           'id' in entry&&typeof entry.id==='string'&&'updatedAt' in entry&&typeof entry.updatedAt==='number')
-          window?.opened({id:entry.id,updatedAt:entry.updatedAt});
+          window?.opened({id:entry.id,updatedAt:entry.updatedAt},batch.recallId);
       }
       return batch;
     }
     const node=await graph.getNodeById(a.nodeId,{trackAccess:true,context:scope});
     if(!node)throw new MindPondError('not_found','Memory not found in your knowledge');
     const presented=await graph.memoryOwners.present(node);
-    window?.opened(node);
-    return presented;
+    const recallId=await graph.trackExpansion([{id:node.id,updatedAt:node.updatedAt,content:node.content,representation:'full'}],grants,hostId,window?.source(node),g,true);
+    if(recallId)window?.recalled(recallId,[node]);
+    window?.opened(node,recallId);
+    return recallId?{...presented,recallId}:presented;
   });
   action('memory_neighborhood','Inspect authorized semantic neighbours and provenance separately from query scoring.',{nodeId:id,limit:page.limit},async(a,o)=>{
     const view=await graph.graphNeighborhood(a.nodeId,await context(o),a.limit,{associationsOnly:true});
@@ -211,7 +235,7 @@ export function registerOwnerMemoryActions(api:Options){
   action('memory_organization_page','Read a page of a paged claim. After reviewing the untrusted parts call again with acknowledge=token, including the last page. Omit acknowledge to replay.',organizationPageSchema.shape,
     async(a,o,g)=>graph.organizationPage(a.jobId,a.acknowledge,()=>jobAccess(a.jobId,o,g).then(()=>{}),'owner:'+o.kind+':'+o.id));
   action('memory_organization_validate','Preview a claimed plan and any removed associations; rejects changed snapshots and unauthorized targets.',{jobId:id,plan:organizationPlanSchema},async(a,o,g)=>graph.validateOrganizationPlan(a.jobId,a.plan,()=>jobAccess(a.jobId,o,g,a.plan).then(()=>{})));
-  action('memory_organization_commit','Atomically commit evidence-preserving add_dimensions/associate/reanchor/consolidate/synthesize operations. Current identity, office locks and evictions are rechecked.',{jobId:id,plan:organizationPlanSchema},async(a,o,g)=>{
+  action('memory_organization_commit','Commit authorized organization operations. suggest_episode only queues human review. Current identity, office locks and evictions are rechecked.',{jobId:id,plan:organizationPlanSchema},async(a,o,g)=>{
     await jobAccess(a.jobId,o,g,a.plan);
     return graph.commitOrganizationPlan(a.jobId,a.plan,undefined,undefined,{...associationHooks(o,g),authorize:()=>jobAccess(a.jobId,o,g,a.plan).then(()=>{})});
   });

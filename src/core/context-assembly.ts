@@ -1,3 +1,4 @@
+import {routes as episodeRoutes,units as episodeUnits} from './episodes/retrieve.js';
 import {localEvidence,originalPassages,type RecallCard} from './local-evidence.js';
 import { createHash } from 'node:crypto';
 import type { GraphMemory, SearchResult } from './graph-memory.js';
@@ -19,7 +20,7 @@ export function duplicateEntry({keep, duplicates}: Awaited<ReturnType<GraphMemor
 
 /** Shared wire shape makes the budget identical for HTTP and MCP. */
 export function recallEntry(r:SearchResult) {
-  return {id:r.node.id,updatedAt:r.node.updatedAt,routes:r.routes,domain:r.node.domain,dimension:r.node.dimension,dimensions:r.node.dimensions,kind:r.node.kind,
+  return {...(r.episodeUse?{episodeUse:r.episodeUse}:{}),id:r.node.id,updatedAt:r.node.updatedAt,routes:r.routes,domain:r.node.domain,dimension:r.node.dimension,dimensions:r.node.dimensions,kind:r.node.kind,
     matchedAnchors:r.matchedAnchors,dimensionBridges:r.dimensionBridges,layer:r.node.layer,content:r.node.content,
     importance:r.node.importance,tags:r.node.tags,score:r.score,...(r.rerankScore===undefined?{}:{rerankScore:r.rerankScore}),depth:r.depth,path:r.path,membershipPath:r.membershipPath,
     associationPath:r.associationPath,...(r.sourceWindows?{sourceWindows:r.sourceWindows}:{}),spaceId:r.spaceId,memoryType:r.memoryType,sourceRefs:r.node.sourceRefs,
@@ -92,7 +93,12 @@ export async function assemblePresentedRecall<T>(
 ) {
   const ordered=rankedUnique(candidates);
   const hash=createHash('sha256').update(page.scope);
-  for(const {node} of ordered)hash.update(JSON.stringify([node.id,node.updatedAt])).update(node.content);
+  for(const hit of ordered){
+    const {node}=hit;
+    hash.update(JSON.stringify([node.id,node.updatedAt])).update(node.content);
+    const route=episodeRoutes.get(hit);
+    if(route)hash.update(JSON.stringify([route.points,route.links,route.revisions,hit.episodeUse]));
+  }
   if(page.cards?.size)hash.update(JSON.stringify([...page.cards]));
   const signature=hash.digest('base64url');
   const offset=page.cursor===undefined?0:Number(String(page.cursor).split('.')[0]);
@@ -104,6 +110,33 @@ export async function assemblePresentedRecall<T>(
   let index=offset;
   for(;index<ordered.length&&selected.length<maxRecords;index++){
     const hit=ordered[index],card=page.cards?.get(hit.node.id);
+    const group=episodeUnits.get(hit);
+    if(group){
+      if(group.some((item,i)=>item!==ordered[index+i]))
+        throw new MindPondError('stale_version','An episode changed. Restart the search.');
+      if(group.length>maxRecords){
+        for(const h of group)meter?.budget.omitted.push({memoryId:h.node.id,reason:'result_limit'});
+        index+=group.length-1;
+        continue;
+      }
+      if(selected.length+group.length>maxRecords)break;
+      const entries:T[]=[];
+      for(const item of group)entries.push(await present(item));
+      if(meter){
+        const requiredBytes=Buffer.byteLength(JSON.stringify({results:entries}));
+        const delta=requiredBytes-Buffer.byteLength('{"results":[]}')+(selected.length?1:0);
+        if(requiredBytes>meter.budget.limit){
+          for(const h of group)meter.budget.omitted.push({memoryId:h.node.id,reason:'over_budget',requiredBytes});
+          index+=group.length-1;
+          continue;
+        }
+        if(delta+meter.budget.used>meter.budget.limit)break;
+        meter.budget.used+=delta;meter.budget.selected+=group.length;
+      }
+      selected.push(...group);results.push(...entries);
+      index+=group.length-1;
+      continue;
+    }
     let entry=await present(hit),compact=false;
     if((card||page.excerpts) && entry && typeof entry==='object' && 'content' in entry && entry.content===hit.node.content){
       const [first,...rest]=page.excerpts?originalPassages(hit.node.content,page.query??''):[];

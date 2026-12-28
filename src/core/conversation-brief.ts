@@ -1,3 +1,4 @@
+import {conversationSupplement,type ConversationSupplement} from './conversation-supplement.js';
 import type {RecallCard} from './local-evidence.js';
 import type {SearchResult} from './graph-memory.js';
 import {validateContextBudget} from './context-assembly.js';
@@ -14,6 +15,8 @@ export type ConversationOptions={
    * selected records only. Fallback supplements only after an empty review. */
   inspectionMode?:'focus'|'supplement'|'fallback';
   models?:ConversationModels;
+  /** Optional independent packet. Never reorders or shortens the first answer. */
+  supplement?:ConversationSupplement;
 };
 
 const bytes=(data:unknown)=>Buffer.byteLength(JSON.stringify(data));
@@ -77,7 +80,8 @@ export async function assembleConversationBrief(query:string,hits:SearchResult[]
   const inspection=read?{...read.window,selected:read.picks.length,focused,
     ...(mode!=='focus'?{supplemented}:{}),
     additionalSources:sources.filter(s=>!prior.includes(s)).length}:undefined;
-  return {results,contextBudget:{unit:'utf8_bytes' as const,limit:budget,used},
+  const supplement=opts.supplement?conversationSupplement(opts.supplement,ranked,entries,quotes,results):undefined;
+  return {results,...(supplement?{supplement}:{}),contextBudget:{unit:'utf8_bytes' as const,limit:budget,used},
     retrieval:{...diagnostics,candidates:hits.length,...(inspection?{inspection}:{})}};
 }
 

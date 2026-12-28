@@ -11,7 +11,7 @@ const graph=new GraphMemory();
 await graph.init();
 // Native adapters use the same layered-identity MCP implementation. No parallel
 // personal-domain or lifecycle path may choose an identity for an agent.
-const service=createOwnerMemoryServer(graph,{nativeWorker:true}),client=new Client({name:'mindpond-native-adapter',version:'1'});
+const service=createOwnerMemoryServer(graph,{nativeWorker:true,catalog:'core'}),client=new Client({name:'mindpond-native-adapter',version:'1'});
 const [serverTransport,clientTransport]=InMemoryTransport.createLinkedPair();
 await Promise.all([service.server.connect(serverTransport),client.connect(clientTransport)]);
 let closing=false;

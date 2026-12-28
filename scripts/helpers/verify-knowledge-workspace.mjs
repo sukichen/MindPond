@@ -49,7 +49,12 @@ export async function verifyKnowledgeWorkspace({root,dir,base,headers,operatorKe
       await click('#reviewMaterials');
       await visible('#reviewRows .review-source');
       await click('#reviewRows .review-source:first-child summary');
-      await visible('#reviewRows .review-source:first-child pre');
+      const entry=el('#reviewRows .review-source:first-child details');
+      if(await entry.evaluate(e=>e.classList.contains('review-complete'))){
+        const title=await entry.locator('summary').innerText();
+        assert(title.trim()&&(await entry.innerText()).includes(' · 版本 '));
+        assert.equal((await entry.innerText()).split(title).length,2,'short source must appear exactly once');
+      }else await visible('#reviewRows .review-source:first-child pre');
       await el('#reviewRows .review-source:first-child input').check();
       assert(await el('#reviewAssign').isDisabled(),'without a curator, materials must stay local');
       await fit('review source selection');

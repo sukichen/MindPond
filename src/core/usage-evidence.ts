@@ -2,24 +2,46 @@ import type {Database} from 'sqlite';
 import {OPEN_SESSION_SQL} from './domain.js';
 import {digest} from './growth.js';
 import {MindPondError} from './errors.js';
+import {situationSchema} from './episodes/model.js';
 import {contextJoin,localText} from './usage-context.js';
 
 type ContextRow={seq:number;recallId:string;createdAt:number;channel:string;
   sessionId:string|null;sessionSource:string|null;input:string|null;focus:string|null;
-  runId:string|null;hostId:string|null;reported:string|null};
+  situation:string|null;runId:string|null;hostId:string|null;reported:string|null};
 const reportLimit=8;
 const lastTask=`(SELECT p.payload->>'task' FROM memory_use_reports p
   WHERE p.recall_id=r.id ORDER BY p.created_at DESC,p.rowid DESC LIMIT 1)`;
 const calls=`FROM memory_usage_items c JOIN memory_recalls r ON r.id=c.recall_id ${contextJoin}`;
+// Reuse the existing receipt, never create a parallel store of conditions.
+// The context join excludes closed and forgotten sessions, even on old reads.
+const situation=`CASE WHEN x.seq IS NOT NULL THEN
+  (SELECT l.scope->'situation' FROM episode_reads l WHERE l.id=r.id) END`;
+function scene(value?:string|null){
+  const parsed=value&&situationSchema.safeParse(JSON.parse(value));
+  return parsed&&parsed.success&&parsed.data.length?parsed.data:undefined;
+}
+export function overviewContext({situation,example}:{situation?:string|null;example?:string|null}){
+  const sample=example?JSON.parse(example):undefined;
+  return {situation:scene(situation),example:sample&&{disposition:sample.disposition,reason:localText(sample.reason,140)}};
+}
 const callColumns=`c.seq,r.id recallId,r.created_at createdAt,c.channel,
   x.session_id sessionId,x.session_source sessionSource,x.input,x.focus,r.run_id runId,r.host_id hostId,
-  ${lastTask} reported`;
+  ${lastTask} reported,${situation} situation`;
 export const summaryColumns=`x.session_id sessionId,x.session_source sessionSource,
-  (SELECT CASE WHEN w.invalidated THEN 'stale' ELSE COALESCE(w.verdict,'pending') END
-    FROM memory_usage_reviews w WHERE w.recall_id=r.id) curator,
+  (SELECT CASE WHEN w.verdict IS NOT NULL THEN w.verdict
+      WHEN w.invalidated OR coalesce(CASE WHEN w.grant_revision<0 THEN t.expires ELSE m.expires END,0)<=?
+      THEN 'stale' ELSE 'pending' END FROM memory_usage_reviews w
+    LEFT JOIN memory_usage_review_targets t ON t.review_id=w.id
+    LEFT JOIN memory_curator m ON m.id=1 AND m.revision=w.grant_revision WHERE w.recall_id=r.id) curator,
   x.focus->>'id' taskId,substr(COALESCE(x.input->>'task',x.focus->>'title'),1,160) taskTitle,
   substr(COALESCE(x.input->>'query',x.input->>'task',x.input->>'nodeId'),1,160) prompt,
-  ${lastTask} reportedTask`;
+  ${lastTask} reportedTask,${situation} situation,
+  CASE WHEN x.seq IS NOT NULL THEN (
+    SELECT json_object('disposition',f.disposition,'reason',f.reason)
+    FROM memory_recall_feedback f JOIN nodes n ON n.id=f.memory_id AND ${OPEN_SESSION_SQL}
+    WHERE f.recall_id=r.id AND f.disposition IN ('rejected','used') AND f.reason<>''
+      AND n.layer<>'L0' AND n.dimension<>'event'
+    ORDER BY f.disposition='rejected' DESC,f.created_at DESC,f.memory_id LIMIT 1) END example`;
 
 export function contextSearch(term:string){
   // Match literal values, never JSON keys. The first group was masked at
@@ -29,7 +51,9 @@ export function contextSearch(term:string){
     "x.focus->>'title'","x.focus->>'id'","x.focus->>'uid'","x.focus->>'runId'",'r.id'];
   const match=(field:string)=>`instr(lower(${field}),lower(?))>0`;
   const sql=`CASE WHEN ${fields.map(match).join(' OR ')}
-      OR EXISTS(SELECT 1 FROM json_each(x.input,'$.queries') q WHERE ${match('q.value')}) THEN 1
+      OR EXISTS(SELECT 1 FROM json_each(x.input,'$.queries') q WHERE ${match('q.value')})
+      OR EXISTS(SELECT 1 FROM json_each(${situation}) s
+        WHERE ${match("s.value->>'key'")} OR ${match("s.value->>'value'")}) THEN 1
     WHEN ${match('r.run_id')} OR ${match('r.host_id')}
       OR EXISTS(SELECT 1 FROM memory_use_reports p WHERE p.recall_id=r.id AND ${match("p.payload->>'task'")}) THEN 2
     ELSE 0 END`;
@@ -49,10 +73,12 @@ export function contextSearch(term:string){
       if(contains(run,256)||contains(host,256)||contains(task,1000))matched.add(id);
     return matched;
   };
-  return {sql,params:fields.concat('queries','run','host','task').map(()=>term),visible};
+  return {sql,params:fields.concat('queries','key','value','run','host','task').map(()=>term),visible};
 }
 function context(row:ContextRow){
-  return {input:row.input?JSON.parse(row.input):null,focus:row.focus?JSON.parse(row.focus):null,
+  const input=row.input?JSON.parse(row.input):null,conditions=scene(row.situation);
+  if(input&&conditions)input.situation=conditions;
+  return {input,focus:row.focus?JSON.parse(row.focus):null,
     sessionId:row.sessionId,sessionSource:row.sessionSource,
     runId:localText(row.runId,256),hostId:localText(row.hostId,256)};
 }
@@ -70,8 +96,9 @@ export async function readUsageContext(db:Database,id:string){
 // A receipt is the only selector. Never accept a session ID or file path
 // as a capability. The external/native namespace cannot be used to read L0.
 export async function sessionEvidence(db:Database,id:string){
-  const root=await db.get<{seq:number;key:string;domain:string|null;scenes:string|null}>(`
-    SELECT c.seq,x.partition_key key,x.session_domain AS domain,x.scenes ${calls} WHERE r.id=?`,[id]);
+  const root=await db.get<{seq:number;key:string;domain:string|null;scenes:string|null;uid:string|null;run:string|null}>(`
+    SELECT c.seq,x.partition_key key,x.session_domain AS domain,x.scenes,x.focus->>'uid' uid,x.focus->>'runId' run
+    ${calls} WHERE r.id=?`,[id]);
   if(!root?.key)throw new MindPondError('not_found','这条回执没有可查阅的会话。');
   const neighbours=async(before:boolean)=>db.all<ContextRow[]>(`
     SELECT ${callColumns} ${calls} WHERE x.partition_key=? AND c.seq${before?'<':'>'}?
@@ -79,7 +106,12 @@ export async function sessionEvidence(db:Database,id:string){
   const earlier=(await neighbours(true)).reverse(),later=await neighbours(false);
   const timeline=[...earlier,...later].map(row=>{
     const {input,focus}=context(row);
-    return {recallId:row.recallId,createdAt:row.createdAt,channel:row.channel,before:row.seq<root.seq,
+    // Only use the execution recorded by the task registry. Neither free text,
+    // an agent-supplied run ID nor proximity in a chat establishes task identity.
+    const relation=!root.uid||!focus?.uid?'unknown':root.uid!==focus.uid?'other_task':
+      !root.run&&!focus.runId?'same_task':!root.run||!focus.runId?'unknown':
+      root.run===focus.runId?'same_run':'other_run';
+    return {recallId:row.recallId,createdAt:row.createdAt,channel:row.channel,before:row.seq<root.seq,relation,
       query:localText(input?.query??input?.nodeId,320),task:localText(input?.task??focus?.title??row.reported,240)};
   });
   const scenes=root.domain&&root.scenes?await db.all<Array<{createdAt:number;text:string}>>(`
@@ -90,7 +122,7 @@ export async function sessionEvidence(db:Database,id:string){
   return {timeline,scenes:scenes.map(s=>({...s,text:localText(s.text,600)}))};
 }
 
-type EntryRow={id:string|null;depth:number|null;disposition:string|null;reason:string|null;changed:number|null;raw:number;
+type EntryRow={id:string|null;reviewSpace:string|null;version:number|null;depth:number|null;disposition:string|null;reason:string|null;changed:number|null;raw:number;
   content:string|null;shown:string|null;summaryHash:string|null;representation:string|null;slot:number};
 // Resolve the delivered representation against the unchanged, readable
 // original. Never substitute today's body for a vanished or edited version.
@@ -102,6 +134,16 @@ export async function deliveryEntries(db:Database,recallId:string){
         WHEN 'text' THEN json_object('id',j.value) ELSE '{}' END value
       FROM memory_recalls r,json_each(r.result_ids) j WHERE r.id=?
     ) SELECT n.id,j.key slot,j.value->>'depth' depth,
+      CASE WHEN n.updated_at=j.value->>'updatedAt' AND n.domain_kind='personal' AND n.layer<>'L0'
+          AND n.dimension<>'event' AND n.superseded_by IS NULL
+          AND EXISTS (SELECT 1 FROM memory_memberships m WHERE m.memory_id=n.id AND m.active=1)
+          AND NOT EXISTS (SELECT 1 FROM role_knowledge_copies cp WHERE cp.copy_id=n.id AND cp.origin LIKE 'Clone dispatch %')
+        THEN coalesce(
+          (SELECT 'role:'||ns.role_id FROM memory_role_namespaces ns JOIN character_roles a ON a.id=ns.role_id
+            WHERE ns.domain_id=n.domain_id AND a.state='active'),
+          (SELECT 'office:'||ns.office_id FROM memory_office_namespaces ns JOIN offices o ON o.id=ns.office_id
+            WHERE ns.domain_id=n.domain_id AND o.state='active')) END reviewSpace,
+      CASE WHEN n.updated_at=j.value->>'updatedAt' THEN n.updated_at END version,
       f.disposition,f.reason,j.value->>'shown' shown,j.value->>'summaryHash' summaryHash,
       j.value->>'representation' representation,
       CASE WHEN n.layer='L0' OR n.dimension='event' THEN 1 ELSE 0 END raw,

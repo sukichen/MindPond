@@ -7,11 +7,17 @@ import type { MemoryDomainRef, DomainReadContext } from './core/domain.js';
 import { MindPondError } from './core/errors.js';
 import { defaultDatabasePath } from './core/runtime-paths.js';
 import type { ConversationOptions } from './core/conversation-brief.js';
+import type {EpisodeCommand} from './core/episodes/model.js';
+export type {EpisodeResult} from './core/episodes/management.js';
+export type {EpisodeCommand,EpisodeSettings,Situation,SupplementMode} from './core/episodes/model.js';
+export type {SupplementInput} from './core/episodes/supplement.js';
+export { feedbackReviewGrammar } from './core/usage-grammar.js';
 export { organizeConversation } from './core/conversation-memory.js';
 export { createLocalConversationModels, type LocalConversationModelOptions } from './core/conversation-models.js';
 export { prepareConversationDirectory, type ConversationDirectoryRow } from './core/conversation-directory.js';
 export type { ConversationInput, ConversationTurn, ConversationPlacement } from './core/conversation-memory.js';
 export type { ConversationModels, ConversationEvidence, ConversationQuote, ConversationTopic } from './core/conversation-ranking.js';
+export type {ConversationSupplement} from './core/conversation-supplement.js';
 export type { ConversationOptions } from './core/conversation-brief.js';
 export type { ConversationReadRow } from './core/conversation-inspection.js';
 export { normalizeDomain, signTeamWriteGrant, verifyTeamWriteGrant } from './core/domain.js';
@@ -90,7 +96,7 @@ export interface SaveResult {
 }
 
 type SearchOptions = Pick<MemoryQuery,
-  'retrievalProfile' | 'vectorAlgorithm' | 'reranker' | 'candidateLimit' | 'queries' |
+  'episodes' | 'situation' | 'asOf' | 'preferTime' | 'retrievalProfile' | 'vectorAlgorithm' | 'reranker' | 'candidateLimit' | 'queries' |
   'useAnchors' | 'includeEvents' | 'spaceId' | 'memoryType' | 'sourceContext' |
   'limit' | 'sessionId' | 'domains' | 'minScore' | 'maxDepth'
 > & { dimension?: Dimension; layer?: MemoryLayer };
@@ -99,9 +105,9 @@ type RecallOptions = SearchOptions & { contextBudgetBytes?: number; runId?: stri
 
 // Only pass SDK search fields. MemoryQuery also has operator-only switches.
 function searchQuery(query: string, options?: SearchOptions): MemoryQuery {
-  const { retrievalProfile, vectorAlgorithm, reranker, candidateLimit, queries, useAnchors, includeEvents,
+  const { episodes, situation, asOf, preferTime, retrievalProfile, vectorAlgorithm, reranker, candidateLimit, queries, useAnchors, includeEvents,
     spaceId, memoryType, sourceContext, limit, sessionId, domains, dimension, layer, minScore, maxDepth } = options ?? {};
-  return { query, retrievalProfile, vectorAlgorithm, reranker, candidateLimit, queries, useAnchors, includeEvents,
+  return { query, episodes, situation, asOf, preferTime, retrievalProfile, vectorAlgorithm, reranker, candidateLimit, queries, useAnchors, includeEvents,
     spaceId, memoryType, sourceContext, limit: limit ?? 10, sessionId, domains, dimension, layer, minScore, maxDepth };
 }
 
@@ -174,14 +180,28 @@ export class MindPond {
     });
   }
 
+  /** Read one additional source. Caller grants are narrowed by the prior receipt. */
+  async expandRecall(input:import('./core/episodes/supplement.js').SupplementInput,context:DomainReadContext={}){
+    const {domains,sessionId}=context;
+    return this.graph.expandRecall(input,{domains,sessionId});
+  }
+  /** Trusted local administration only, never pass the actor through tool input. */
+  async manageEpisodes<T extends EpisodeCommand>(input:T,actor:import('./core/trust.js').TrustedCallContext){
+    return this.graph.manageEpisodes(input,actor);
+  }
+
   async directory(context?:DomainReadContext,limit?:number) {return this.graph.memoryDirectory(context,limit);}
   async history(nodeId:string,context?:DomainReadContext,before?:number,limit?:number,includeContent=false) {return this.graph.memoryHistory(nodeId,context,before,limit,includeContent);}
   async events(query:import('./core/graph-memory.js').MemoryQuery) {return this.graph.eventRecall(query);}
   async finish(input:import('./core/graph-memory.js').MemoryFinishInput) {return this.graph.finishMemoryStage(input);}
   /** Bounded task recall without truncating stored records. */
-  async brief(task:string, opts?:{retrievalProfile?:string;vectorAlgorithm?:'exact'|'hnsw';reranker?:string;candidateLimit?:number;includeDirectory?:boolean;queries?:string[];sinceDimensionRevision?:number;query?:string;contextBudgetBytes?:number;limit?:number;sessionId?:string;domains?:MemoryDomainRef[];
+  async brief(task:string, opts?:{episodes?:boolean;situation?:MemoryQuery['situation'];asOf?:string;retrievalProfile?:string;vectorAlgorithm?:'exact'|'hnsw';reranker?:string;candidateLimit?:number;includeDirectory?:boolean;queries?:string[];sinceDimensionRevision?:number;query?:string;contextBudgetBytes?:number;limit?:number;sessionId?:string;domains?:MemoryDomainRef[];
     spaceId?:string|string[];memoryType?:string|string[];sourceContext?:string;runId?:string;hostId?:string}) {
-    return this.graph.taskBrief(task,opts);
+    // The public SDK cannot enable the operator-wide query path.
+    const {episodes,situation,asOf,retrievalProfile,vectorAlgorithm,reranker,candidateLimit,includeDirectory,queries,
+      sinceDimensionRevision,query,contextBudgetBytes,limit,sessionId,domains,spaceId,memoryType,sourceContext,runId,hostId}=opts??{};
+    return this.graph.taskBrief(task,{episodes,situation,asOf,retrievalProfile,vectorAlgorithm,reranker,candidateLimit,
+      includeDirectory,queries,sinceDimensionRevision,query,contextBudgetBytes,limit,sessionId,domains,spaceId,memoryType,sourceContext,runId,hostId});
   }
 
   async getDimensionConfiguration(){return this.graph.getDimensionConfiguration();}

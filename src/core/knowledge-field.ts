@@ -5,7 +5,7 @@ import type {TrustedCallContext} from './trust.js';
 import {stableJSON} from './growth.js';
 import {fieldSources,markPractice} from './knowledge-sources.js';
 import {authority,endorse,enqueue,type Review} from './knowledge-review-store.js';
-import {denied,fieldDrafts,invalid,policyFor,renderDraft,stale,validateDrafts,type FieldDraft,type FieldPin} from './knowledge-policy.js';
+import {citationOrigin,denied,fieldDrafts,invalid,policyFor,renderDraft,stale,validateDrafts,type FieldDraft,type FieldPin} from './knowledge-policy.js';
 
 type Job={id:string,role_id:string,space:string,pins:string,binding:string,epoch:number,grant_until:number};
 type Call={action:string,jobId?:string,drafts?:FieldDraft[],reason?:string};
@@ -89,7 +89,8 @@ export class FieldCuration{
     const {sources}=await fieldSources(this.db,row.space,0,pins);
     validateDrafts(row.space,sources,drafts);
     const documents=drafts.map(d=>({
-      ...d,body:renderDraft(d),expectedRevision:d.targetId?Number(sources.find(s=>s.id==='asset:'+d.targetId)!.revision):0
+      ...d,citationOrigins:d.citations.map(c=>citationOrigin(sources.find(s=>s.id===c.id)!,c.quote)),
+      body:renderDraft(d),expectedRevision:d.targetId?Number(sources.find(s=>s.id==='asset:'+d.targetId)!.revision):0
     }));
     return {sources,documents};
   }

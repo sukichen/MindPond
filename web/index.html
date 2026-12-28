@@ -5,15 +5,16 @@
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <link rel="stylesheet" href="./assets/workspace.css?v=production-0.2.0-workspace-2" />
     <script src="./assets/workspace.js?v=production-0.2.0-workspace-4" defer></script>
-    <script src="./assets/memory-activity.js?v=production-0.2.0-workspace-2" defer></script>
+    <script src="./assets/memory-activity.js?v=production-0.2.0-workspace-3" defer></script>
     <title>MindPond · 记忆工作台</title>
-    <link rel="stylesheet" href="./assets/app.css?v=production-0.2.0-workspace-5" />
+    <link rel="stylesheet" href="./assets/app.css?v=production-0.2.0-workspace-7" />
     <script src="./assets/marked.js" defer></script>
     <script src="./assets/ui.js?v=production-0.2.0-workspace-2" defer></script>
     <script src="./assets/memory-workspace.js?v=production-0.2.0-workspace-2" defer></script>
-    <script src="./assets/memory-feedback.js?v=2" defer></script>
-    <script src="./assets/memory-review.js?v=1" defer></script>
-    <script src="./assets/app.js?v=production-0.2.0-workspace-4" defer></script>
+    <script src="./assets/memory-episodes.js?v=1" defer></script>
+    <script src="./assets/memory-feedback.js?v=4" defer></script>
+    <script src="./assets/memory-review.js?v=2" defer></script>
+    <script src="./assets/app.js?v=production-0.2.0-workspace-6" defer></script>
   </head>
   <body class="mp-app" data-surface="memory">
     <aside class="mp-rail" id="workspaceNav" data-navigation></aside>
@@ -145,6 +146,13 @@
                 <input id="sourceContext" placeholder="例如：checkout/main" />
               </label>
               <label>
+                当前情境
+                <input id="searchSituation" autocomplete="off" placeholder="purpose=核对发布, stage=预发" title="问题和要找的依据写在搜索框。这里仅填影响选择的已知用途、环境或约束，条件需与经历中的键和值一致。" />
+              </label>
+              <label>独立任务编号（可选）
+                <input id="searchTaskKey" autocomplete="off" maxlength="128" placeholder="同一任务重试请沿用同一编号" />
+              </label>
+              <label>
                 结果上限
                 <input id="searchLimit" type="number" min="1" max="500" value="10" />
               </label>
@@ -212,6 +220,7 @@
           <p id="assignmentLastResult" role="status" hidden></p>
           <div id="searchFeedback" class="row" hidden></div>
           <div id="searchResults" class="cards"></div>
+          <section id="episodeSupplement" hidden aria-live="polite"></section>
           <p id="noReview" class="empty" hidden>这批结果里没有待复核的记忆。</p>
           <details id="searchRaw">
             <summary>请求与原始响应 JSON</summary>
@@ -299,6 +308,7 @@
           <div class="row">
             <button id="clearSelection">清空选择</button>
             <button id="assignLibrary">添加给角色</button>
+            <button id="recordEpisode" type="button">记录经历</button>
             <button class="primary" id="organizeSelection">整理所选记忆</button>
           </div>
         </div>
@@ -436,7 +446,7 @@
             <label>
               选取方式
               <select id="reviewMode">
-                <option value="incremental">增量 · 新增与变化</option>
+                <option value="incremental">增量 · 反馈与变化</option>
                 <option value="classification">分类清理 · 归并与迁移</option>
                 <option value="maintenance">复核 · 优先孤立记忆</option>
                 <option value="batch">常规 · 轮换一批</option>
@@ -460,7 +470,7 @@
           </details>
         </div>
         <p id="reviewHelp" class="muted" aria-live="polite">
-          优先检查新增、变更和未复核的记忆，同时查找相关旧记录。默认不限分类，领取不会调用模型。
+          交替复查使用反馈和新增、变更或积压的记忆，带上相关原文。反馈只提示核查，不会自动修改记忆。领取不调用模型。
         </p>
         <div id="jobSummary" class="note">也可以从「记忆库」勾选同一归属的 1–24 条记忆，一起整理。</div>
         <div id="orgEditor" hidden>
@@ -475,6 +485,7 @@
                 <p id="orgPageStatus" class="note" aria-live="polite"></p>
                 <button id="readOrgPage">读取第一页</button>
               </section>
+              <div id="orgFocus" hidden></div>
               <div id="orgSources"></div>
               <div id="orgAssociations"></div>
               <button id="copyTask">复制给主 agent 的完整任务</button>
@@ -485,6 +496,7 @@
                 整理方式
                 <select id="opKind">
                   <option value="associate">跨类型关联，保留两条正文</option>
+                  <option id="suggestEpisodeOption" value="suggest_episode" hidden>提议一次经历，保留各份原件</option>
                   <option value="reclassify">迁移范围 / 合并类型</option>
                   <option value="consolidate">整合 / 去重为一条完整记忆</option>
                   <option value="synthesize">形成 / 修订画像，保留所有来源</option>
@@ -494,6 +506,7 @@
                   <option value="discard">删除无意义的独立记忆</option>
                 </select>
               </label>
+              <section id="orgEpisodeFields" hidden></section>
               <div id="migrationFields" hidden>
                 <div class="filters">
                   <label>迁入范围<select id="targetSpace"></select></label>
@@ -704,11 +717,14 @@
         <div class="pagehead">
           <div>
             <h1>记忆审核</h1>
-            <p class="muted">先核对归属、来源和适用条件。办公室、项目和角色通用内容经你确认后发布。</p>
+            <p class="muted">决定哪些内容可以发布。核对适用场景、例外和出处，证据不足时退回补充。</p>
           </div>
-          <button id="reviewRefresh" data-icon="refresh">刷新</button>
+          <div class="row">
+            <a href="./collaboration/guide#feedback" class="text-btn" target="_blank" rel="noopener">审核示例</a>
+            <button id="reviewRefresh" data-icon="refresh">刷新</button>
+          </div>
         </div>
-        <section class="panel">
+        <section class="panel" id="reviewList">
           <div class="between">
             <div class="review-modes" role="group" aria-label="审核视图">
               <button id="reviewPending" aria-pressed="true">待审核</button>
@@ -728,17 +744,89 @@
         <div class="pagehead">
           <div>
             <h1>使用反馈</h1>
-            <p class="muted">核对实际使用，记录改动，等下一次相似任务来验证。仅管理用户可见。</p>
+            <p class="muted">从一次检索开始，核对记忆有没有帮到任务。有问题就登记改动，下次再验证。</p>
           </div>
           <div class="row">
+            <button id="openEpisodes">经历与联想</button>
             <button id="usageGap" class="primary">报告遗漏</button>
             <button id="usageRefresh" data-icon="refresh">刷新</button>
             <button id="usageExport" disabled>预览开发反馈</button>
           </div>
         </div>
-        <section class="panel">
+        <details class="panel" id="usageLearning">
+          <summary>记忆变化 <span class="muted">看长期积累、实际采用与复验</span></summary>
           <div class="between">
-            <h2>实际使用</h2>
+            <p class="muted">本机全部版本 · 按 UTC 日期分为四期，本期截至现在</p>
+            <select id="learningDays" aria-label="每期天数">
+              <option value="7">每期 7 天</option>
+              <option value="30" selected>每期 30 天</option>
+              <option value="90">每期 90 天</option>
+            </select>
+          </div>
+          <div id="learningView" aria-live="polite"></div>
+          <div class="row">
+            <button data-learning-filter="recurred">跟进仍有问题的复验</button>
+            <button data-learning-filter="ready">核对新检索</button>
+            <button data-learning-filter="verified">再看已改善的问题</button>
+            <button data-learning-filter="connections">核对连接权重</button>
+            <button type="button" id="tryChoiceReplay">试算自动调权</button>
+          </div>
+          <details class="learning-help">
+            <summary>这些数字怎么算？</summary>
+            <p>长期记忆只统计个人和团队中仍有效、有入口的正文。同一正文的多个分类只算一条，合并后数量可能下降。已发布的知识单独统计，修订不重复计数。已完成整理含保留原文和推迟的批次。</p>
+            <p>采用按 Agent 和接口明确报用的记忆编号去重，含临时资料和后续补读，不含工作台搜索。复用指上期和本期都报用。仅补读指这期只在有记录的补读或翻页中报用。未采用或未反馈不能证明遗忘。</p>
+            <p>用户有帮助按有需求的首次评价计。复验按原问题去重，取当期最后一次判断。先改善后复发，以及先复发后改善，两个方向每个问题各计一次，同期可能兼有。评价随实际检索日期归期，迟到的反馈会补入历史。</p>
+            <p>不同周期的任务量、任务难度和反馈意愿会变化。建议结合样本数和具体任务判断，不能把变化都归因于整理。下方筛选按问题当前状态显示，不限周期。</p>
+          </details>
+        </details>
+        <section id="usageInbox" class="panel">
+          <div class="between">
+            <div>
+              <h2>哪次检索值得看？</h2>
+              <p class="muted">先看 Agent 不采用的原因，或核对没有找到结果的检索。</p>
+            </div>
+            <select id="usageFilter" aria-label="筛选反馈">
+              <option value="recent">全部记录</option>
+              <option value="unrated">待用户评价</option>
+              <option value="declined">有记忆未被采用</option>
+              <option value="empty">未返回结果</option>
+              <option value="suggested">Agent 提醒</option>
+              <option value="curator">整理角色复核</option>
+              <option value="experiences">待复核的经历</option>
+              <option value="connections">Agent 已反馈的连接</option>
+              <option value="open">待处理</option>
+              <option value="waiting">待复验</option>
+              <option value="ready">已有新检索可核对</option>
+              <option value="verified">复验有帮助</option>
+              <option value="recurred">复验仍有问题</option>
+              <option value="rated">有帮助或无需记忆</option>
+              <option value="dismissed">已搁置</option>
+            </select>
+          </div>
+          <div class="row" id="usageQueue"></div>
+          <form class="row" id="usageFind">
+            <input id="usageSearch" type="search" maxlength="256" autocomplete="off" placeholder="检索词、任务、情境、会话 ID 或回执编号" aria-label="按检索词、任务或会话查找" />
+            <button type="submit">查找</button>
+            <button type="button" id="usageClear" hidden>清除</button>
+          </form>
+          <details>
+            <summary>按回执编号定位</summary>
+            <form class="row" id="usageLookup">
+              <input id="usageId" type="text" required maxlength="36" autocomplete="off" placeholder="粘贴检索返回的 recallId" aria-label="检索回执编号" />
+              <button type="submit">查看回执</button>
+            </form>
+          </details>
+          <div class="between"><p class="muted" id="usageInboxHint"></p>
+            <div class="row"><button type="button" class="text-btn" id="usageJump">查看使用统计</button>
+              <a href="./collaboration/guide#feedback" target="_blank" rel="noopener" class="text-btn">查看使用示例</a>
+            </div>
+          </div>
+          <div id="usageRows" aria-live="polite"></div>
+          <button id="usageMore" hidden>更早记录</button>
+        </section>
+        <section class="panel" id="usageSummary">
+          <div class="between">
+            <h2>实际使用</h2><button class="text-btn" id="usageBack">返回检索记录</button>
             <div class="row">
               <select id="usageBuild" aria-label="统计构建版本"><option value="all">全部版本</option></select>
               <select id="usageDays" aria-label="统计周期">
@@ -758,43 +846,6 @@
             <p class="muted">Agent 判断与采用只看有版本记录的宿主入口，排除工作台搜索。用户有帮助占比只看首次评价，排除「无需这条记忆」。关联路径不直接证明效果。</p>
             <p class="muted">反馈随原检索计入，迟到的报告会补到原周期。改动按登记时间统计。不同周期的任务、用户和反馈意愿可能不同，不能据此判断改动的因果效果。</p>
           </details>
-        </section>
-        <section id="usageInbox" class="panel">
-          <div class="between">
-            <div>
-              <h2>检索与反馈</h2>
-              <p class="muted">可按任务和会话跨周期查找。检索词与会话 ID 保存在本机，不进入开发反馈。</p>
-            </div>
-            <select id="usageFilter" aria-label="筛选反馈">
-              <option value="recent">全部记录</option>
-              <option value="unrated">待用户评价</option>
-              <option value="empty">未返回结果</option>
-              <option value="suggested">Agent 提醒</option>
-              <option value="curator">整理角色复核</option>
-              <option value="open">待处理</option>
-              <option value="waiting">待复验</option>
-              <option value="ready">已有新检索可核对</option>
-              <option value="verified">复验有帮助</option>
-              <option value="rated">有帮助或无需记忆</option>
-              <option value="dismissed">已搁置</option>
-            </select>
-          </div>
-          <div class="row" id="usageQueue"></div>
-          <form class="row" id="usageFind">
-            <input id="usageSearch" type="search" maxlength="256" autocomplete="off" placeholder="检索词、任务、会话 ID 或回执编号" aria-label="按检索词、任务或会话查找" />
-            <button type="submit">查找</button>
-            <button type="button" id="usageClear" hidden>清除</button>
-          </form>
-          <details>
-            <summary>按回执编号定位</summary>
-            <form class="row" id="usageLookup">
-              <input id="usageId" type="text" required maxlength="36" autocomplete="off" placeholder="粘贴检索返回的 recallId" aria-label="检索回执编号" />
-              <button type="submit">查看回执</button>
-            </form>
-          </details>
-          <p class="muted" id="usageInboxHint"></p>
-          <div id="usageRows" aria-live="polite"></div>
-          <button id="usageMore" hidden>更早记录</button>
         </section>
       </section>
 
@@ -877,6 +928,14 @@
         <div id="retrievalProfiles" class="cards"></div>
         <pre id="retrievalDevices" hidden></pre>
       </div>
+    </dialog>
+    <dialog id="episodeDialog" aria-labelledby="episodeTitle">
+      <div class="modalhead">
+        <h2 id="episodeTitle">经历与联想</h2>
+        <button type="button" data-close="episodeDialog">关闭</button>
+      </div>
+      <p id="episodeError" role="alert" hidden></p>
+      <div id="episodeBody" class="modalbody"></div>
     </dialog>
     <dialog id="usageDialog" aria-labelledby="usageTitle">
       <div class="modalhead">

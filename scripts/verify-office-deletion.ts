@@ -210,7 +210,11 @@ try {
     const guide=await fetch(url+'/collaboration/guide');assert.equal(guide.status,200);
     const text=await guide.text();for(const marker of ['五步','复制给小栗','复制给小麦','永久删除角色','永久删除办公室','常见问题'])assert(text.includes(marker));
     const screenshots=[...text.matchAll(/src="\.\.\/assets\/guide\/([a-z0-9-]+\.jpg)\?/g)].map(match=>match[1]);
-    assert.equal(screenshots.length,45,'guide covers approved synthetic screenshots for the memory and office workspace');
+    assert.equal(screenshots.length,50,'guide covers approved synthetic screenshots for the memory and office workspace');
+    const feedbackGuide=text.match(/<section id="feedback"[\s\S]*?<\/section>/)?.[0];
+    assert(feedbackGuide?.includes('使用反馈与记忆审核')&&feedbackGuide.includes('记忆复盘'));
+    assert.deepEqual([...feedbackGuide!.matchAll(/src="\.\.\/assets\/guide\/([a-z0-9-]+\.jpg)\?/g)].map(m=>m[1]),
+      ['46-usage.jpg','47-use-detail.jpg','48-activity.jpg','49-materials.jpg','50-review-detail.jpg']);
     assert.equal(new Set(screenshots).size,screenshots.length);
     assert.equal((text.match(/data-zoom\b/g)??[]).length,screenshots.length,'every guide screenshot can be enlarged');
     const packaged=JSON.parse(await fs.readFile('package.json','utf8')).files as string[];

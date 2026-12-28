@@ -33,13 +33,26 @@ export async function verifyFeedbackWorkspace({root,dir,base,makeClient}){
       await visible('#usageRows .usage-record:only-child .usage-session-id');
       await click('#usageRows button');
       const panel='#usageDetail .usage-assignment', packet=panel+' .usage-packet';
+      const note=el('#usageDetail textarea[placeholder^="选填。简述任务"]');
+      const verdict=el('#usageVerdict');
+      const draft='尚未提交的用户核对记录';
+      await note.fill(draft);
+      await verdict.selectOption('neutral');
       await click('#usageDetail summary:has-text("请整理角色")');
-      await click(panel+' button:has-text("预览复核材料")');await visible(packet);
+      const recipient=el(panel+' select[aria-label="本次复核聊天"]');
+      await recipient.locator('option:checked').filter({hasText:chat}).waitFor({state:'attached'});
+      assert.equal(await recipient.inputValue(),binding);
+      await click(panel+' button:has-text("预览复核材料")');
+      const manifest=panel+' .usage-manifest';
+      await visible(manifest);
+      assert(!(await el(manifest).innerText()).includes(scene));
+      await click(manifest+' summary');await visible(packet);
       assert((await el(panel).innerText()).includes(chat));
       assert(!JSON.parse(await el(packet).textContent()).scenes);
       assert.equal((await curate({action:'feedback'})).done,true);
       await click(panel+' input[type=checkbox]');
-      await visible(packet+':has-text("核对发布窗口")');
+      await visible(manifest+' .usage-line:has-text("核对发布窗口")');
+      await click(manifest+' summary');await visible(packet+':has-text("核对发布窗口")');
       const viewed=JSON.parse(await el(packet).textContent());
       assert(viewed.scenes[0].text.includes(scene));
       assert.equal(await page.locator('#usageDetail img').count(),0);
@@ -47,20 +60,33 @@ export async function verifyFeedbackWorkspace({root,dir,base,makeClient}){
       await click(panel+' button:has-text("确认分享")');
       await visible('#usageDetail summary:has-text("已授权")');
       const delivered=await curate({action:'feedback'});
+      assert.equal(await note.inputValue(),draft);
+      assert.equal(await verdict.inputValue(),'neutral');
       assert.deepEqual(JSON.parse(JSON.stringify(delivered.packet)),viewed);
       if(!touch){
-        await click('#usageDetail summary:has-text("已授权")');await click(panel+' button:has-text("撤回")');
+        await visible(panel+' button:has-text("复制本次复核提示")');
+        await click(panel+' button:has-text("撤回")');
         await visible('#usageDetail summary:has-text("请整理角色")');
         assert.equal((await curate({action:'feedback'})).done,true);
+        assert.equal(await note.inputValue(),draft);
+        assert.equal(await verdict.inputValue(),'neutral');
       }else{
         await curate({action:'feedback_review',reviewId:delivered.reviewId,verdict:'uncertain',reason:'需要原任务的验收结果。'});
+        await click(panel+' button:has-text("查看复核进度")');
+        await visible('#usageDetail .usage-reply:has-text("验收结果")');
+        await visible('#usageDetail button:has-text("查看建议")');
+        assert.equal(await note.inputValue(),draft);
+        assert.equal(await verdict.inputValue(),'neutral');
         await click('[data-close=usageDialog]');await click('#usageRows button');
+        await visible('#usageVerdict');
+        assert.equal(await note.inputValue(),'');
+        assert.equal(await verdict.inputValue(),'');
         await visible('#usageDetail .usage-reply:has-text("验收结果")');
         await visible('#usageTitle:has-text("待评价")');
         await fit('feedback review suggestion');
       }
       await page.context().close();
     }
-    console.log('PASS desktop and touch human preview, opt-in scene, exact authorized packet, withdrawal and independent curator advice');
+    console.log('PASS desktop and touch human preview, opt-in scene, exact authorized packet, withdrawal, progress check, unsent notes and independent curator advice');
   }finally{await graph.close();}
 }

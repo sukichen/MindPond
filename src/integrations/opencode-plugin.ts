@@ -7,9 +7,10 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import {nativeFields} from '../core/role-memory-catalog.js';
 import {openCodeModels} from './host-correlation.js';
 import {reminderHooks} from './opencode-reminders.js';
-import {layeredRecallShape} from '../core/memory-recall-schema.js';
+import {layeredRecallShape,briefFocus,searchFocus} from '../core/memory-recall-schema.js';
 
 interface OpenCodeHost {
   directory:string;worktree?:string;project?:{id?:string};
@@ -57,7 +58,7 @@ export async function createOpenCodeMemoryPlugin(host:OpenCodeHost,options:OpenC
     if(!/^[A-Za-z0-9_.:-]{1,128}$/.test(id))throw new Error('A native OpenCode sessionID is required');
     return transport.call(id,name,args,models.get(id));
   };
-  const tool=(name:string,description:string,args:Record<string,z.ZodType>)=>({description,args,execute:async(a:Record<string,unknown>,context:{sessionID:string})=>JSON.stringify(await call(context.sessionID,name,a))});
+  const tool=(name:string,description:string,args:Record<string,z.ZodType>)=>({description,args:nativeFields(args),execute:async(a:Record<string,unknown>,context:{sessionID:string})=>JSON.stringify(await call(context.sessionID,name,a))});
   const scope={officeId:z.string().min(1).max(160).optional()};
   const reminders=reminderHooks(async(session,query,signal,refresh)=>{
     const select=(args:unknown)=>call(session,'memory_action',{tool:'memory_prompt_hints',arguments:args});
@@ -70,9 +71,9 @@ export async function createOpenCodeMemoryPlugin(host:OpenCodeHost,options:OpenC
     tool:{
       memory_resume:tool('memory_resume','Restore this approved role’s current working summary and unfinished tasks after reconnect/context loss; follow pages and check role_sync controls.',{cursor:z.string().max(2048).optional(),contextBudgetBytes:z.number().int().min(2048).max(65536).optional()}),
       memory_identity:tool('memory_identity','Verify the chat identity: unbound human or approved Office role. Missing chat metadata is an error.',{}),
-      memory_capabilities:tool('memory_capabilities','Discover available Memory tools and advanced actions before requesting a schema.',{}),
-      memory_brief:tool('memory_brief','Recall knowledge allowed to the current human or role; verify sources.',{...scope,...layeredRecallShape,task:z.string().min(1).max(10000)}),
-      memory_search:tool('memory_search','Search knowledge allowed to the current human or role.',{...scope,...layeredRecallShape,query:z.string().min(1).max(10000)}),
+      memory_capabilities:tool('memory_capabilities','List operations. Set detail for full guidance.',{detail:z.boolean().optional()}),
+      memory_brief:tool('memory_brief',briefFocus+' Verify sources.',{...scope,...layeredRecallShape,task:z.string().min(1).max(10000)}),
+      memory_search:tool('memory_search',searchFocus,{...scope,...layeredRecallShape,query:z.string().min(1).max(10000)}),
       memory_expand:tool('memory_expand',expandDescription,expandShape),
       memory_get:tool('memory_get','Read an authorized memory.',{nodeId:z.string().min(1).max(160)}),
       memory_directory:tool('memory_directory','List knowledge allowed to the current human or role.',{...scope,offset:z.number().int().min(0).optional(),limit:z.number().int().min(1).max(50).optional()}),
@@ -87,7 +88,7 @@ export async function createOpenCodeMemoryPlugin(host:OpenCodeHost,options:OpenC
       try{await reminders['chat.message'](input,_output);await call(input.sessionID,'memory_identity');}
       catch{await host.client.app?.log({body:{service:'mindpond',level:'warn',message:'MindPond chat identity unavailable. Reconnect the native session integration and verify memory_identity.'}});}
     },
-    'experimental.chat.system.transform':async(_input:unknown,output:{system:string[]})=>{output.system.push('MindPond Memory follows this chat: an unbound chat is human and can access all knowledge; a bound chat accesses only its role and current offices. Verify memory_identity after role_sync or reconnect. When bound, call memory_resume after activation/reconnect/context loss; check controls and new mail. At milestones and before handoff update memory_continuity_checkpoint/task through memory_action; archive only explicitly ended tasks. Missing chat metadata is an error. Save verified reusable lessons through memory_action(memory_save). For originals actually used, consider related[] with memoryId, expectedUpdatedAt, score, reason and context. Skip uncertain links. Never select an identity in arguments.');},
+    'experimental.chat.system.transform':async(_input:unknown,output:{system:string[]})=>{output.system.push('MindPond follows this chat. Unbound humans see all knowledge, bound roles see their own and current offices. Missing chat metadata is an error. Verify memory_identity after role_sync or reconnect. No identity arguments. Bound roles call memory_resume on activation/reconnect/context loss and check controls and mail. Limit situation to key known purpose, environment or constraints. No logs or secrets. At milestones and handoff use memory_action for memory_continuity_checkpoint/task and memory_save for proven lessons. Archive only explicitly ended tasks. Link verified sources actually used via related[] with memoryId, expectedUpdatedAt, score, reason and context. Skip uncertain links.');},
     dispose:async()=>{transport.close();}
   };
 }

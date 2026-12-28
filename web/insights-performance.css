@@ -76,3 +76,59 @@
   [data-insight=MindPondMembership] article span{grid-column:1;grid-row:2;font-size:13px;color:var(--muted)}
   [data-insight=MindPondMembership] article button{grid-column:2;grid-row:1/3;min-height:36px}
 }
+
+/* Compare task acceptance with the evidence for each memory. */
+.mp-perf-start,.mp-effect-head,.mp-effect-totals{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap}
+.mp-perf-start{padding:14px 16px;background:var(--mint);border-radius:10px;color:var(--deep);justify-content:space-between;font-size:15px}
+.mp-perf .mp-perf-start p{color:var(--deep);font-size:13px;margin-top:4px}
+.mp-perf-start>div{flex:1 1 300px}
+.mp-perf .mp-perf-start button{color:#fff;background:var(--pine);border-color:var(--pine)}
+.mp-perf-controls select{overflow:hidden;text-overflow:ellipsis}
+#insightContent .office-continuity :is(input,select){min-width:0;max-width:100%;width:auto}
+#insightContent .office-continuity-controls>input[type=search]{flex:3 1 260px}
+#insightContent .office-continuity-controls>select{flex:1 1 158px}
+#insightContent .office-continuity details{min-width:0;max-width:100%;overflow-wrap:anywhere}
+#insightContent .office-continuity summary{font-size:13px;cursor:pointer;color:var(--deep)}
+.mp-effect-totals{margin:14px 0 8px;gap:8px}
+.mp-effect-totals span{font-size:13px;padding:7px 12px;background:var(--wash);color:var(--muted);border-radius:8px}
+.mp-effect-totals b{font-size:16px;color:var(--deep);font-variant-numeric:tabular-nums;margin-left:8px}
+.mp-effect-note{font-size:14px;margin:12px 0}
+.mp-effect-task{margin:14px 0;padding:16px 20px;border:1px solid var(--line);border-radius:12px;background:white;min-width:0;overflow-wrap:anywhere}
+.mp-effect-head>strong{font-size:16px}
+.mp-effect-head>span,.mp-effect-task small,.mp-effect-task details[open]>p{font-size:13px;color:var(--muted);margin:6px 0;line-height:1.6}
+.mp-effect-head>button{margin-left:auto}
+.mp-effect-item{border-top:1px solid var(--line);padding:14px 0 10px;margin-top:10px}
+.mp-effect-item .mp-effect-head{align-items:baseline;font-size:14px;margin-bottom:6px}
+.mp-effect-item .mp-effect-head strong{flex:1 1 260px;line-height:1.65;font-size:14px}
+.mp-effect-head b{font-size:13px;color:var(--deep);background:var(--mint);padding:3px 7px;border-radius:5px}
+.mp-effect-item[data-impact=rejected] b{color:#8a4511;background:#fff1db}
+.mp-effect-item[data-impact=unknown] b{background:var(--wash);color:var(--muted)}
+.mp-effect-item>p{font-size:14px;line-height:1.65}
+.mp-effect-run{margin-top:16px;padding:10px 14px 0;border:1px solid var(--line);border-radius:10px}
+.mp-effect-run>.mp-effect-delivery,.mp-effect-item>.mp-effect-delivery{font-weight:600;color:var(--deep);font-size:13px;margin:4px 0}
+.mp-effect-task .mp-effect-delivery.mp-effect-returned,.mp-effect-totals .mp-effect-attention{background:#fff3df;color:#83410d;border-color:#d6ab6e}
+.mp-effect-task .mp-effect-returned{width:fit-content;border-radius:6px;padding:5px 9px}
+.mp-effect-totals .mp-effect-attention:hover{border-color:#83410d}
+.mp-effect-item>.office-continuity-controls{margin:9px 0 0}
+.mp-effect-item .office-continuity-controls>details[open]{width:100%;background:var(--wash);padding:12px;border-radius:8px}
+.mp-effect-task .mp-effect-unknown{margin-top:10px}
+.mp-effect-task .mp-effect-unknown>summary{font-weight:550}
+.mp-effect-task details[open] button{margin:8px 6px 0 0}
+@media (max-width:640px){
+  #officeInsights>.office-section-head:has(#refreshInsights[hidden]){display:none}
+  #officeInsights #insightPanes{display:flex;gap:3px}
+  #officeInsights #insightPanes button{min-width:0;flex:1 1 30%;min-height:34px;font-size:13px}
+  #insightContent .office-continuity-controls{margin:8px 0}
+  #insightContent .office-continuity-controls>input[type=search]{flex:2 1 130px}
+  #insightContent .office-continuity-controls>select{flex:1 1 100px}
+  .mp-effect-note{font-size:13px;margin-block:6px}
+  .mp-effect-task{padding:12px}
+  .mp-effect-run{padding:8px 9px 0}
+  .mp-effect-task .mp-effect-head{gap:6px 8px}
+  .mp-effect-task>.mp-effect-head>strong{flex-basis:100%}
+  .mp-effect-task>.mp-effect-head button{margin-left:0}
+  .mp-effect-totals{gap:5px}
+  .mp-effect-totals span{padding:6px 8px}
+  .mp-effect-task .office-continuity-controls{gap:6px}
+  .mp-perf-start{padding:12px;gap:6px}
+}

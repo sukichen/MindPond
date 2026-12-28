@@ -1,3 +1,4 @@
+import type {EpisodeLedger,ReadPlan} from './episodes/ledger.js';
 import * as crypto from 'crypto';
 import { type Database } from 'sqlite';
 import { OPEN_SESSION_SQL, READABLE_DOMAIN_SQL, resolveReadDomains, sameDomain, type DomainReadContext, type MemoryDomainRef } from './domain.js';
@@ -14,6 +15,7 @@ type FeedbackRow = Pick<NodeRow,'domain_kind'|'domain_id'|'session_id'|'supersed
   id: string; present: string | null; disposition: RecallDisposition | null; reason: string | null;
 };
 interface RecallSource extends Pick<GraphMemory,'logAction'> {
+  episodes:EpisodeLedger;
   growthWrite<T>(work:()=>Promise<T>): Promise<T>;
   assertNodeInReadableDomains(node:Pick<MemoryNode,"id"|"domain">, context:DomainReadContext): Promise<void>;
 }
@@ -22,7 +24,7 @@ interface RecallSource extends Pick<GraphMemory,'logAction'> {
 export class RecallHistory {
   constructor(private readonly db: Database, private readonly source: RecallSource) {}
 
-  async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];offsets?:(number|undefined)[];representation?:string;content?:unknown}>,channel:RecallChannel='api',intent:RecallIntent={}) {
+  async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];offsets?:(number|undefined)[];representation?:string;content?:unknown}>,channel:RecallChannel='api',intent:RecallIntent={},plan:ReadPlan={}) {
     const recallId = crypto.randomUUID();
     const resultIds = results.map((result,i) => {
       const row=presented?.[i];
@@ -56,6 +58,7 @@ export class RecallHistory {
         [recallId, query.runId ?? null, query.hostId ?? null, queryHash, stableJSON(resultIds), Date.now()]
       );
       await stampRecall(this.db, recallId, query, channel, results.some(result=>result.depth>0),intent);
+      await this.source.episodes.stamp(recallId,query,results,plan);
       await this.source.logAction({ action: 'memory_recalled', reason: stableJSON({ recallId, runId: query.runId ?? null, resultCount: resultIds.length }) });
       // Log only delivered records, after the context budget has been applied.
       // The action log records ids and ranking metadata, never a second copy of
@@ -208,6 +211,7 @@ export class RecallHistory {
         VALUES ${signalRows.map(() => "(?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)").join(',')}`,
         signalRows.flatMap(row => [row.id,input.reportId,row.kind,row.domain.kind,row.domain.id,row.spaceId,row.memoryType,
           row.memoryAId,row.memoryBId,row.reason,row.context,stableJSON(row.sourceRefs),now,now]));
+      await this.source.episodes.advisory(()=>this.source.episodes.capture(normalized));
       await this.source.logAction({action:'memory_use_reported',reason:stableJSON({reportId:input.reportId,recallId:input.recallId,signals:signalRows.length})});
       return receipt;
     });

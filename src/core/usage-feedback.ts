@@ -4,28 +4,37 @@ import { OPEN_SESSION_SQL } from './domain.js';
 import type { GraphMemory } from './graph-memory.js';
 import { usageScope } from './usage-receipt.js';
 import {contextJoin,localText} from './usage-context.js';
-import {contextSearch,deliveryEntries,readUsageContext,sessionEvidence,summaryColumns} from './usage-evidence.js';
+import {contextSearch,deliveryEntries,overviewContext,readUsageContext,sessionEvidence,summaryColumns} from './usage-evidence.js';
+import {receiptDelivery} from './usage-delivery.js';
 import {offerReview,reviewStatus,withdrawReview} from './usage-review.js';
 import { MindPondError } from './errors.js';
+import { hiddenWitnesses,visibleEpisodes } from './episodes/schema.js';
+import { usageLearning } from './usage-learning.js';
 import { releaseInfo } from './release-info.js';
 import { buildFilter, changes, checks, gaps, ratings, usageReport, windowDays } from './usage-report.js';
 
 const id = z.string().uuid();
 const cursor = z.number().int().positive();
 const page = {before:cursor.optional(),limit:z.number().int().min(1).max(50).default(15)};
+const searchTerm=z.string().trim().max(256).optional();
 const gapId = z.string().regex(/^gap-[0-9a-f]{32}$/);
 const itemId = z.union([id,gapId]);
 const edit = {rootId:itemId, expected:cursor};
+const reviewTarget=z.strictObject({binding:id,epoch:z.number().int().nonnegative(),earlier:z.array(id).max(4).optional()});
 const note = z.string().trim().max(240).default('');
 const request = z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('attention'),recallId:id.optional()}),
+  z.strictObject({action:z.literal('learning'),days:windowDays.default(30)}),
+  z.strictObject({action:z.literal('reviewReceipts'),jobId:id,before:cursor.optional()}),
   z.strictObject({action:z.literal('overview'),days:windowDays.default(30),build:buildFilter.default('all')}),
-  z.strictObject({action:z.literal('list'),...page,search:z.string().trim().max(256).optional(),
-    filter:z.enum(['recent','unrated','empty','suggested','curator','open','waiting','ready','verified','dismissed','rated']).default('recent')}),
+  z.strictObject({action:z.literal('list'),...page,search:searchTerm,
+    filter:z.enum(['recent','unrated','empty','declined','suggested','curator','connections','experiences','open','waiting','ready','verified','recurred','dismissed','rated']).default('recent')}),
   z.strictObject({action:z.literal('detail'),itemId}),
   z.strictObject({action:z.literal('session'),recallId:id}),
-  z.strictObject({action:z.literal('reviewPreview'),recallId:id,includeScenes:z.boolean().default(false)}),
-  z.strictObject({action:z.literal('shareReview'),recallId:id,includeScenes:z.boolean().default(false),
+  z.strictObject({action:z.literal('reviewTargets')}),
+  z.strictObject({action:z.literal('reviewStatus'),recallId:id}),
+  z.strictObject({action:z.literal('reviewPreview'),recallId:id,target:reviewTarget.optional(),includeScenes:z.boolean().default(false),includeDelivery:z.boolean().optional(),conditionsOnly:z.boolean().optional()}),
+  z.strictObject({action:z.literal('shareReview'),recallId:id,target:reviewTarget.extend({expires:z.number().int().positive()}).optional(),includeScenes:z.boolean().default(false),includeDelivery:z.boolean().optional(),conditionsOnly:z.boolean().optional(),
     fingerprint:z.string().regex(/^[a-f0-9]{64}$/),confirmed:z.literal(true)}),
   z.strictObject({action:z.literal('withdrawReview'),recallId:id,reviewId:id}),
   z.strictObject({action:z.literal('gap'),rootId:gapId,value:z.enum(gaps),note,owner:z.union([
@@ -34,7 +43,7 @@ const request = z.discriminatedUnion('action',[
   ])}),
   z.strictObject({action:z.literal('resolve'),recallId:id,signalId:id,status:z.enum(['reviewed','deferred','dismissed']),
     reason:z.string().trim().min(1).max(240)}),
-  z.strictObject({action:z.literal('candidates'),...edit,...page}),
+  z.strictObject({action:z.literal('candidates'),...edit,...page,search:searchTerm}),
   z.strictObject({action:z.literal('rate'),rootId:id,value:z.enum(ratings),note}),
   z.strictObject({action:z.literal('change'),...edit,value:z.enum(changes),applied:z.literal(true),note}),
   z.strictObject({action:z.literal('verify'),...edit,recallId:id,value:z.enum(checks),sameTask:z.literal(true),note}),
@@ -46,7 +55,7 @@ type Phase = 'rated'|'open'|'waiting'|'verified'|'dismissed';
 type Event = {id:number;action:'rate'|'gap'|'change'|'verify'|'dismiss';value:string;note:string;receiptId:string|null;
   buildId:string;afterSeq:number;createdAt:number};
 type Receipt = {seq:number;recallId:string|null;createdAt:number;returned:number|null;buildId:string;channel:string;
-  reportedTask?:string;prompt?:string;
+  reportedTask?:string;prompt?:string;situation?:string|null;example?:string|null;
   continuation:number;used:number;rejected:number;unassessed:number;suggestions:number;rootId:string|null;verdict:string|null};
 const eventColumns = `id,action,value,note,item_id receiptId,after_seq afterSeq,build_id buildId,created_at createdAt`;
 const invalid = (message:string) => new MindPondError('invalid_input',message);
@@ -100,7 +109,7 @@ function candidateFilter(rootId:string,last:Event) {
 export class UsageFeedback {
   constructor(private readonly db:Database,private readonly graph:Pick<GraphMemory,'memoryOwners'|'resolveImprovementSignal'|'curation'>,
     private readonly read:<T>(fn:()=>Promise<T>)=>Promise<T>,
-    private readonly write:<T>(fn:()=>Promise<T>)=>Promise<T>) {}
+    private readonly write:<T>(fn:()=>Promise<T>)=>Promise<T>,private readonly now:()=>number=Date.now) {}
 
   async run(input:unknown) {
     const parsed = request.safeParse(input);
@@ -108,12 +117,23 @@ export class UsageFeedback {
     const q = parsed.data;
     switch(q.action){
       case 'attention':return this.read(()=>this.attention(q.recallId));
+      case 'learning':return this.read(()=>usageLearning(this.db,Date.now(),q.days));
+      case 'reviewReceipts':return this.read(()=>this.reviewReceipts(q));
       case 'overview':return this.read(()=>this.overview(q));
       case 'list':case 'candidates':return this.read(()=>this.page(q));
       case 'detail':return this.read(()=>this.detail(q.itemId));
       case 'session':return this.read(()=>sessionEvidence(this.db,q.recallId));
-      case 'reviewPreview':return this.read(async()=>offerReview(this.db,await this.graph.curation.status(),q));
-      case 'shareReview':return this.write(async()=>offerReview(this.db,await this.graph.curation.status(),q));
+      // Returning to the page should not fetch the user's full task and
+      // delivered materials again, or overwrite an unfinished assessment.
+      case 'reviewStatus':return this.read(async()=>({
+        review:await reviewStatus(this.db,q.recallId,()=>this.graph.curation.status(),this.now())??null
+      }));
+      case 'reviewTargets':return this.read(async()=>{
+        const {choices,selected}=await this.graph.curation.status();
+        return {choices:choices.map(({name,binding,epoch,host,chat})=>({name,binding,epoch,host,chat})),selected:selected?.binding};
+      });
+      case 'reviewPreview':return this.read(async()=>offerReview(this.db,await this.graph.curation.status(),q,this.now()));
+      case 'shareReview':return this.write(async()=>offerReview(this.db,await this.graph.curation.status(),q,this.now()));
       case 'withdrawReview':return this.write(()=>withdrawReview(this.db,q.recallId,q.reviewId));
       case 'gap':return this.write(()=>this.gap(q));
       case 'resolve':return this.write(async()=>{
@@ -151,6 +171,25 @@ export class UsageFeedback {
     return {ready:found!.count,...(recallId&&found!.count===1?{rootId:found!.root!}:{})};
   }
 
+  // Manager-only drill-down. The leased job contains neither a feedback
+  // receipt nor authority to fetch the original session.
+  private async reviewReceipts(q:Extract<Request,{action:'reviewReceipts'}>){
+    const rows=await this.db.all<{recallId:string;seq:number;createdAt:number}[]>(`
+      SELECT DISTINCT c.recall_id recallId,c.seq,r.created_at createdAt
+      FROM organization_jobs j JOIN organization_feedback_progress f ON f.job_id=j.id
+      JOIN memory_improvement_signals n ON n.id=f.signal_id
+      JOIN memory_use_reports p ON p.id=n.report_id JOIN memory_recalls r ON r.id=p.recall_id
+      JOIN memory_usage_items c ON c.recall_id=r.id ${contextJoin}
+      WHERE j.id=? AND j.cancelled_at IS NULL
+        AND ((j.status='leased' AND j.lease_expires_at>=?) OR (j.status='completed' AND f.checked_at IS NOT NULL))
+        AND n.domain_kind=j.domain_kind AND n.domain_id=j.domain_id AND x.seq IS NOT NULL
+        AND n.status='pending' AND ${activeSignal} AND c.seq<? ORDER BY c.seq DESC LIMIT 6`,
+      [q.jobId,this.now(),q.before??Number.MAX_SAFE_INTEGER]);
+    const more=rows.length>5;
+    if(more)rows.pop();
+    return {rows:rows.map(({recallId,createdAt})=>({recallId,createdAt})),...(more?{before:rows.at(-1)!.seq}:{})};
+  }
+
   private async overview(q:Extract<Request,{action:'overview'}>) {
     const report = await usageReport(this.db,Date.now(),q.days,q.build);
     const builds = await this.db.all<{buildId:string;recalls:number}[]>(`
@@ -176,7 +215,7 @@ export class UsageFeedback {
   private async page(q:Extract<Request,{action:'list'|'candidates'}>) {
     const clauses=['c.seq<?'];
     const params:(string|number)[]=[q.before??Number.MAX_SAFE_INTEGER];
-    const search=q.action==='list'&&q.search?contextSearch(q.search):undefined;
+    const search=q.search?contextSearch(q.search):undefined;
     let join='';
     if(q.action==='candidates'){
       const last=await this.lastEvent(q.rootId);
@@ -188,16 +227,36 @@ export class UsageFeedback {
       switch(q.filter){
         case 'recent':break;
         case 'empty':clauses.push('json_array_length(r.result_ids)=0');break;
+        case 'declined':clauses.push("EXISTS(SELECT 1 FROM memory_recall_feedback f WHERE f.recall_id=r.id AND disposition='rejected')");break;
         case 'unrated':clauses.push('e.id IS NULL');break;
         case 'suggested':clauses.push(pending+'>0');break;
         case 'curator':clauses.push('EXISTS(SELECT 1 FROM memory_usage_reviews w WHERE w.recall_id=r.id)');break;
+        case 'experiences':
+          clauses.push(`x.seq IS NOT NULL AND EXISTS(SELECT 1 FROM episode_witnesses w
+            JOIN ${visibleEpisodes} ep ON ep.id=w.episode WHERE w.receipt=r.id AND ep.state='pending')`);
+          break;
+        case 'connections':
+          // Locate explicitly assessed originals reached by a directed path.
+          // As with the detail view, never surface a hidden witness. Eligibility
+          // for an actual vote is checked again against the current path.
+          clauses.push(`c.channel<>'workbench' AND x.seq IS NOT NULL AND EXISTS(
+            SELECT 1 FROM episode_reads er JOIN json_each(er.routes) path
+            JOIN memory_recall_feedback f ON f.recall_id=er.id AND f.memory_id=path.key
+            WHERE er.id=r.id AND f.disposition IN ('used','rejected')
+              AND json_array_length(path.value,'$.links')>0
+              AND NOT EXISTS(SELECT 1 FROM json_each(path.value,'$.points') pt
+                JOIN ${hiddenWitnesses} h ON h.episode=pt.value)
+              AND EXISTS(SELECT 1 FROM json_each(r.result_ids) d
+                WHERE CASE WHEN d.type='object' THEN d.value->>'id'=path.key
+                  AND d.value->>'representation'='full' END))`);
+          break;
         case 'ready':clauses.push(`c.id IN (${ready()})`);break;
         default:{
           join=latest;
           clauses.push("e.previous=0",({
             rated:"last.action='rate' AND last.value IN ('helpful','neutral')",
             open:"((last.action IN ('rate','gap') AND last.value NOT IN ('helpful','neutral')) OR last.value='recurred')",
-            waiting:"last.action='change'",verified:"last.value='helped'",dismissed:"last.action='dismiss'"
+            waiting:"last.action='change'",recurred:"last.value='recurred'",verified:"last.value='helped'",dismissed:"last.action='dismiss'"
           })[q.filter]);
         }
       }
@@ -210,7 +269,7 @@ export class UsageFeedback {
     let size=q.limit+1;
     while(rows.length<=q.limit){
       const batch=await this.db.all<Array<Receipt&{contextMatch:number}>>(sql,
-        [...(search?.params??[]),...params,size]);
+        [this.now(),...(search?.params??[]),...params,size]);
       const visible=await search?.visible(this.db,batch.flatMap(r=>r.contextMatch===2&&r.recallId?[r.recallId]:[]));
       for(const {contextMatch,...row} of batch){
         if(contextMatch===2&&(!row.recallId||!visible?.has(row.recallId)))continue;
@@ -223,7 +282,7 @@ export class UsageFeedback {
     }
     const more=rows.length>q.limit;
     if(more)rows.pop();
-    return {rows:rows.map(r=>({...r,reportedTask:localText(r.reportedTask,150)})),...(more?{before:rows.at(-1)!.seq}:{})};
+    return {rows:rows.map(r=>({...r,...overviewContext(r),reportedTask:localText(r.reportedTask,150)})),...(more?{before:rows.at(-1)!.seq}:{})};
   }
 
   private async receipt(recallId:string){
@@ -239,14 +298,16 @@ export class UsageFeedback {
     const last=events.at(-1);
     const entries=await deliveryEntries(this.db,recallId);
     const context=await readUsageContext(this.db,recallId);
-    const review=await reviewStatus(this.db,recallId,()=>this.graph.curation.status());
+    const review=await reviewStatus(this.db,recallId,()=>this.graph.curation.status(),this.now());
     const reports=await this.db.all<{outcome:string;n:number}[]>(`SELECT payload->>'outcome' outcome,COUNT(*) n
       FROM memory_use_reports WHERE recall_id=? GROUP BY outcome`,[recallId]);
     const signals=await this.db.all<{id:string;kind:string;status:string;reason:string;context:string}[]>(`
-      SELECT n.id,n.kind,n.status,n.reason,n.context FROM memory_improvement_signals n
+      SELECT n.id,n.kind,n.status,n.reason,n.context,f.checked_at checkedAt,f.retry_at retryAt
+      FROM memory_improvement_signals n LEFT JOIN organization_feedback_progress f ON f.signal_id=n.id
       JOIN memory_use_reports p ON p.id=n.report_id WHERE p.recall_id=? AND ${activeSignal}
       ORDER BY (n.status='pending') DESC,n.created_at DESC,n.id LIMIT 50`,[recallId]);
-    return {receipt,context,review,entries,reports,signals:signals.map(s=>({...s,reason:localText(s.reason,600),
+    const delivery=context?.focus?.runId?await receiptDelivery(this.db,recallId):undefined;
+    return {receipt,context,review,entries,reports,...(delivery?{delivery}:{}),signals:signals.map(s=>({...s,reason:localText(s.reason,600),
       context:localText(s.context,600)})),events,state:last?phase(last):'new'};
   }
 

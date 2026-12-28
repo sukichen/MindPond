@@ -140,6 +140,10 @@ export interface MemoryAssociation {
 }
 
 export interface MemoryQuery {
+  /** False disables episode fallback and suggestions for this search. */
+  episodes?:boolean;
+  /** Descriptive conditions only. These never select permissions. */
+  situation?:import('./episodes/model.js').Situation;
   view?:'compact'|'full'|'excerpts';
   asOf?:string;
   preferTime?:TimeWindow;
@@ -180,6 +184,7 @@ export interface MemoryQuery {
 }
 
 export interface SearchResult {
+  episodeUse?:'reference'|'check_conditions'|'check_exception';
   viaProfile?:{membershipId:string;hops:number};
   sourceWindows?: ReturnType<typeof sourceWindows>;
   routes?:string[];
@@ -211,6 +216,7 @@ export interface RetrievalDiagnostics {
 }
 export type SearchResults=SearchResult[] & {retrieval?:RetrievalDiagnostics};
 export interface RecallResult {
+  supplementAvailable?:boolean;
   nextCursor?:string|null;remaining?:number;
   retrieval?:RetrievalDiagnostics;
   contextBudget?: RecallBudget;
@@ -273,6 +279,8 @@ export interface RecallFeedbackSummary {
 }
 
 export interface OrganizationJob {
+  allowEpisodeSuggestions?:true;
+  episodeHints?:import('./episodes/organization.js').EpisodeHint[];
   id: string;
   domain: MemoryDomainRef;
   /** Optional selection filters. Actual placements are on each issued member. */
@@ -313,6 +321,7 @@ export interface WorkTask {
 }
 
 export type OrganizationOperation =
+  | import('./episodes/model.js').EpisodeSuggestion
   | {kind:'reclassify';membershipIds:string[];targetSpaceId?:string;targetMemoryType?:string;reason:string}
   | {kind:'discard';membershipIds:string[];reason:string}
   | {kind:'add_dimensions'; membershipIds:[string]; dimensions:string[]; reason:string}

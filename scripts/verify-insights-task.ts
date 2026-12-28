@@ -54,6 +54,14 @@ try{
   const adminView=await view(source);
   const link=list.items.find((i:any)=>i.uid===guided.task.uid);
   assert.deepEqual(await view(link.source),adminView);
+  const lookup={kind:'titles',refs:[{uid:guided.task.uid,sourceRevision:4}]};
+  await assert.rejects(graph.taskInsights.run(lookup,actor('worker')),/scope_denied/);
+  const names=await view(lookup);
+  assert.equal(names.items.length,1);
+  assert.equal(names.items[0].title,'Inspect');
+  assert.deepEqual(names.items[0].source,link.source);
+  assert(!JSON.stringify(names).includes('PRIVATE-'));
+  assert.deepEqual((await view({...lookup,refs:[{uid:guided.task.uid,sourceRevision:2}]})).items,[]);
   assert(!JSON.stringify(adminView).includes('PRIVATE-'));
   assert.equal(adminView.usage.inclusive.completeTokens,42);
   assert.equal(adminView.usage.inclusive.reportedMicrousd,64);
