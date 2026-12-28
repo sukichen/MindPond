@@ -525,6 +525,7 @@ try{
     const receipt=await g.recall(query);
     assert.deepEqual(receipt.results.map(h=>h.depth),[0,1,2]);
     const view=async(recallId:string)=>f.manage({action:'receipt',recallId});
+    assert.deepEqual((await view(receipt.recallId)).paths.map(p=>p.nodeId),receipt.results.map(h=>h.node.id));
     const last=async(id:string)=>{const p=(await view(id)).paths.find(x=>x.nodeId===d.nodeId);assert(p);return p;};
     assert.equal((await last(receipt.recallId)).weight,.6);
     const assessed=async()=>((await g.manageUsage({action:'list',filter:'connections'},admin)) as {rows:{recallId:string}[]}).rows;
@@ -779,7 +780,7 @@ try{
 
   await run('session-witnesses',async f=>{
     const {g}=f;
-    await f.enable(true,1,true);
+    await f.enable(true,2,true);
     // Personal originals remain readable. The work cue, however, depends on
     // an explicitly attached logical session and follows its lifecycle.
     const a=await f.save('A checklist for archive exports.');
@@ -808,7 +809,7 @@ try{
     await set('active');
     await approve();
     const target=await f.record('desk','银杏小路',[b]);
-    await f.connect((await detail()).point,target,'Check the current list.');
+    await f.connect((await detail()).point,target,'Check the current list.',situation);
     const other=()=>f.manage({action:'detail',id:target.id});
     assert.equal((await other()).links.length,1);
     const before=await g.recall({query:cue,situation,runId:'two'});
@@ -831,11 +832,47 @@ try{
     assert.deepEqual(await f.ids('银杏小路'),[b.nodeId]);
     await set('active');
     assert((await f.ids(cue,{situation})).includes(a.nodeId));
+
+    // A vote can come from a different task whose first hop depended on
+    // this session. The same final link also has an independent witness.
+    const c=await f.save('Final handover instructions.');
+    const end=await f.record('handover','移交表',[c]);
+    const last=await f.connect(target,end,'Check before handover.',situation);
+    const follow=async(query:string,runId:string)=>{
+      const {recallId}=await g.recall({query,situation,runId});
+      const path=async()=>{
+        const receipt=await f.manage({action:'receipt',recallId});
+        return receipt.paths.find(p=>p.nodeId===c.nodeId);
+      };
+      return {recallId,path};
+    };
+    const through=await follow(cue,'through'),direct=await follow('银杏小路','independent');
+    assert.equal((await through.path())?.route.links.length,2);
+    assert.deepEqual((await direct.path())?.route.links,[last.id]);
+    for(const {recallId} of [through,direct])
+      await f.manage({action:'rate',recallId,nodeId:c.nodeId,vote:'helped',confirmed:true});
+    const checkVotes=async(count:number)=>{
+      const {links}=await f.manage({action:'detail',id:end.id});
+      assert.equal(links[0].votes,count);
+      assert.equal((await direct.path())?.weight,(2*.6+count)/(2+count));
+      const hits=await g.search({query:'银杏小路',situation});
+      const hit=hits.find(h=>h.node.id===c.nodeId);
+      assert(hit);
+      return hit.score;
+    };
+    const combined=await checkVotes(2);
+    await set('closed');
+    assert.equal(await through.path(),undefined);
+    const independent=await checkVotes(1);
+    assert(independent<combined,'the suspended vote must not influence live recall');
+    await set('active');
+    assert.equal(await checkVotes(2),combined);
     await set('closed');
     await g.purgeClosedSession(sid);
+    assert.equal(await checkVotes(1),independent);
     assert.deepEqual(await list(),[]);
     assert.deepEqual(await f.ids(cue,{situation}),[]);
-    assert.equal((await other()).links.length,0);
+    assert.deepEqual((await other()).links.map(l=>l.id),[last.id]);
     assert.deepEqual(await f.ids('银杏小路'),[b.nodeId]);
   });
 

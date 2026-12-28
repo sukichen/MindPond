@@ -46,7 +46,9 @@ async function seed(){
     const result=await graph.recall({query:'双响蜂鸣',situation:facts,runId:'shift-1',limit:12});
     assert(result.results.some(r=>r.node.id===d.nodeId),'a two-hop path must be recorded');
     await manage({action:'rate',recallId:result.recallId,nodeId:d.nodeId,vote:'helped',confirmed:true});
-    return {start,step,end,edge,other:c,recallId:result.recallId};
+    // Shared originals can make the graph larger than the delivered set.
+    const returned=result.results.map(hit=>hit.node.content);
+    return {start,step,end,edge,other:c,recallId:result.recallId,returned};
   }finally{await graph.close();}
 }
 let web,browser;
@@ -102,6 +104,8 @@ try{
       await visible('#inspector .office-markdown:has-text("巡检记录")');
       await click('#inspector button:has-text("查看相关经历")');await visible('.ep-arrow');
       await click('#networkView');
+      await click(touch?'#activityToast:has-text("查看记忆活动")':'#openActivity');
+      await visible('#graphPanel #activity');
       await click('#activityFeed .feed-item:has-text("除霜时暂停复位")');
       await click('#inspector .trace-entry');await visible('.ep-score');
       assert(await el('#reloadEpisodes').isEnabled());
@@ -122,8 +126,17 @@ try{
       await click('#reloadEpisodes');await visible('.ep-score');
       await click('.ep-feedback');await visible('#usageDialog[open] #usageDetail .usage-query');
       assert((await el('#usageDetail').innerText()).includes('双响蜂鸣'));
-      await click('#usageDetail button:has-text("在图谱中查看路径")');
+      const item='#usageDetail .episode-path:has-text("除霜时暂停复位")';
+      await visible(item);
+      assert.equal(await page.locator(item).count(),1);
+      const paths=page.locator('#usageDetail .episode-path');
+      assert.deepEqual(await paths.locator('strong').allTextContents(),
+        seedData.returned.map((_,i)=>'第 '+(i+1)+' 条原件'));
+      assert.deepEqual(await paths.locator('.usage-prompt').allTextContents(),seedData.returned);
+      await click(item+' button:has-text("在图谱中查看路径")');
       await visible('#graphWorkspace .ep-score');
+      await visible('.ep-source.returned:has-text("除霜时暂停复位")');
+      assert.equal(await page.locator('.ep-vector').count(),2);
       assert(!page.url().includes(seedData.recallId));
       await click('#episodeInfo button:has-text("全部经历")');await visible('.ep-find');
       await el('.ep-find input').fill('无匹配的线索');await click('.ep-find button');

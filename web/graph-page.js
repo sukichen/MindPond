@@ -468,7 +468,7 @@
     state.seen.clear();state.traces?.clear();state.viewTrace=null;
     for(const timer of state.bubbleTimers.values())clearTimeout(timer);
     state.bubbleTimers.clear();$('bubbles').replaceChildren();
-    state.lastAnnouncement=0;announce('等待记忆活动');
+    state.lastAnnouncement=0;announce('查看记忆活动');
     $('graphCount').textContent='正在加载图谱';
     $('empty').textContent='正在加载图谱…';
     if(reloadScopes){

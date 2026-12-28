@@ -133,7 +133,7 @@ async function humanChecks(ledger:EpisodeLedger,cfg:EpisodeSettings,visible:Read
   const ids=visible.filter(r=>r.directed).map(r=>r.id);
   if(ids.length){
     const votes=await ledger.s.db.all<{receipt:string;link:string;vote:number}[]>(`SELECT receipt,link,vote
-      FROM episode_votes WHERE receipt IN (SELECT value FROM json_each(?)) AND withdrawn_at IS NULL
+      FROM ${visibleVotes} WHERE receipt IN (SELECT value FROM json_each(?)) AND withdrawn_at IS NULL
       AND (valid_until IS NULL OR valid_until>?) ORDER BY created_at DESC,id`,[JSON.stringify(ids),ledger.s.u.now()]);
     for(const v of votes){
       const receipt=await ledger.findReceipt(v.receipt);

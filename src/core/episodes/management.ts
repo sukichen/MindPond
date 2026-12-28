@@ -159,7 +159,13 @@ export class EpisodeManagement {
     const paths:Evidence['paths']=[];
     const q=this.ledger.query(r);
     const results=JSON.parse(r.result_ids) as Delivery[];
-    for(const [nodeId,route] of Object.entries(JSON.parse(r.routes) as Record<string,Route>)){
+    // Routes are serialized by key. The delivery, not the order of random
+    // IDs in that object, defines the positions shown in the feedback UI.
+    const routes=JSON.parse(r.routes) as Record<string,Route>;
+    for(const delivery of results){
+      const nodeId=delivery.id;
+      if(!Object.hasOwn(routes,nodeId))continue;
+      const route=routes[nodeId];
       const valid=await this.ledger.ranking.valid(route,nodeId,q,cfg);
       // A different, still-open task may have traversed the hidden point.
       // Do not reveal its path or link reason through that later receipt.
@@ -173,7 +179,7 @@ export class EpisodeManagement {
       const own=edge?await this.db.get<Decision>(`SELECT id,vote FROM ${visibleVotes} WHERE link=? AND task_key=? AND withdrawn_at IS NULL`,
         [edge.id,r.task_key]):undefined;
       const independent=valid&&!!edge&&await this.ledger.independent(r,route);
-      const full=results.some(x=>x.id===nodeId&&x.representation==='full');
+      const full=delivery.representation==='full';
       const canVote=independent&&full&&!own,now=this.s.u.now();
       // Show the operator what a decision would change in this scenario.
       // A host's use report is deliberately not a vote.

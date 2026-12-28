@@ -21,7 +21,7 @@ const bins=Object.fromEntries(Object.entries(pkg.bin).map(([name,file])=>[name,f
 if (!isDeepStrictEqual(bins,locked.bin)) failures.push('CLI entry points differ from npm-shrinkwrap.json');
 const envExamples = new Set(['.env.example']);
 const forbid = /(?:^|\/)(?:\.env(?:\.[^/]+)?|id_rsa|id_ed25519)(?:$)|\.(?:db(?:-[^/]*)?|sqlite(?:3)?(?:-[^/]*)?|bak|pem|key|p12|pfx|onnx|node|log|tgz|png|jpg|pdf|docx|zip)$/i;
-const secrets = /(?:sk-[A-Za-z0-9_-]{16,}|(?:ghp|github_pat|gho)_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|LTAI[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9_.=-]{25,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:api[_-]?key|secret|password|access[_-]?token)["']?\s*[:=]\s*["']([A-Za-z0-9+/_=-]{16,})["']|(?:api[_-]?key|secret|password|access[_-]?token)\s*=\s*([A-Za-z0-9+/_=-]{16,}))/gi;
+const secrets = /(?:sk-[A-Za-z0-9_-]{16,}|\bark-[\w-]{16,}|(?:gh[pousr]|github_pat)_\w{16,}|AKIA[A-Z0-9]{16}|LTAI[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9_.=-]{25,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:api[_-]?key|secret|password|access[_-]?token)["']?\s*[:=]\s*["']([A-Za-z0-9+/_=-]{16,})["']|(?:api[_-]?key|secret|password|access[_-]?token)\s*=\s*([A-Za-z0-9+/_=-]{16,}))/gi;
 const personalPath = /\/home\/[^\s/"'<>`]+(?:\/[^\s"'<>`]+)?/g;
 for (const name of screenshots) {
   if (!/^web\/guide\/[a-z0-9-]+\.jpg$/.test(name) || !pkg.files.includes(name))

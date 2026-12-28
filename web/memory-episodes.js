@@ -375,6 +375,7 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
   }
   function receipt(id,displayed=[],renderScene,entries=[]){
     const panel=block(),v=auth;
+    const originals=new Map(entries.map(row=>[row.id,row]));
     panel.hidden=true;
     const refresh=async()=>{
       const data=await send({action:'receipt',recallId:id});
@@ -392,27 +393,31 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
       for(const x of data.children||[])panel.append(button('查看补读 · '+label(x.method)+' · '+short(x.id),()=>inspect(x.id)));
       for(const p of data.points)panel.append(button('复核经历 · '+label(p.state),()=>detail(p.id)));
       for(const p of data.paths){
-        const original=entries.find(row=>row.id===p.nodeId);
-        const links=line(text('strong',original?'第 '+original.position+' 条原件':'原件 '+short(p.nodeId)));
+        const original=originals.get(p.nodeId);
+        const name=original?'第 '+original.position+' 条原件':'原件 '+short(p.nodeId);
+        const item=text('section','','usage-sample episode-path');
+        item.setAttribute('aria-label',name);
+        panel.append(item);
+        const links=line(text('strong',name));
         p.route.points.forEach((point,i)=>{
           if(i)links.append(text('span','→'));
           links.append(button(p.routeCues?.[i]||'查看经历 '+(i+1),()=>detail(point)));
         });
-        panel.append(links);
-        if(p.route.semantic)panel.append(hint('由本地语义相似的经历线索触发，请核对原件及适用条件。'));
-        if(!p.valid){panel.append(hint('这条历史路径已失效或已停用。'));continue;}
-        if(openGraph)panel.append(button('在图谱中查看路径',()=>openGraph({kind:'trace',recallId:id,nodeId:p.nodeId})));
-        if(p.route.matchedConditions)panel.append(hint('这条路径匹配了 '+p.route.matchedConditions+' 项不同的已核准条件。重复条件只计一次。'));
+        item.append(links);
+        if(p.route.semantic)item.append(hint('由本地语义相似的经历线索触发，请核对原件及适用条件。'));
+        if(!p.valid){item.append(hint('这条历史路径已失效或已停用。'));continue;}
+        if(original?.preview)item.append(text('p',original.preview,'usage-prompt'));
+        if(openGraph)item.append(button('在图谱中查看路径',()=>openGraph({kind:'trace',recallId:id,nodeId:p.nodeId})));
+        if(p.route.matchedConditions)item.append(hint('这条路径匹配了 '+p.route.matchedConditions+' 项不同的已核准条件。重复条件只计一次。'));
         if(p.reason){
-          if(original?.preview)panel.append(text('p',original.preview,'usage-prompt'));
           if(['used','rejected'].includes(original?.disposition)){
             const use=original.disposition==='used'?'Agent 已采用':'Agent 未采用';
-            panel.append(hint(use+(original.reason?' · '+original.reason:'')));
+            item.append(hint(use+(original.reason?' · '+original.reason:'')));
           }
-          panel.append(text('p','连接依据 · '+p.reason),hint('最后一条连接的基础权重 '+p.prior+' · 同场景当前权重 '+Number(p.weight).toFixed(3)));
+          item.append(text('p','连接依据 · '+p.reason),hint('最后一条连接的基础权重 '+p.prior+' · 同场景当前权重 '+Number(p.weight).toFixed(3)));
           if(p.estimate){
             const x=p.estimate;
-            panel.append(hint((x.positive+x.negative?'同场景已有 '+x.positive+' 次确认有帮助，'+x.negative+' 次确认有干扰。':'同场景还没有判断。')+'未采用也可以不评。'),
+            item.append(hint((x.positive+x.negative?'同场景已有 '+x.positive+' 次确认有帮助，'+x.negative+' 次确认有干扰。':'同场景还没有判断。')+'未采用也可以不评。'),
               hint('这次若确认有帮助，权重预计为 '+x.helped.toFixed(3)+'。若确认有干扰，预计为 '+x.harmed.toFixed(3)+'。'));
           }
         }
@@ -421,12 +426,12 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
           if(v!==auth||!panel.isConnected)return;
           await send({action:'rate',recallId:id,nodeId:p.nodeId,vote,confirmed:true});await refresh();
         };
-        if(p.decision)panel.append(line(text('span',p.decision.vote===1?'已确认有帮助':'已确认有干扰'),button('撤回这次判断',async()=>{
+        if(p.decision)item.append(line(text('span',p.decision.vote===1?'已确认有帮助':'已确认有干扰'),button('撤回这次判断',async()=>{
           await send({action:'withdraw',voteId:p.decision.id});await refresh();
         })));
-        else if(p.canVote)panel.append(line(button('连接有帮助',()=>rate('helped')),button('连接有干扰',()=>rate('harmed'))));
-        else if(p.reason&&!p.full)panel.append(hint('当前仅交付了部分材料。请读到原件后再评价连接。'));
-        else if(p.reason&&!p.independent)panel.append(hint('当前任务参与提供了这次经历的依据，不能用于独立评价。'));
+        else if(p.canVote)item.append(line(button('连接有帮助',()=>rate('helped')),button('连接有干扰',()=>rate('harmed'))));
+        else if(p.reason&&!p.full)item.append(hint('当前仅交付了部分材料。请读到原件后再评价连接。'));
+        else if(p.reason&&!p.independent)item.append(hint('当前任务参与提供了这次经历的依据，不能用于独立评价。'));
       }
     };
     void refresh().catch(()=>{if(v===auth){panel.hidden=false;panel.replaceChildren(hint('经历路径暂时无法读取。'));}});

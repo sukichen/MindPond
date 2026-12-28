@@ -10,8 +10,15 @@ export const hiddenWitnesses=`(SELECT w.episode FROM episode_witnesses w
   WHERE x.seq IS NULL)`;
 export const visibleEpisodes=`(SELECT ep.* FROM memory_episodes ep
   WHERE NOT EXISTS (SELECT 1 FROM ${hiddenWitnesses} hidden WHERE hidden.episode=ep.id))`;
+// A vote is attached to the last link, but depends on every point in the
+// route that earned it. The voting task can outlive a witness on an earlier
+// hop. Keep independent votes on the same link visible during that closure.
 export const visibleVotes=`(SELECT v.* FROM episode_votes v
-  JOIN memory_usage_items c ON c.recall_id=v.receipt ${contextJoin} WHERE x.seq IS NOT NULL)`;
+  JOIN memory_usage_items c ON c.recall_id=v.receipt ${contextJoin} WHERE x.seq IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM episode_vote_path p JOIN episode_links l ON l.id=p.link
+      JOIN ${hiddenWitnesses} h ON h.episode IN (l.src,l.dst)
+      WHERE p.vote=v.id))`;
 
 /**
  * Derived state only. An episode never owns a copy of a canonical body.
@@ -27,7 +34,6 @@ CREATE TABLE IF NOT EXISTS episode_settings(
   half_life INTEGER NOT NULL DEFAULT 0 CHECK(half_life BETWEEN 0 AND 3650),
   revision INTEGER NOT NULL DEFAULT 1
 );
-
 
 CREATE TABLE IF NOT EXISTS memory_episodes(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,

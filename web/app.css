@@ -679,7 +679,7 @@
 #episodeBody .row>label input,#episodeBody .row>label select {width:100%;min-width:0}
 #episodeError {padding:12px 22px;background:#fff2e6;color:#803913;font-size:14px}
 .episode-block {background:var(--wash);border:1px solid var(--line);border-radius:12px;padding:16px;line-height:1.6;overflow-wrap:anywhere}
-.episode-block>*+* {margin-top:10px}
+.episode-block>*+*,.episode-path>*+* {margin-top:10px}
 .episode-block p {white-space:pre-wrap}
 .episode-list {display:grid;gap:12px;min-width:0}
 .choice-summary,.choice-notes,.choice-case {font-size:14px;line-height:1.65}
