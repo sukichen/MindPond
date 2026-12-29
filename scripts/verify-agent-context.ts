@@ -59,6 +59,12 @@ async function connect(service:ReturnType<typeof createMemoryMcpServer>|ReturnTy
   return {raw,call,action,tools};
 }
 
+function structured(input:unknown):Record<string,unknown>{
+  assert(input&&typeof input==='object'&&!Array.isArray(input),'missing structured reply');
+  // Drop undefined properties as the network transport does.
+  return JSON.parse(JSON.stringify(input));
+}
+
 // Keep all machine constraints, exact enum spelling/order and annotations.
 const uuid=z.toJSONSchema(z.uuid()).pattern;
 function contract(tools:Tool[]){
@@ -74,6 +80,13 @@ try{
   const routedIdentity=await memory.raw('memory_action',{tool:'memory_identity'});
   assert.deepEqual(routedIdentity.structuredContent,directIdentity.structuredContent);
   assert.deepEqual(toolJson(routedIdentity,'ok').identity,toolJson(directIdentity,'ok').identity);
+  const identityText=toolJson(directIdentity,'ok');
+  const {identity:memoryBadge,memoryProtocol,source,unidentifiedCallsDenied,...memoryFields}=structured(directIdentity.structuredContent);
+  assert.equal(memoryProtocol,identityText.identity.protocol);
+  assert.equal(source,identityText.identity.source);
+  assert.equal(unidentifiedCallsDenied,true);
+  const {identity:memoryIdentity,...textFields}=identityText;
+  assert.deepEqual(memoryFields,textFields,'structured-only hosts get owner, offices, hints, delegation and notice');
   const description=await memory.raw('memory_action',{tool:'memory_identity',describe:true});
   assert(!description.structuredContent&&toolJson(description,'ok').inputSchema);
   assert((await memory.raw('memory_action',{tool:'memory_identity',arguments:{diagnosticId:'bad'}})).isError);
@@ -111,7 +124,20 @@ try{
   assert((await office.raw('memory_get',{nodeId:'anything'})).isError);
   const sync=await office.raw('role_sync'),prior=await legacy.raw('role_sync');
   const current=toolJson(sync,'ok'),old=toolJson(prior,'ok');
-  assert.deepEqual(sync.structuredContent,prior.structuredContent);
+  // The receipt must stay identical across catalogs. Guidance and
+  // descriptions are the actual presentation for the selected catalog.
+  function verifySync(reply:typeof sync){
+    const {identity:roleProfile,...state}=toolJson(reply,'ok');
+    const {identity,profileChanged,...visible}=structured(reply.structuredContent);
+    assert(Array.isArray(reply.content));
+    const badge=reply.content[1];
+    assert(badge.type==='text');
+    assert.equal(profileChanged,JSON.parse(badge.text).profileChanged);
+    assert.deepEqual(identity,memoryBadge);
+    assert.deepEqual(visible,{...state,roleProfile});
+    return {identity,pondId:visible.pondId,state:visible.state};
+  }
+  assert.deepEqual(verifySync(sync),verifySync(prior));
   for(const key of ['identity','controlRequests','guidance','waitRecovery','contacts','assignments','processing'])
     assert.deepEqual(current[key],old[key],key);
   assert(jsonBytes(sync)<jsonBytes(prior));
@@ -121,6 +147,8 @@ try{
   assert(!poll.guidance&&jsonBytes(poll)<jsonBytes(current));
   assert.match(poll.instructions,/pause\/stop/);
   assert.deepEqual(poll.identity,current.identity);
+  verifySync(await office.raw('role_sync',{includeGuidance:false}));
+  verifySync(await lean.raw('role_sync'));
   console.log('PASS Office declarations and empty recovery',jsonBytes(legacy.tools),jsonBytes(office.tools),jsonBytes(prior),jsonBytes(sync));
 
   const dimensionPolicy=await f.graph.getDimensionPolicy();
@@ -293,6 +321,10 @@ try{
     assert(jsonBytes(head)<=budget);
     const pointer=toolJson(head,'ok');
     assert(pointer.paged&&pointer.nextCall.tool==='office_context');
+    const structuredHead=structured(head.structuredContent);
+    assert.equal(structuredHead.paged,true);
+    assert.deepEqual(structuredHead.identity,memoryBadge);
+    assert.deepEqual(structuredHead.nextCall,pointer.nextCall);
     let next=pointer.nextCall.arguments,text='',count=0;
     assert((await office.raw('office_context',next,'another-chat')).isError,'pages are binding-scoped');
     while(next){
@@ -309,6 +341,12 @@ try{
       assert(++count<80,'a page must not keep the old 70-character cap');
     }
     assert.equal(Buffer.byteLength(text),pointer.totalBytes);
+    const large={...pointer.nextCall.arguments,responseBudgetBytes:8192};
+    const wide=await office.raw('office_context',large);
+    const prefix=toolJson(wide,'ok').text;
+    assert(jsonBytes(wide)<=8192&&prefix.length>1024);
+    assert(text.startsWith(prefix));
+    assert((await office.raw('office_context',{...large,characters:8193})).isError);
     const snapshot=JSON.parse(text);
     const identity=toolJson(snapshot,'ok').identity;
     assert.equal(identity.introduction,introduction);
@@ -318,6 +356,82 @@ try{
     assert.equal(badge.mindpondIdentity.introduction,undefined);
   }
   console.log('PASS complete Office snapshots, tight UTF-8 budgets, escaped JSON, surrogate boundaries and chat isolation');
+  const pending=await f.graph.officeCollaboration.requestControl({roleId:f.roleId,action:'pause',reason:'Hold for review'},f.admin);
+  const paused=await office.raw('role_sync',{responseBudgetBytes:65536});
+  verifySync(paused);
+  assert.equal(toolJson(paused,'ok').controlRequests[0].id,pending.id);
+  // A response can fit in one channel but not both. Rechecking the
+  // same work must not consume an entire set of response slots.
+  const medium=jsonBytes({content:paused.content})+1100;
+  assert(medium<jsonBytes(paused));
+  const repeat=()=>office.raw('role_sync',{responseBudgetBytes:medium});
+  const mid=await repeat(),midInfo=structured(mid.structuredContent);
+  assert(jsonBytes(mid)<=medium);
+  assert.deepEqual(mid.content,paused.content);
+  assert.equal(midInfo.paged,true);
+  assert.deepEqual(midInfo.pendingControl,{id:pending.id,action:'pause'});
+  const pageCount=async()=>(await f.db.get('SELECT COUNT(*) n FROM office_response_pages'))!.n;
+  const beforeRepeat=await pageCount();
+  for(let n=0;n<34;n++){
+    const retry=await repeat();
+    assert(!retry.isError&&jsonBytes(retry)<=medium);
+    assert.deepEqual(structured(retry.structuredContent).nextCall,midInfo.nextCall);
+  }
+  assert.equal(await pageCount(),beforeRepeat);
+  const limited=await office.raw('role_sync',{responseBudgetBytes:2048});
+  const pausedPage=toolJson(limited,'ok');
+  assert(jsonBytes(limited)<=2048);
+  assert.deepEqual(pausedPage.pendingControl,{id:pending.id,action:'pause'});
+  const structuredPage=structured(limited.structuredContent);
+  assert.deepEqual(structuredPage.pendingControl,pausedPage.pendingControl);
+  assert.deepEqual(structuredPage.nextCall,pausedPage.nextCall);
+  assert.deepEqual(structuredPage.identity,memoryBadge);
+  const continuationId=(info:Record<string,unknown>)=>{
+    const id=structured(structured(info.nextCall).arguments).id;
+    assert(typeof id==='string'&&id.length>0);
+    return id;
+  };
+  const pageId=continuationId(midInfo);
+  assert.equal(pageId,pausedPage.id);
+  const shorterPage=toolJson(await office.raw('office_context',{...pausedPage.nextCall.arguments,characters:64}),'ok');
+  assert.equal(shorterPage.text.length,64);
+  assert.equal(shorterPage.nextPage.characters,64);
+  // A nearly expired handle must not shorten a new recovery attempt, and
+  // polling must not prolong the original handle's retention.
+  const expires=Date.now()+30000;
+  const expiry=async()=>(await f.db.get('SELECT expires_at FROM office_response_pages WHERE id=?',[pageId]))?.expires_at;
+  await f.db.run('UPDATE office_response_pages SET expires_at=? WHERE id=?',[expires,pageId]);
+  const fresh=structured((await repeat()).structuredContent);
+  assert.notEqual(continuationId(fresh),pageId);
+  assert.equal(await expiry(),expires);
+  await f.db.run('UPDATE office_response_pages SET expires_at=0 WHERE id=?',[pageId]);
+  assert((await office.raw('office_context',pausedPage.nextCall.arguments)).isError);
+  await f.graph.officeCollaboration.host({action:'ack',requestId:pending.id,outcome:'acknowledged',evidence:'Stopped for review'},f.host);
+  const after=await office.raw('role_sync',{responseBudgetBytes:2048});
+  const live=toolJson(after,'ok');
+  assert(live.paged&&live.id!==continuationId(fresh));
+  assert.equal(live.pendingControl,undefined);
+  assert.equal(structured(after.structuredContent).pendingControl,undefined);
+  assert.deepEqual(toolJson(await office.raw('role_sync',{responseBudgetBytes:65536}),'ok').controlRequests,[]);
+  const stop=await f.graph.officeCollaboration.requestControl({roleId:f.roleId,action:'stop',reason:'New request during high load'},f.admin);
+  const expectedControl={id:stop.id,action:'stop'};
+  const {actor}=(await f.db.get('SELECT actor FROM office_response_pages WHERE id=?',[live.id]))!;
+  const used=async()=>(await f.db.get('SELECT COUNT(*) n FROM office_response_pages WHERE actor=?',[actor]))!.n;
+  for(let n=await used();n<32;n++)
+    await f.db.run('INSERT INTO office_response_pages VALUES(?,?,?,?)',['busy-'+n,actor,'{}',Date.now()+3600000]);
+  const busy=await repeat(),busyInfo=structured(busy.structuredContent);
+  assert(jsonBytes(busy)<=medium);
+  assert.equal(toolJson(busy,'ok').controlRequests[0].id,stop.id);
+  assert.equal(busyInfo.incomplete,true);
+  assert.deepEqual(busyInfo.pendingControl,expectedControl);
+  assert.equal(busyInfo.nextCall,undefined);
+  const blocked=toolJson(await office.raw('role_sync',{responseBudgetBytes:2048}),'error').error;
+  assert.equal(blocked.code,'temporarily_unavailable');
+  assert.deepEqual(blocked.details.pendingControl,expectedControl);
+  assert.match(blocked.nextAction,/Pause work/);
+  assert.equal(toolJson(await office.raw('role_sync',{responseBudgetBytes:65536}),'ok').controlRequests[0].id,stop.id);
+  assert.equal(await used(),32);
+  console.log('PASS either result channel preserves controls, role profile, page continuation and binding receipt');
 }finally{
   for(const end of close.reverse())await end();
   await f[Symbol.asyncDispose]();

@@ -11,7 +11,7 @@ import { trustedDomainSet } from './trust.js';
 import { MindPondError } from './errors.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { stableJSON } from './growth.js';
-import { previewText } from './office-context.js';
+import { MAX_OFFICE_PAGE_CHARACTERS, previewText } from './office-context.js';
 import { officeWaitCapacity } from './office-wait-policy.js';
 import fs from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
@@ -305,27 +305,68 @@ export class OfficeCollaboration {
             end--;
         return { id: i.id, text: text.slice(offset, end), offset, nextOffset: end < text.length ? end : null, nextPage: end < text.length ? {action:'page',id:i.id,offset:end,characters:i.characters??1024} : null, totalCharacters: text.length, encoding: 'JSON text; concatenate all pages before parsing' };
     }
-    async boundResponse(result: CallToolResult, budget: number, a: TrustedCallContext) {
+    async boundResponse(result: CallToolResult, budget: number, a: TrustedCallContext, sync?:Row) {
+        // A structured-only client must be able to obey controls and recover
+        // guidance without consulting the text channel. Keep the original
+        // receipt so Office and Memory still identify exactly the same chat.
+        const fits=(r:CallToolResult)=>Buffer.byteLength(JSON.stringify(r))<=budget;
+        if(sync&&result.structuredContent){
+            const {identity:roleProfile,...state}=sync;
+            const dual={...result,structuredContent:{...state,roleProfile,...result.structuredContent}};
+            if(fits(dual))return dual;
+        }
+        // Store only the original snapshot, not two copies of the profile,
+        // guidance, or messages. Readers reconstruct a normal MCP response.
         const payload = JSON.stringify(result), bytes = Buffer.byteLength(payload);
-        if (bytes <= budget)
+        if ((!sync||!result.structuredContent) && bytes <= budget)
             return result;
+        const first=sync?.controlRequests?.[0];
+        const control=first?{pendingControl:{id:first.id,action:first.action}}:{};
+        const noSpace=(reason:string):CallToolResult=>{
+            if(!sync)throw new MindPondError('temporarily_unavailable',reason);
+            // A second projection must not crowd out an inline role sync.
+            // Never imply that a receipt alone authorizes continued work.
+            const nextAction='Pause work. Read the full text or retry role_sync with a larger responseBudgetBytes (max 65536) or later.';
+            if(bytes<=budget){
+                const inline={...result,structuredContent:{...result.structuredContent,...control,incomplete:true,nextAction}};
+                if(fits(inline))return inline;
+                // Only role_sync already has the full profile in its first block.
+                const single={...inline,content:result.content.slice(0,1)};
+                if(sync.identity&&fits(single))return single;
+            }
+            throw new MindPondError('temporarily_unavailable',reason,{nextAction,details:control});
+        };
         return this.write(async () => {
-            const actor = this.responseActor(a), id = randomUUID();
-            await this.db.run('DELETE FROM office_response_pages WHERE expires_at<=?', [this.clock()]);
-            if ((await this.db.get<Row>('SELECT COUNT(*) n FROM office_response_pages WHERE actor=?', [actor]))!.n >= 32)
-                throw new MindPondError('temporarily_unavailable', 'Read or wait for earlier response pages to expire');
-            const total = await this.db.get('SELECT COUNT(*) n,COALESCE(SUM(length(CAST(payload AS BLOB))),0) bytes FROM office_response_pages');
-            if (total.n >= 512 || total.bytes + bytes > 16 * 1024 * 1024)
-                throw new MindPondError('temporarily_unavailable', 'Response storage is full; retry later');
-            await this.db.run('INSERT INTO office_response_pages VALUES(?,?,?,?)', [id, actor, payload, this.clock() + 3600000]);
-            const characters=1024;
+            const actor=this.responseActor(a),now=this.clock();
+            await this.db.run('DELETE FROM office_response_pages WHERE expires_at<=?', [now]);
+            // Polls reauthorize and reconstruct the whole response first.
+            // Share only an identical snapshot in this exact scope. Never
+            // extend the lifetime of a handle already handed out.
+            const reusable=sync?await this.db.get<{id:string}>(`SELECT id FROM office_response_pages
+                WHERE actor=? AND expires_at>? AND payload=? LIMIT 1`,[actor,now+60000,payload]):undefined;
+            const id=reusable?.id??randomUUID();
+            if(!reusable){
+                if ((await this.db.get<Row>('SELECT COUNT(*) n FROM office_response_pages WHERE actor=?', [actor]))!.n >= 32)
+                    return noSpace('Read or wait for earlier response pages to expire');
+                const total = await this.db.get('SELECT COUNT(*) n,COALESCE(SUM(length(CAST(payload AS BLOB))),0) bytes FROM office_response_pages');
+                if (total.n >= 512 || total.bytes + bytes > 16 * 1024 * 1024)
+                    return noSpace('Response storage is full; retry later');
+                await this.db.run('INSERT INTO office_response_pages VALUES(?,?,?,?)', [id, actor, payload, now + 3600000]);
+            }
+            const characters=Math.min(budget,MAX_OFFICE_PAGE_CHARACTERS);
             const nextCall={tool:'office_context',arguments:{action:'page',id,offset:0,characters,responseBudgetBytes:budget}};
+            const notice=first?'Pending control. Pause work and read all pages before acting. Snapshot expires within an hour.':
+                'Snapshot expires within an hour. Read pages before repeating a mutation. Recheck role_sync before new work.';
             const response:CallToolResult={ ...(result.isError ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify({
-                paged:true,id,tool:nextCall.tool,action:'page',offset:0,characters,nextCall,totalBytes:bytes,
-                notice:'Snapshot for one hour. Read pages before repeating a mutation. Recheck role_sync before new work.',
+                paged:true,id,tool:nextCall.tool,action:'page',offset:0,characters,nextCall,totalBytes:bytes,...control,notice,
             }) }] };
-            if(result.structuredContent&&Buffer.byteLength(JSON.stringify({...response,structuredContent:result.structuredContent}))<=budget)
-                response.structuredContent=result.structuredContent;
+            if(result.structuredContent){
+                const pointer={...result.structuredContent,paged:true,nextCall,...control,notice};
+                // Keep an inline text reply when adding only the structured
+                // pointer still fits. Otherwise both channels point to one page.
+                if(bytes<=budget&&fits({...result,structuredContent:pointer}))return {...result,structuredContent:pointer};
+                if(fits({...response,structuredContent:pointer}))response.structuredContent=pointer;
+            }
             // Keep whole human guidance visible when it fits, even if the large payload needs paging.
             for(const entry of result.content??[]){
                 if(entry.type!=='text')continue;

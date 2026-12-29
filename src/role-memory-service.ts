@@ -184,11 +184,15 @@ export function createOwnerMemoryServer(graph: GraphMemory, options: {
                 const diagnosticRecorded=args.diagnosticId?Boolean(binding&&
                     await graph.officeModelChecks.record(args.diagnosticId,binding,'memory','observed',{retrieval})):undefined;
                 const common=chatIdentityReceipt({binding,hostId:snapshot.hostId,chat,connectionScoped});
-                const payload={...data as {pondId:string},diagnosticRecorded,...(retrieval?{retrieval}:{}),identity:{...common,protocol:ROLE_MEMORY_PROTOCOL,
+                const details={...data as {pondId:string},diagnosticRecorded,...(retrieval?{retrieval}:{})};
+                const payload={...details,identity:{...common,protocol:ROLE_MEMORY_PROTOCOL,
                     mode:owner.kind==='agent'?'role':connectionScoped?'unbound_connection':'unbound_chat',
                     unidentifiedCallsDenied:true,source:snapshot.source}};
+                // Some hosts expose only structuredContent to the model. Keep
+                // the shared Office/Memory binding receipt byte-for-byte stable.
                 return {content:[{type:'text' as const,text:JSON.stringify(payload)}],
-                    structuredContent:{pondId:payload.pondId,identity:common,...(retrieval?{retrieval}:{})}};
+                    structuredContent:{...details,identity:common,memoryProtocol:ROLE_MEMORY_PROTOCOL,
+                        source:snapshot.source,unidentifiedCallsDenied:true}};
             }
             catch (e) {
                 return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify({ error: toStructuredError(e) }) }] };

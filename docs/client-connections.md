@@ -122,6 +122,10 @@ OpenCode 对应使用 `MINDPOND_OPENCODE_TOKEN` 并运行 `opencode`。这只影
 4. 在同一个 Codex/OpenCode 中新建另一个聊天，再查询身份；未绑定的新聊天应为人类，不能继承前一个聊天的角色。重新打开原聊天应恢复原角色。
 5. 网页“角色与申请 → 角色目录 → 点击角色 → 当前连接”应显示对应宿主和真实聊天ID。调换办公室后，Memory 的可访问办公室立即跟随。
 
+部分宿主只把 MCP 的 `structuredContent` 或 `content` 其中一份交给模型。只读结构化结果时，`memory_identity.owner` 表示记忆归属，`role_sync.roleProfile` 是角色资料，`identity` 仍是跨服务核对用的绑定凭据。自行接入时只向模型呈现一个完整版本，避免把两份内容重复放进上下文。
+
+看到 `pendingControl` 先暂停工作。遇到 `paged:true`，用 `nextCall` 读取第一页，之后按 `nextPage` 续读，拼接各页 `text` 再解析 JSON。快照中的 `content[0].text` 是完整业务结果。页面按实际字节预算装入，可用 `characters` 指定更小的页。相同权限下重复同步可能复用内容完全一致的快照，复用不会延长有效期。若返回 `incomplete:true`，读取本次完整正文或按 `nextAction` 重新同步，读完控制请求和指引后再行动。
+
 `identity_required` 表示缺少可靠聊天身份，需要排查元数据或插件；它不表示普通聊天必须先申请角色。若 `pondId` 不一致，先修正两个 MCP 的地址/数据库。若协议不是 `mindpond.layered-memory.v2`，先核对实际运行的 MCP 程序版本并重连。
 
 ## 可选：使用 CLI 配置包启动

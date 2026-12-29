@@ -5,6 +5,9 @@ import {MindPondError} from './errors.js';
 export function jsonBytes(value: unknown) { return Buffer.byteLength(JSON.stringify(value)); }
 
 type Page={id:string;text:string;offset:number;totalCharacters:number};
+// An upper bound for reads. fitOfficePage still accounts for UTF-8
+// and all layers of escaped MCP framing in the caller's byte budget.
+export const MAX_OFFICE_PAGE_CHARACTERS=8192;
 /** Fit a *read* of an already scoped snapshot. Account for the identity badge
  * and both layers of JSON escaping. Never cache another pointer to a page. */
 export function fitOfficePage(result:CallToolResult,page:Page,budget:number,characters=1024){

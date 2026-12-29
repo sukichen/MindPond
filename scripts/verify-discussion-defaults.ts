@@ -22,12 +22,15 @@ try{
  const {base} = network;
  client=new Client({name:'synthetic-defaults',version:'1'});await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}));
  let author='b';
+ const context=(await client.listTools()).tools.find(t=>t.name==='office_context')!;
+ const maxCharacters=(context.inputSchema.properties?.characters as {maximum:number}).maximum;
+ assert(maxCharacters>=1024);
  const raw=(name:string,args:any={},chat=author)=>client!.callTool({name,arguments:args,_meta:{threadId:chat}});
  let responseSnapshots=0;
  const call=async(name:string,args:any={},chat=author)=>{
   const result:any=await raw(name,args,chat);assert(!result.isError,JSON.stringify(result));let data=toolJson(result);
   if(data.paged){
-   responseSnapshots++;assert(data.characters<=1024,'suggested page size must satisfy the public schema');
+   responseSnapshots++;assert(data.characters<=maxCharacters,'suggested page size must satisfy the public schema');
    let command=data.nextCall,text='';
    while(command){const result:any=await raw(command.tool,command.arguments,chat);assert(!result.isError,JSON.stringify(result));const page=toolJson(result);assert(!page.paged,'continuations must not recursively page themselves');text+=page.text;command=page.nextPage?{tool:'office_context',arguments:page.nextPage}:null;}
    data=JSON.parse(JSON.parse(text).content[0].text);

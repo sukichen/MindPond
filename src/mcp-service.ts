@@ -236,6 +236,7 @@ function tool(name: string, description: string, shape: any, handler: (args: any
       if(roleIdentity&&!released){
         const revision=String(roleIdentity.profileRevision)+':'+String(roleIdentity.bindingEpoch);
         const changed=seenRoleProfiles.get(roleIdentity.bindingId)!==revision;
+        if(structuredContent)structuredContent.profileChanged=changed;
         const page=name==='office_context'&&args.action==='page';
         if(!page){
           if(seenRoleProfiles.size>=256)seenRoleProfiles.clear();
@@ -253,7 +254,8 @@ function tool(name: string, description: string, shape: any, handler: (args: any
       if(committedSend)return result; // Complete inbox delivery is intentional; do not replace it with a get/page round trip.
       if(name==='office_discussion'||name==='office_script'||name==='office_artifact'||name==='office_clone')return result; // Own bounded pages; never persist ephemeral posts or downloadable source in generic response caches.
       if(name==='office_context'&&args.action==='page')return fitOfficePage(result,data,args.responseBudgetBytes??16384,args.characters);
-      if(name.startsWith('office_')||name==='role_sync')return graphMemory.officeCollaboration.boundResponse(result,args.responseBudgetBytes??16384,current);
+      if(name.startsWith('office_')||name==='role_sync')return graphMemory.officeCollaboration.boundResponse(
+        result,args.responseBudgetBytes??16384,current,name==='role_sync'?data:undefined);
       return result;
       });
     } catch (err) {
