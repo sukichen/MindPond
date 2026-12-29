@@ -165,6 +165,25 @@ try{
  assert.deepEqual((await hints()).records.map((r:any)=>r.stage).sort(),['delivered','selected']);
  await graph.reminders.review(reminderId,false);
  assert.deepEqual((await hints()).records,[]);
+ // Deterministically take the next write slot immediately after a search
+ // commits. The event and its receipt must still refer to the same task.
+ const receipts=graph['history'],record=receipts.recordRecall;
+ try{
+  receipts.recordRecall=async(...args)=>{
+   const receipt=await record.apply(receipts,args);
+   await graph.roleContinuity.assign({roleId},{key:'next-focus',goal:'Start independent work',start:true});
+   return receipt;
+  };
+  const shifted=await call('memory_search',{query:'Capability source',limit:20});
+  assert(shifted.results.some((r:any)=>r.id===a.id));
+  const delivery=await graph.manageUsage({action:'detail',itemId:shifted.recallId},admin) as any;
+  assert.equal(delivery.context.focus.uid,assignment.uid);
+  const events=await graph.knowledge.run({action:'effects',space:'role:'+roleId,id:a.id},admin);
+  const pinned=events.records.filter((r:any)=>r.stage==='recalled'&&r.recallId===shifted.recallId);
+  assert.deepEqual(pinned.map((r:any)=>r.uid),[assignment.uid]);
+  assert(events.records.every((r:any)=>r.uid===assignment.uid));
+ }finally{receipts.recordRecall=record;}
+ console.log('PASS a task switch after delivery cannot move a recall event to the next task');
  await graph.taskRecording.configure({mode:'basic',expectedRevision:1},admin);
  assert.equal((await receiptContext()).focus,null,'end of the recording window removes the task pointer');
  assert.equal((await graph.knowledge.run({action:'effects',space:'role:'+roleId},admin)).records.length,0);

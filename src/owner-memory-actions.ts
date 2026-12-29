@@ -1,7 +1,7 @@
 /** Advanced operations share the exact identity/authorization boundary of the
  * small direct catalog. Schemas are fetched on demand, not repeated in prompts. */
 import {describeCuratorStep} from './core/role-memory-catalog.js';
-import {conciseEntry} from './core/mcp-recall.js';
+import {conciseEntry,duplicatePreview} from './core/mcp-recall.js';
 import { expandDescription, expandShape, expandBatch, normalizeExpansion } from './core/memory-expansion.js';
 import {z} from 'zod';
 import type {GraphMemory,MemoryNode,MemoryWriteHooks} from './core/graph-memory.js';
@@ -29,7 +29,7 @@ interface Options {
   execute:(name:string,args:unknown,o:Actor,g:Guard)=>Promise<unknown>;
   context:(o:Actor,officeId?:string)=>Promise<DomainReadContext|undefined>;
   get:(id:string,o:Actor)=>Promise<MemoryNode>;
-  readWindow:(g:Guard)=>ReadWindow|undefined;
+  readWindow:(g:Guard)=>Promise<ReadWindow|undefined>;
   associationHooks:(o:Actor,g:Guard,preview?:boolean)=>MemoryWriteHooks;
   authorizeIncidentAssociations:(id:string,o:Actor,g:Guard)=>Promise<void>;
   assertWritable:(actor:Actor,target:MemoryOwner,nodeId?:string,preview?:boolean)=>Promise<void>;
@@ -93,7 +93,7 @@ export function registerOwnerMemoryActions(api:Options){
     return {...snapshot,nodes:await graph.memoryOwners.labelGraphNodes(snapshot.nodes)};
   });
   tool('memory_expand',expandDescription,expandShape,async(a,o,g)=>{
-    const window=api.readWindow(g);
+    const window=await api.readWindow(g);
     const input=normalizeExpansion(a);
     const scope=await context(o);
     const grants=scope??{operatorAll:api.operatorAll(o)},hostId=o.kind+':'+o.id;
@@ -145,13 +145,15 @@ export function registerOwnerMemoryActions(api:Options){
     return graph.getProfileHistory(a.membershipId,await context(o));
   });
   action('memory_export','Export authorized complete Markdown records with versions and sources. Stable cursor; not a database backup.',{...scope,afterId:id.optional(),limit:page.limit,maxBytes:z.number().int().min(1024).max(2000000).optional(),includeEvents:z.boolean().optional()},async(a,o)=>graph.exportMemory(await context(o,a.officeId)??{}, {...a,operatorAll:api.operatorAll(o)&&!a.officeId}));
-  action('memory_save_validate','Preview saving, anchors, possible duplicates and linkReview from recent task reads. No writes. Check originals before using a target in related[].',{...api.write,anchors:z.unknown().optional(),related:api.related,...scope,idempotencyKey:key.optional()},async(a,o,g)=>{
-    const workingReads=api.readWindow(g)?.snapshot();
+  action('memory_save_validate','Preview saving, anchors, possible duplicates and linkReview from recent task reads. No writes. Check originals before using a target in related[]. diagnostics:true adds lookup paths and scores.',{...api.write,anchors:z.unknown().optional(),related:api.related,...scope,idempotencyKey:key.optional(),diagnostics:z.boolean().optional()},async(a,o,g)=>{
+    const workingReads=(await api.readWindow(g))?.snapshot();
     const target=api.writeTarget(o,a.officeId);await g();await api.assertWritable(o,target,undefined,true);
     const dimensions=a.dimensions??[(await graph.getDimensionPolicy()).defaultDimension];
-    const {officeId,...input}=a;
+    const {officeId,diagnostics=api.detailedCatalog,...input}=a;
     const {domain,...preview}=await graph.validateMemorySave({...input,dimensions,domain:await graph.memoryOwners.domain(target,false),layeredAssociations:true,memberships:dimensions.map((memoryType:string)=>({spaceId:'memory',memoryType}))},{...associationHooks(o,g,true),workingReads});
-    return {...preview,owner:target};
+    const {possibleExisting}=preview;
+    return {...preview,owner:target,possibleExisting:diagnostics?possibleExisting:
+      {...possibleExisting,results:possibleExisting.results.map(duplicatePreview)}};
   });
   action('memory_improvement_list','Read pending correction/co-use suggestions in authorized knowledge; suggestions are not automatic edits.',{limit:page.limit},async(a,o)=>({signals:await graph.listImprovementSignals(await context(o),a.limit)}));
   action('memory_improvement_resolve','Record a reviewed/deferred/dismissed suggestion after checking its evidence. Does not edit knowledge.',{signalId:id,status:z.enum(['reviewed','deferred','dismissed']),reason},async(a,o,g)=>graph.resolveImprovementSignal({...a,context:await context(o)},g));

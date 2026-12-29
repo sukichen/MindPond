@@ -3,6 +3,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import {modelLabel} from '../core/run-environment.js';
 import {reminderHooks} from './opencode-reminders.js';
+import {compactMemoryTurn} from './opencode-context.js';
 import { MindPondError } from '../core/errors.js';
 /** Host-supplied per-call metadata. Codex emits threadId (not sessionId):
  * forked chats can share a session tree but must have separate role bindings.
@@ -123,22 +124,33 @@ function usageHook(config:()=>Promise<any>){
 export function renderOpenCodeSessionPlugin(options: {
     tokenEnv?: string;
     prefixes?: string[];
+    compactContext?: boolean;
 } = {}) {
     if (options.tokenEnv && !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(options.tokenEnv) || options.prefixes?.some(p => !/^[A-Za-z0-9_.-]+_$/.test(p)))
         throw Error('Invalid host plugin configuration');
     return `import {createHash,createHmac} from 'node:crypto';
 ${canonical.toString()}
 ${signHostSession.toString()}
-${openCodeModels.toString().includes('__name(')?'const __name=fn=>fn;':''}
+${[openCodeModels,compactMemoryTurn].some(fn=>fn.toString().includes('__name('))?'const __name=fn=>fn;':''}
 ${modelLabel.toString()}
 ${openCodeModels.toString()}
 ${usageHook.toString()}
+${compactMemoryTurn.toString()}
 export default async function(host){
  const models=openCodeModels(),usage=usageHook(config);
  const configured=${JSON.stringify(options)};let cached,last=0;
  async function config(){if(!cached||Date.now()-last>2000){const response=await host.client.config.get();if(response.error)throw Error('Cannot read host MCP configuration');cached=response.data;last=Date.now();}return cached;}
  return {
  "chat.message":async input=>models.clear(input.sessionID),
+ "experimental.chat.messages.transform":async(_input,output)=>{
+   // Only configured servers. No extra configuration or network call.
+   if(configured.compactContext===false||!Array.isArray(output?.messages))return;
+   try{
+     const servers=cached?.mcp?.servers||cached?.mcp||{};
+     const prefixes=configured.prefixes??Object.keys(servers).filter(n=>n.toLowerCase().includes('mindpond')&&servers[n]?.url).map(n=>n+'_');
+     compactMemoryTurn(output.messages,prefixes);
+   }catch{/* Keep unrecognized host output intact. */}
+ },
  "chat.params":async input=>models.select(input),
  "event":async({event})=>{if(event.type==='session.idle')models.clear(event.properties.sessionID);await usage(event);},
  "tool.execute.before":async(input,output)=>{
@@ -203,9 +215,11 @@ export default async function(host){
     headers['MCP-Protocol-Version']=hello.protocolVersion;
     await send('notifications/initialized',{});
     if(assignment)return await select(assignment);
-    if(refresh)return await select(refresh);
+   // Match reads from this exact configured server, never a suffix match.
+   const withTool=result=>result&&({...result,readTool:matches[0][0]+'_memory_get'});
+   if(refresh)return withTool(await select(refresh));
     const probe=await select({});
-    if(probe?.enabled)return await select({query,stamp:probe.stamp});
+   if(probe?.enabled)return withTool(await select({query,stamp:probe.stamp}));
   }finally{
     if(headers['Mcp-Session-Id'])await fetch(url,{method:'DELETE',headers,redirect:'error',signal:AbortSignal.timeout(2000)}).catch(()=>{});
   }

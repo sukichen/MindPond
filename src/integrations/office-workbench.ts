@@ -212,7 +212,18 @@ export function officeWorkbench(
       credentialIssuance: !!options.configFile, credentialPolicies, credentialPolicyError, oauth: false
     };
   });
-  route('/connection-template',async req=>{const i=z.object({agentId:z.string().min(1).max(128),identityMode:z.enum(['connection','native']),approvalProfile:codexApprovalProfile.optional()}).strict().parse(req.body);const agent=await graph.offices.agent(i.agentId,operator);if(!agent)throw new MindPondError('not_found','Connection not found');const settings=await graph.offices.settings(operator);if(!settings.mcpUrl)throw new MindPondError('invalid_input','Save the public MCP address first');return officeConnection({host:agent.host,id:agent.id,url:settings.mcpUrl,identityMode:i.identityMode,accountAccess:agent.accountAccess,approvalProfile:i.approvalProfile});});
+  route('/connection-template',async req=>{
+    const i=z.object({
+      agentId:z.string().min(1).max(128),identityMode:z.enum(['connection','native']),
+      leanCatalog:z.boolean().optional(),contextPlugin:z.boolean().optional(),approvalProfile:codexApprovalProfile.optional()
+    }).strict().parse(req.body);
+    const agent=await graph.offices.agent(i.agentId,operator);
+    if(!agent)throw new MindPondError('not_found','Connection not found');
+    const settings=await graph.offices.settings(operator);
+    if(!settings.mcpUrl)throw new MindPondError('invalid_input','Save the public MCP address first');
+    return officeConnection({host:agent.host,id:agent.id,url:settings.mcpUrl,identityMode:i.identityMode,
+      accountAccess:agent.accountAccess,leanCatalog:i.leanCatalog,contextPlugin:i.contextPlugin,approvalProfile:i.approvalProfile});
+  });
   route('/task-registry/assessment',req=>graph.taskRegistry.assess(req.body,operator));
   route('/insights/membership',req=>graph.membershipInsights.run(req.body,operator));
   route('/insights/task',req=>graph.taskInsights.run(req.body,operator));
@@ -353,6 +364,7 @@ export function officeWorkbench(
       .extend({
         personalId: agentConfigurationSchema.shape.principal.optional(),
         identityMode:z.enum(['connection','native']).optional(),
+        leanCatalog:z.boolean().optional(),
         assignmentIds: officeConfigurationSchema.shape.seats
           .unwrap()
           .element.shape.id.array()
@@ -401,7 +413,7 @@ export function officeWorkbench(
       );
       const token=(await fs.readFile(file,'utf8')).trim();
       return {
-        token,...(settings.mcpUrl&&input.identityMode?{download:credentialConnectionDownload({host:agent.host,id:agent.id,url:settings.mcpUrl,token,identityMode:input.identityMode})}:{}),
+        token,...(settings.mcpUrl&&input.identityMode?{download:credentialConnectionDownload({host:agent.host,id:agent.id,url:settings.mcpUrl,token,identityMode:input.identityMode,leanCatalog:input.leanCatalog})}:{}),
         agentId: agent.id,
         notice: '仅这次响应含凭据。请保存到宿主秘密设置，不发送给 agent。重新签发会替换当前凭据。'
       };

@@ -10,6 +10,11 @@ import { stampRecall, type RecallChannel } from './usage-receipt.js';
 import type {RecallIntent} from './usage-context.js';
 import { digest, normalizeSources, stableJSON, textField, type SourceReference } from './growth.js';
 
+/** Local database work only. Runs before the receipt transaction commits. */
+export type RecallDelivery=RecallIntent & {
+  onDelivery?:(id:string,rows:readonly {id:string;updatedAt:number}[])=>Promise<void>;
+};
+
 
 type FeedbackRow = Pick<NodeRow,'domain_kind'|'domain_id'|'session_id'|'superseded_by'> & {
   id: string; present: string | null; disposition: RecallDisposition | null; reason: string | null;
@@ -24,7 +29,7 @@ interface RecallSource extends Pick<GraphMemory,'logAction'> {
 export class RecallHistory {
   constructor(private readonly db: Database, private readonly source: RecallSource) {}
 
-  async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];offsets?:(number|undefined)[];representation?:string;content?:unknown}>,channel:RecallChannel='api',intent:RecallIntent={},plan:ReadPlan={}) {
+  async recordRecall(query:MemoryQuery & {runId?:string;hostId?:string},results:SearchResult[],authorize?:()=>Promise<void>,presented?:Array<{evidence?:string[];offsets?:(number|undefined)[];representation?:string;content?:unknown}>,channel:RecallChannel='api',intent:RecallDelivery={},plan:ReadPlan={}) {
     const recallId = crypto.randomUUID();
     const resultIds = results.map((result,i) => {
       const row=presented?.[i];
@@ -58,6 +63,7 @@ export class RecallHistory {
         [recallId, query.runId ?? null, query.hostId ?? null, queryHash, stableJSON(resultIds), Date.now()]
       );
       await stampRecall(this.db, recallId, query, channel, results.some(result=>result.depth>0),intent);
+      await intent.onDelivery?.(recallId,resultIds);
       await this.source.episodes.stamp(recallId,query,results,plan);
       await this.source.logAction({ action: 'memory_recalled', reason: stableJSON({ recallId, runId: query.runId ?? null, resultCount: resultIds.length }) });
       // Log only delivered records, after the context budget has been applied.

@@ -10,6 +10,7 @@ import {initKnowledge} from './insights-knowledge-schema.js';
 import {cloneChanges} from './insights-knowledge-clones.js';
 import {fieldObservation,policyFor,repeatThreshold} from './knowledge-policy.js';
 import {endorse} from './knowledge-review-store.js';
+import {currentImpact,impactOptions} from './usage-impact.js';
 
 const words=new Intl.Segmenter('und',{granularity:'word'});
 const id=z.string().trim().min(1).max(180),rev=z.number().int().nonnegative();
@@ -90,11 +91,12 @@ export class KnowledgeInsights {
   async observe(signal:KnowledgeSignal){
     if(signal.access.owner.kind!=='agent')denied();
     const roleId=signal.access.owner.id;
-    if(!signal.ids.length||!(await this.active(roleId)))return false;
+    const observed=signal.ids.length?await this.active(roleId):null;
+    if(!observed)return false;
     return this.write(async()=>{
       await signal.guard();
       const run=await this.active(roleId);
-      if(!run||signal.binding&&run.fence!==signal.binding)return false;
+      if(!run||run.id!==observed.id||signal.binding&&run.fence!==signal.binding)return false;
       const offices=await this.offices(signal.access);
       const rows=await this.db.all(`SELECT n.id,n.updated_at version,n.content,
           CASE WHEN r.role_id IS NOT NULL THEN 'role:'||r.role_id ELSE 'office:'||o.office_id END space
@@ -349,7 +351,12 @@ export class KnowledgeInsights {
         (SELECT a.verdict FROM task_assessments a WHERE a.uid=r.uid AND a.version=paired.version
           ORDER BY a.revision DESC LIMIT 1) deliveryVerdict,
         CASE WHEN x.focus->>'uid'=r.uid AND x.focus->>'runId'=e.run_id THEN c.recall_id END recallId,
-        fback.reason usageReason,
+        fback.reason usageReason,u.marks usageMarks,
+        CASE WHEN fback.memory_id IS NOT NULL AND x.seq IS NOT NULL THEN (
+          SELECT o.value->>'context' FROM memory_use_reports mr,json_each(mr.payload,'$.observations') o
+          WHERE mr.recall_id=m.id AND o.value->>'memoryId'=fback.memory_id
+            AND o.value->>'disposition'=fback.disposition AND o.value->>'context' IS NOT NULL
+          ORDER BY mr.created_at DESC,mr.rowid DESC LIMIT 1) END usageSituation,
         (SELECT a.verdict FROM task_deliveries t LEFT JOIN task_assessments a USING(uid,version)
           WHERE t.uid=r.uid ORDER BY t.version DESC,a.revision DESC LIMIT 1) verdict,
         coalesce(v.title,h.hint,substr(n.content,1,64),s.filename,
@@ -381,6 +388,8 @@ export class KnowledgeInsights {
         AND n.domain_kind='personal'
         AND n.domain_id IN (SELECT domain_id FROM memory_role_namespaces WHERE 'role:'||role_id=e.space
           UNION ALL SELECT domain_id FROM memory_office_namespaces WHERE 'office:'||office_id=e.space)
+      LEFT JOIN memory_usage_impacts u ON u.seq=x.seq AND u.memory_id=n.id AND u.version=e.revision
+        AND u.version=n.updated_at AND u.marks<>'{}' AND ${currentImpact}
       WHERE e.space IN (SELECT value FROM json_each(?)) AND (v.asset IS NOT NULL OR n.id IS NOT NULL OR s.id IS NOT NULL OR g.role_id IS NOT NULL OR f.office_id IS NOT NULL)
         AND (? IS NULL OR e.asset=?) AND (? IS NULL OR r.role_id=?) AND (? IS NULL OR r.uid=?)
       ORDER BY e.created_at DESC,e.rowid DESC LIMIT 201`,[JSON.stringify(space?[space]:[...scopes.keys()]),
@@ -393,7 +402,7 @@ export class KnowledgeInsights {
         grants.set(row.roleId,role?await this.spaces(memoryAccess(this.graph,{kind:'agent',id:row.roleId},manager)):new Map());
       }
       if(!grants.get(row.roleId)?.has(row.space))continue;
-      const {original,taskId,guidedId,officeId,usageReason,recallId,...item}=row;
+      const {original,taskId,guidedId,officeId,usageReason,usageSituation,usageMarks,recallId,...item}=row;
       item.taskTitle=localText(item.taskTitle,200);
       item.taskSource={kind:guidedId?'guided':'role',taskId:guidedId??taskId,officeId,roleId:item.roleId,expectedUid:item.uid};
       item.reproducible=!!original&&(['native','hint','guidance','policy'].includes(item.kind)?hash(original):original)===item.sha256;
@@ -401,6 +410,8 @@ export class KnowledgeInsights {
       else if(recallId){
         item.recallId=recallId;
         item.reason=localText(usageReason,200);
+        item.situation=localText(usageSituation,200);
+        if(usageMarks)item.impacts=JSON.parse(usageMarks);
       }
       visible.push(item);
     }
@@ -412,6 +423,6 @@ export class KnowledgeInsights {
       await this.event(row.runId,{...row,space:row.space},'verified','manager',row.sha256);
       return {recorded:true};
     }
-    return {records:visible.slice(0,200),hasMore:rows.length>200,recording};
+    return {records:visible.slice(0,200),hasMore:rows.length>200,recording,impactOptions};
   }
 }

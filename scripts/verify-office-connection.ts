@@ -11,6 +11,26 @@ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-office-config-'));
 try{
   for(const host of ['codex','opencode','claude','generic-http-mcp']){
     const c=officeConnection({host,id:'example',url:'https://memory.example/mcp'});
+    assert(!c.text.includes('X-MindPond-Catalog'));
+    for(const identityMode of ['native','connection'] as const){
+      const options={host,id:'example',url:'https://memory.example/mcp',leanCatalog:true,identityMode};
+      const lean=officeConnection(options);
+      assert(lean.leanCatalog);
+      const withToken=credentialConnectionDownload({...options,token:'synthetic-no-secret'});
+      for(const {text} of [lean,withToken]){
+        const count=host==='generic-http-mcp'?1:2;
+        assert.equal(text.split('X-MindPond-Catalog').length-1,count,host);
+        assert.equal(text.split('X-MindPond-Identity').length-1,identityMode==='connection'?count:0);
+        if(host==='codex')assert.equal(text.match(/^http_headers = /gm)?.length,2);
+        if(host==='opencode'||host==='claude'){
+          const cfg=JSON.parse(text);
+          for(const server of Object.values(cfg.mcp??cfg.mcpServers) as any[]){
+            assert.equal(server.headers['X-MindPond-Catalog'],'lean');
+            assert.equal(server.headers['X-MindPond-Identity'],identityMode==='connection'?'connection':undefined);
+          }
+        }
+      }
+    }
     assert.equal(c.identityMode,'connection');assert(c.text.includes('X-MindPond-Identity'));assert.equal(Object.keys(c.files??{}).length,0,'ordinary configurations never require a plugin');
     const fallback=credentialConnectionDownload({host,id:'example',url:'https://memory.example/mcp',token:'synthetic-no-secret'});assert(fallback.text.includes('X-MindPond-Identity'),'implicit download mode must agree with the public template');
     const native=officeConnection({host,id:'example',url:'https://memory.example/mcp',identityMode:'native'});assert.equal(native.identityMode,'native');assert(!native.text.includes('X-MindPond-Identity'));assert.equal(Object.keys(native.files??{}).length,host==='opencode'?1:0);
@@ -30,6 +50,19 @@ try{
     assert.equal(preset.text.includes('.tools.office_guided_task]'),approvalProfile!=='inspection');
     assert.equal(preset.text.includes('.tools.office_directory]'),approvalProfile==='supervisor');
     assert(!preset.text.includes('approval_policy')&&!preset.text.includes('memory_save'));
+    for(const identityMode of ['native','connection'] as const){
+      for(const leanCatalog of [false,true]){
+        const selected=officeConnection({host:'codex',id:'example',url:'https://memory.example/mcp',
+          identityMode,approvalProfile,leanCatalog});
+        const [office,memory]=selected.text.split('[mcp_servers.mindpond_memory_example]\n');
+        assert.equal(office.includes('"X-MindPond-Catalog" = "lean"'),leanCatalog);
+        assert(office.includes('.tools.office_context]'));
+        assert(memory.includes('"X-MindPond-Catalog" = "compact"'));
+        assert(!memory.includes('memory_action')&&!memory.includes('lean'));
+        assert.deepEqual(selected.text.match(/^enabled_tools = .*$/gm),preset.text.match(/^enabled_tools = .*$/gm));
+        for(const section of [office,memory])assert.equal(section.includes('X-MindPond-Identity'),identityMode==='connection');
+      }
+    }
   }
   const longId=officeConnection({host:'codex',id:'a'.repeat(128),url:'https://memory.example/mcp'});assert(longId.env.length<=128&&longId.name.length<=128);
   assert.equal(OFFICE_CAPABILITIES.wait.maxMs,300000);assert.equal(OFFICE_CAPABILITIES.wait.wakesStoppedHost,false);

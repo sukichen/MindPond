@@ -30,6 +30,18 @@ export const usageSchema = `
   CREATE INDEX IF NOT EXISTS idx_usage_scope ON memory_usage_items(scope_hash,seq);
   ${usageContextSchema}
 
+  -- Optional, local per-result observations. No writes on search, task
+  -- resume or feedback from agents. The context and original own the row.
+  CREATE TABLE IF NOT EXISTS memory_usage_impacts (
+    seq INTEGER NOT NULL REFERENCES memory_usage_context(seq) ON DELETE CASCADE,
+    memory_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>0),
+    marks TEXT NOT NULL CHECK(json_type(marks)='object'),
+    PRIMARY KEY(seq,memory_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_usage_impacts_memory ON memory_usage_impacts(memory_id);
+
   -- A root has one initial verdict, then a chain of explicit human actions.
   -- A follow-up consumes a different receipt and may never be reused.
   CREATE TABLE IF NOT EXISTS memory_usage_events (

@@ -10,6 +10,7 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {roleRuntimeId} from '../src/core/roles.js';
 import {GraphMemory} from '../src/core/graph-memory.js';
+import {MindPondError} from '../src/core/errors.js';
 import { testGateway, type TestGateway } from './helpers/network-fixture.js';
 import express from 'express';
 import {officeWorkbench} from '../src/integrations/office-workbench.js';
@@ -145,6 +146,16 @@ try{
   assert.equal(claimedFirst.status,'working');
   const recallProbe=await graph.saveMemory('Inspect offline build using locally verified checksums.',
     {domain:await graph.memoryOwners.domain({kind:'office',id:officeId})});
+  // The first guided prefetch can start a different work window in the
+  // same chat, without another explicit brief or a binding change.
+  const previousBody='Prior unrelated task.'+' Check the backup.'.repeat(40);
+  const prior=await graph.saveMemory(previousBody,
+    {domain:await graph.memoryOwners.domain({kind:'agent',id:role.worker})});
+  const workerMemory=async(name:string,args:Record<string,unknown>)=>toolJson(
+    await memory!.callTool({name,arguments:args,_meta:{threadId:'worker'}}),'ok');
+  const priorPage=await workerMemory('memory_brief',{task:'Prior unrelated task',view:'full'});
+  const priorRead={nodeId:prior.id,reuseRecallId:priorPage.recallId};
+  assert.equal((await workerMemory('memory_get',priorRead)).contentRef?.recallId,priorPage.recallId);
   const resumed=await memory.callTool({name:'memory_resume',arguments:{},_meta:{threadId:'worker'}});
   const evidence=JSON.parse((resumed.content as any)[0].text);
   assert.equal(evidence.taskEvidence?.taskId,taskId,JSON.stringify(evidence));
@@ -154,6 +165,32 @@ try{
   assert.equal(guidedUsage.context.focus.id,taskId);
   assert.equal(guidedUsage.context.focus.source,'guided');
   assert.equal(evidence.contextBudget.used,Buffer.byteLength(JSON.stringify(evidence)));
+  assert.equal((await workerMemory('memory_get',priorRead)).content,previousBody);
+  // A pause can arrive after the initial control check but before a
+  // speculative memory read completes. A retry must not obscure it.
+  const originalRecall=graph.recallPresented;
+  let pauseId:string|undefined;
+  try{
+    graph.recallPresented=async()=>{
+      pauseId=(await graph.officeCollaboration.requestControl({roleId:role.worker,action:'pause',
+        reason:'Simulated pause during prefetch',key:'pause-prefetch'},human)).id;
+      throw new MindPondError('temporarily_unavailable','Simulated interruption');
+    };
+    const raced=toolJson(await memory.callTool({name:'memory_resume',arguments:{},_meta:{threadId:'worker'}}),'ok');
+    assert(pauseId);
+    assert.equal(raced.attention.controlRequests[0].id,pauseId);
+    assert(!raced.taskEvidence);
+  }finally{graph.recallPresented=originalRecall;}
+  await call('worker','office_host',{action:'ack',requestId:pauseId,outcome:'acknowledged',evidence:'Paused fixture'});
+  const continued=await graph.officeCollaboration.requestControl({roleId:role.worker,action:'resume',
+    reason:'Continue isolated checks',key:'resume-prefetch'},human);
+  await call('worker','office_host',{action:'ack',requestId:continued.id,outcome:'acknowledged',evidence:'Continuing fixture'});
+  // Acknowledging the host control does not restart a paused task run.
+  const interrupted=(await task('worker',{action:'get',taskId})).task;
+  assert.equal(interrupted.run.state,'paused');
+  const restarted=await task('worker',{action:'execution',taskId,expectedRevision:interrupted.revision,
+    change:{action:'resume',expectedRunRevision:interrupted.run.revision},key:'resume-run-prefetch'});
+  assert.equal(restarted.task.run.state,'active');
   assert(!JSON.stringify(claimedFirst).includes('locally verified checksums'));
   assert(Number.isSafeInteger(claimedFirst.receipts.claimedAt));
   const probe=claimedFirst.submission.preflight;
@@ -933,8 +970,12 @@ try{
     await task('worker',{action:'claim',taskId:pending.id,...diagnosis},'invalid_input');
     assert.equal((await task('worker',{action:'list',limit:1,...diagnosis})).diagnosticRecorded,true);
     await db.run("INSERT OR REPLACE INTO memory_meta(key,value) VALUES ('active_embedding_space','fixture-missing-space'),('active_embedding_profile','fixture-missing-profile')");
+    const routedCheck=await memory.callTool({name:'memory_action',arguments:{tool:'memory_identity',arguments:diagnosis},_meta:{threadId:'worker'}});
+    assert.equal(toolJson(routedCheck,'ok').diagnosticRecorded,true);
+    assert.equal((await latest()).checks.memory?.outcome,'observed');
     const observedMemory=await memory.callTool({name:'memory_identity',arguments:diagnosis,_meta:{threadId:'worker'}});
     assert.equal(observedMemory.isError??false,false);
+    assert.deepEqual(routedCheck.structuredContent,observedMemory.structuredContent);
     assert.equal((observedMemory.structuredContent as any).retrieval.fallbackReason,'active_profile_not_configured');
     await call('worker','office_model_check',{...diagnosis,stage:'tasks',outcome:'call_failed'});
     const verified=(await latest()).checks;

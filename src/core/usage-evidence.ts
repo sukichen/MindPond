@@ -27,6 +27,12 @@ export function overviewContext({situation,example}:{situation?:string|null;exam
 const callColumns=`c.seq,r.id recallId,r.created_at createdAt,c.channel,
   x.session_id sessionId,x.session_source sessionSource,x.input,x.focus,r.run_id runId,r.host_id hostId,
   ${lastTask} reported,${situation} situation`;
+// A report may survive deletion of the original. Never turn it into a
+// searchable side channel for a closed session or an unavailable result.
+const visibleDecision=`f.recall_id=r.id AND f.disposition IN ('rejected','used') AND f.reason<>''
+  AND n.layer<>'L0' AND n.dimension<>'event' AND ${OPEN_SESSION_SQL}
+  AND EXISTS(SELECT 1 FROM json_each(r.result_ids) j
+    WHERE CASE j.type WHEN 'object' THEN j.value->>'id' WHEN 'text' THEN j.value END=n.id)`;
 export const summaryColumns=`x.session_id sessionId,x.session_source sessionSource,
   (SELECT CASE WHEN w.verdict IS NOT NULL THEN w.verdict
       WHEN w.invalidated OR coalesce(CASE WHEN w.grant_revision<0 THEN t.expires ELSE m.expires END,0)<=?
@@ -38,9 +44,8 @@ export const summaryColumns=`x.session_id sessionId,x.session_source sessionSour
   ${lastTask} reportedTask,${situation} situation,
   CASE WHEN x.seq IS NOT NULL THEN (
     SELECT json_object('disposition',f.disposition,'reason',f.reason)
-    FROM memory_recall_feedback f JOIN nodes n ON n.id=f.memory_id AND ${OPEN_SESSION_SQL}
-    WHERE f.recall_id=r.id AND f.disposition IN ('rejected','used') AND f.reason<>''
-      AND n.layer<>'L0' AND n.dimension<>'event'
+    FROM memory_recall_feedback f JOIN nodes n ON n.id=f.memory_id
+    WHERE ${visibleDecision}
     ORDER BY f.disposition='rejected' DESC,f.created_at DESC,f.memory_id LIMIT 1) END example`;
 
 export function contextSearch(term:string){
@@ -55,7 +60,9 @@ export function contextSearch(term:string){
       OR EXISTS(SELECT 1 FROM json_each(${situation}) s
         WHERE ${match("s.value->>'key'")} OR ${match("s.value->>'value'")}) THEN 1
     WHEN ${match('r.run_id')} OR ${match('r.host_id')}
-      OR EXISTS(SELECT 1 FROM memory_use_reports p WHERE p.recall_id=r.id AND ${match("p.payload->>'task'")}) THEN 2
+      OR EXISTS(SELECT 1 FROM memory_use_reports p WHERE p.recall_id=r.id AND ${match("p.payload->>'task'")})
+      OR (x.seq IS NOT NULL AND EXISTS(SELECT 1 FROM memory_recall_feedback f
+        WHERE f.recall_id=r.id AND ${match('f.reason')})) THEN 2
     ELSE 0 END`;
   const lower=term.toLowerCase();
   const visible=async(db:Database,ids:string[])=>{
@@ -71,9 +78,19 @@ export function contextSearch(term:string){
     const contains=(value:unknown,n:number)=>localText(value,n)?.toLowerCase().includes(lower);
     for(const {id,run,host,task} of candidates)
       if(contains(run,256)||contains(host,256)||contains(task,1000))matched.add(id);
+    const remaining=ids.filter(id=>!matched.has(id));
+    if(remaining.length){
+      // Start from the bounded receipt page, not all decisions sharing
+      // a disposition. A search may have many masked candidates.
+      const decisions=await db.all<{id:string;reason:string}[]>(`SELECT r.id,f.reason ${calls}
+        CROSS JOIN memory_recall_feedback f ON f.recall_id=r.id JOIN nodes n ON n.id=f.memory_id
+        WHERE x.seq IS NOT NULL AND r.id IN (SELECT value FROM json_each(?))
+          AND ${visibleDecision} AND ${match('f.reason')}`,[JSON.stringify(remaining),term]);
+      for(const {id,reason} of decisions)if(contains(reason,600))matched.add(id);
+    }
     return matched;
   };
-  return {sql,params:fields.concat('queries','key','value','run','host','task').map(()=>term),visible};
+  return {sql,params:fields.concat('queries','key','value','run','host','task','reason').map(()=>term),visible};
 }
 function context(row:ContextRow){
   const input=row.input?JSON.parse(row.input):null,conditions=scene(row.situation);

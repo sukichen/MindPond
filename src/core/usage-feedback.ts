@@ -10,6 +10,7 @@ import {offerReview,reviewStatus,withdrawReview} from './usage-review.js';
 import { MindPondError } from './errors.js';
 import { hiddenWitnesses,visibleEpisodes } from './episodes/schema.js';
 import { usageLearning } from './usage-learning.js';
+import {hasImpacts,hasPurpose,impactOptions,impactRequest,impactSummary,itemImpacts,purposeSchema,setImpact,summarizeImpacts} from './usage-impact.js';
 import { releaseInfo } from './release-info.js';
 import { buildFilter, changes, checks, gaps, ratings, usageReport, windowDays } from './usage-report.js';
 
@@ -23,12 +24,13 @@ const edit = {rootId:itemId, expected:cursor};
 const reviewTarget=z.strictObject({binding:id,epoch:z.number().int().nonnegative(),earlier:z.array(id).max(4).optional()});
 const note = z.string().trim().max(240).default('');
 const request = z.discriminatedUnion('action',[
+  impactRequest,
   z.strictObject({action:z.literal('attention'),recallId:id.optional()}),
   z.strictObject({action:z.literal('learning'),days:windowDays.default(30)}),
   z.strictObject({action:z.literal('reviewReceipts'),jobId:id,before:cursor.optional()}),
   z.strictObject({action:z.literal('overview'),days:windowDays.default(30),build:buildFilter.default('all')}),
-  z.strictObject({action:z.literal('list'),...page,search:searchTerm,
-    filter:z.enum(['recent','unrated','empty','declined','suggested','curator','connections','experiences','open','waiting','ready','verified','recurred','dismissed','rated']).default('recent')}),
+  z.strictObject({action:z.literal('list'),...page,search:searchTerm,purpose:purposeSchema.optional(),
+    filter:z.enum(['recent','unrated','empty','declined','suggested','curator','connections','experiences','open','waiting','ready','verified','recurred','dismissed','rated','annotated']).default('recent')}),
   z.strictObject({action:z.literal('detail'),itemId}),
   z.strictObject({action:z.literal('session'),recallId:id}),
   z.strictObject({action:z.literal('reviewTargets')}),
@@ -74,11 +76,13 @@ const activeSignal = `${OPEN_SESSION_SQL}
     AND b.domain_kind=n.domain_kind AND b.domain_id=n.domain_id))`;
 const pending = `(SELECT COUNT(*) FROM memory_use_reports p JOIN memory_improvement_signals n ON n.report_id=p.id
   WHERE p.recall_id=r.id AND n.status='pending' AND ${activeSignal})`;
+// Restrict by receipt before counting choices. An equality on disposition
+// in WHERE can scan the global disposition index once per list row.
 const receiptColumns = `c.seq,r.id recallId,COALESCE(r.created_at,e.created_at) createdAt,c.build_id buildId,c.channel,c.continuation,
   json_array_length(r.result_ids) returned,e.root_id rootId,e.value verdict,${pending} suggestions,
-  (SELECT COUNT(*) FROM memory_recall_feedback f WHERE f.recall_id=r.id AND disposition='used') used,
-  (SELECT COUNT(*) FROM memory_recall_feedback f WHERE f.recall_id=r.id AND disposition='rejected') rejected,
-  (SELECT COUNT(*) FROM memory_recall_feedback f WHERE f.recall_id=r.id AND disposition='unassessed') unassessed`;
+  (SELECT COUNT(*) FILTER (WHERE disposition='used') FROM memory_recall_feedback f WHERE f.recall_id=r.id) used,
+  (SELECT COUNT(*) FILTER (WHERE disposition='rejected') FROM memory_recall_feedback f WHERE f.recall_id=r.id) rejected,
+  (SELECT COUNT(*) FILTER (WHERE disposition='unassessed') FROM memory_recall_feedback f WHERE f.recall_id=r.id) unassessed`;
 const receipts = `FROM memory_usage_items c LEFT JOIN memory_recalls r ON r.id=c.recall_id
   LEFT JOIN memory_usage_events e ON e.item_id=c.id`;
 const latest = `JOIN memory_usage_events last ON last.id=(
@@ -116,6 +120,7 @@ export class UsageFeedback {
     if(!parsed.success)throw invalid('反馈参数不完整或格式不正确。');
     const q = parsed.data;
     switch(q.action){
+      case 'impact':return this.write(()=>setImpact(this.db,q));
       case 'attention':return this.read(()=>this.attention(q.recallId));
       case 'learning':return this.read(()=>usageLearning(this.db,Date.now(),q.days));
       case 'reviewReceipts':return this.read(()=>this.reviewReceipts(q));
@@ -224,10 +229,15 @@ export class UsageFeedback {
       clauses.push(filter.where);
       params.push(...filter.params);
     }else{
+      if(q.purpose&&q.filter!=='annotated')throw invalid('请先选择已标记实际作用。');
       switch(q.filter){
         case 'recent':break;
+        case 'annotated':
+          clauses.push(q.purpose?hasPurpose:hasImpacts);
+          if(q.purpose)params.push(q.purpose);
+          break;
         case 'empty':clauses.push('json_array_length(r.result_ids)=0');break;
-        case 'declined':clauses.push("EXISTS(SELECT 1 FROM memory_recall_feedback f WHERE f.recall_id=r.id AND disposition='rejected')");break;
+        case 'declined':clauses.push("(SELECT COUNT(*) FILTER (WHERE disposition='rejected') FROM memory_recall_feedback f WHERE f.recall_id=r.id)>0");break;
         case 'unrated':clauses.push('e.id IS NULL');break;
         case 'suggested':clauses.push(pending+'>0');break;
         case 'curator':clauses.push('EXISTS(SELECT 1 FROM memory_usage_reviews w WHERE w.recall_id=r.id)');break;
@@ -261,28 +271,37 @@ export class UsageFeedback {
         }
       }
     }
-    const sql=`SELECT * FROM (SELECT ${receiptColumns},${summaryColumns},${search?.sql??'1'} AS contextMatch
-      ${receipts} ${contextJoin} ${join} WHERE ${clauses.join(' AND ')})
-      WHERE contextMatch>0 ORDER BY seq DESC LIMIT ?`;
-    const rows:Receipt[]=[];
-    // Hidden matches must neither leave holes in a page nor create a cursor.
-    let size=q.limit+1;
-    while(rows.length<=q.limit){
-      const batch=await this.db.all<Array<Receipt&{contextMatch:number}>>(sql,
-        [this.now(),...(search?.params??[]),...params,size]);
-      const visible=await search?.visible(this.db,batch.flatMap(r=>r.contextMatch===2&&r.recallId?[r.recallId]:[]));
-      for(const {contextMatch,...row} of batch){
-        if(contextMatch===2&&(!row.recallId||!visible?.has(row.recallId)))continue;
-        rows.push(row);
-        if(rows.length>q.limit)break;
+    const from=`${receipts} ${contextJoin} ${join} WHERE ${clauses.join(' AND ')}`;
+    let selected:number[]|undefined;
+    if(search){
+      // Validate the visible projection before fetching counts or excerpts.
+      // Hidden matches must neither leave holes nor create a cursor.
+      const scan=`SELECT * FROM (SELECT c.seq,r.id,${search.sql} contextMatch ${from})
+        WHERE contextMatch>0 ORDER BY seq DESC LIMIT ?`;
+      selected=[];
+      let size=q.limit+1;
+      while(selected.length<=q.limit){
+        const batch=await this.db.all<{seq:number;id:string;contextMatch:number}[]>(scan,[...search.params,...params,size]);
+        const visible=await search.visible(this.db,batch.filter(r=>r.contextMatch===2).map(r=>r.id));
+        for(const row of batch){
+          if(row.contextMatch===2&&!visible.has(row.id))continue;
+          selected.push(row.seq);
+          if(selected.length>q.limit)break;
+        }
+        if(batch.length<size)break;
+        params[0]=batch.at(-1)!.seq;
+        size=128;
       }
-      if(batch.length<size)break;
-      params[0]=batch.at(-1)!.seq;
-      size=50;
     }
+    const page=selected?`${receipts} ${contextJoin} WHERE c.seq IN (SELECT value FROM json_each(?))`:from;
+    const rows=selected?.length===0?[]:await this.db.all<(Receipt&{impacts:string})[]>(`
+      SELECT ${receiptColumns},${summaryColumns},${impactSummary} impacts ${page} ORDER BY c.seq DESC LIMIT ?`,
+      [this.now(),...(selected?[JSON.stringify(selected)]:params),q.limit+1]);
     const more=rows.length>q.limit;
     if(more)rows.pop();
-    return {rows:rows.map(r=>({...r,...overviewContext(r),reportedTask:localText(r.reportedTask,150)})),...(more?{before:rows.at(-1)!.seq}:{})};
+    return {...(q.action==='list'&&q.filter==='annotated'?{impactOptions}:{}),
+      rows:rows.map(({impacts,...r})=>({...r,...overviewContext(r),impact:summarizeImpacts(impacts),
+      reportedTask:localText(r.reportedTask,150)})),...(more?{before:rows.at(-1)!.seq}:{})};
   }
 
   private async receipt(recallId:string){
@@ -297,6 +316,7 @@ export class UsageFeedback {
     const events=await this.db.all<Event[]>(`SELECT ${eventColumns} FROM memory_usage_events WHERE root_id=? ORDER BY id`,[root]);
     const last=events.at(-1);
     const entries=await deliveryEntries(this.db,recallId);
+    const impacts=await itemImpacts(this.db,recallId,entries);
     const context=await readUsageContext(this.db,recallId);
     const review=await reviewStatus(this.db,recallId,()=>this.graph.curation.status(),this.now());
     const reports=await this.db.all<{outcome:string;n:number}[]>(`SELECT payload->>'outcome' outcome,COUNT(*) n
@@ -307,7 +327,8 @@ export class UsageFeedback {
       JOIN memory_use_reports p ON p.id=n.report_id WHERE p.recall_id=? AND ${activeSignal}
       ORDER BY (n.status='pending') DESC,n.created_at DESC,n.id LIMIT 50`,[recallId]);
     const delivery=context?.focus?.runId?await receiptDelivery(this.db,recallId):undefined;
-    return {receipt,context,review,entries,reports,...(delivery?{delivery}:{}),signals:signals.map(s=>({...s,reason:localText(s.reason,600),
+    return {receipt,context,review,entries,reports,...(impacts.length?{impactOptions,impacts}:{}),
+      ...(delivery?{delivery}:{}),signals:signals.map(s=>({...s,reason:localText(s.reason,600),
       context:localText(s.context,600)})),events,state:last?phase(last):'new'};
   }
 
@@ -317,6 +338,9 @@ export class UsageFeedback {
     const last=await this.lastEvent(rootId);
     if(action==='forget'){
       if(!last||q.expected!==last.id)throw stale();
+      await this.db.run(`UPDATE memory_usage_impacts SET marks='{}',revision=revision+1
+        WHERE seq IN (SELECT c.seq FROM memory_usage_events e JOIN memory_usage_items c ON c.id=e.item_id
+          WHERE e.root_id=?) AND marks<>'{}'`,[rootId]);
       await this.db.run('DELETE FROM memory_usage_events WHERE root_id=?',[rootId]);
       return {forgotten:true};
     }

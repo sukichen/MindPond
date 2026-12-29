@@ -20,7 +20,7 @@ const fromHints=` FROM memory_anchor_hints h
     AND m.active=1 AND m.space_id=a.space_id AND m.memory_type=a.memory_type)`;
 const live=fromHints+" AND h.approved=1 AND a.status='active'";
 const stale=()=>new MindPondError('stale_version','设置或原文已变化，请刷新后重新核对。');
-type Hit={id:string;memoryId:string;hint:string};
+type Hit={id:string;memoryId:string;updatedAt:number;hint:string};
 export class MemoryReminders {
   constructor(private db:Database,private anchors:AnchorStore,private write:<T>(work:()=>Promise<T>)=>Promise<T>){}
   async init(){
@@ -84,7 +84,7 @@ export class MemoryReminders {
       ranked=rankReminders(query,entries,hits);
     }
     if(!ranked.length)return silent;
-    const current=await this.db.all<Hit[]>('SELECT a.id,a.memory_id memoryId,h.hint'+permitted+
+    const current=await this.db.all<Hit[]>('SELECT a.id,a.memory_id memoryId,n.updated_at updatedAt,h.hint'+permitted+
       ' AND a.id IN (SELECT value FROM json_each(?))',[...args,JSON.stringify(ranked)]);
     if((await this.settings()).revision!==revision)return silent;
     const hints:Hit[]=[];

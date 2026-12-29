@@ -142,8 +142,22 @@ try{
   const different=(await db.getDimensionConfiguration()).definitions.find(d=>d.enabled&&d.id!==type)!;
   assert.equal((await preview(content,{dimensions:[different.id]})).linkReview,undefined);
   // Execute the packaged skill examples against the advertised tool surface.
-  const skill=await readFile(new URL('../docs/skills/mindpond-memory/SKILL.md',import.meta.url),'utf8');
-  const examples=[...skill.matchAll(/```json\n([\s\S]*?)\n```/gu)].map(m=>JSON.parse(m[1]));
+  const folder=new URL('../docs/skills/mindpond-memory/',import.meta.url);
+  const skill=await readFile(new URL('SKILL.md',folder),'utf8');
+  const published=JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8')).files;
+  const sections=['save','feedback','knowledge','feedback-review','field-review','organization'];
+  const refs=new Map<string,string>();
+  for(const name of sections){
+    const path='references/'+name+'.md';
+    assert(skill.includes(']('+path+')')&&published.includes('docs/skills/mindpond-memory/'+path),path);
+    const text=await readFile(new URL(path,folder),'utf8');
+    assert(text.trim()&&text.startsWith('## '));
+    refs.set(name,text);
+  }
+  assert(skill.includes('不评价')&&skill.includes('不能自批')&&skill.includes('reuseRecallId'));
+  assert(!skill.includes('"action":"next"')&&!skill.includes('"action":"field_next"'));
+  assert(Buffer.byteLength(skill)<Buffer.byteLength([...refs.values()].join('')));
+  const examples=[...(skill+'\n'+refs.get('save')).matchAll(/```json\n([\s\S]*?)\n```/gu)].map(m=>JSON.parse(m[1]));
   const briefExample=examples.find(a=>typeof a.task==='string'&&Array.isArray(a.situation));
   const check=examples.find(a=>a.tool==='memory_save_validate');
   const example=examples.find(a=>typeof a.content==='string'&&Array.isArray(a.related));
@@ -177,6 +191,13 @@ try{
   tracker.window('binding:3')!.opened(actual);
   now+=31*60000;
   assert.equal(tracker.window('binding:3')?.snapshot().reads.length,0);
+  const firstRun=tracker.window('binding:3',false,'run:1')!;
+  firstRun.opened(actual);
+  assert.equal(tracker.window('binding:3',false,'run:1'),firstRun);
+  assert.equal(tracker.window('binding:3',false,null),undefined,'parallel work has no unique target');
+  assert.notEqual(tracker.window('binding:3',false,'run:1'),firstRun);
+  firstRun.opened(actual);
+  assert.equal(tracker.window('binding:3',false,'run:1')!.snapshot().reads.length,0);
   console.log('PASS partial originals, exact placement, lease-free chat isolation, task replacement and expiry');
 }finally{
   await client.close();await service.close();await db.close();

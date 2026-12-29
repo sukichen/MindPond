@@ -1,8 +1,15 @@
+import {createHash} from 'node:crypto';
+
 /** An ephemeral, per-chat aid to explicit association decisions. No model
  * arguments, prompts, bodies or inferred judgements are retained. */
 export type ReadSignal = 'reported_used' | 'opened' | 'presented';
 export type WorkingRead = {id:string;updatedAt:number;signal:ReadSignal;receipt?:string};
 type Version = Pick<WorkingRead,'id'|'updatedAt'>;
+type Origin='memory_brief'|'memory_search';
+type Shown=Version & {representation?:string;content?:unknown;truncated?:unknown;contentTruncated?:unknown};
+type Proof={version:number;full:boolean;body?:{tool:Origin;digest:string;at:number}};
+// Match JS text exactly, including any unpaired surrogate code units.
+const fingerprint=(text:string)=>createHash('sha256').update(text,'utf16le').digest('hex');
 type Entry = Version & {at:number;signal:ReadSignal|'summary'|'rejected';prompted?:boolean;receipt?:string};
 const priority={reported_used:3,opened:2,presented:1,summary:0,rejected:0};
 const lifetime=30*60_000;
@@ -10,7 +17,7 @@ const maxEntries=48;
 
 export class ReadWindow {
   private entries=new Map<string,Entry>();
-  private receipts=new Map<string,Map<string,{version:number;full:boolean}>>();
+  private receipts=new Map<string,Map<string,Proof>>();
   constructor(private now:()=>number){}
   private note(row:Version,signal:Entry['signal'],receipt?:string){
     if(!row.id||!Number.isSafeInteger(row.updatedAt))return;
@@ -28,12 +35,27 @@ export class ReadWindow {
       this.entries.delete(first);
     }
   }
-  recalled(receipt:string,rows:readonly (Version & {representation?:string})[]){
+  recalled(receipt:string,rows:readonly Shown[],tool?:Origin){
     const full=(row:typeof rows[number])=>!row.representation||row.representation==='full';
-    this.receipts.set(receipt,new Map(rows.map(r=>[r.id,{version:r.updatedAt,full:full(r)}])));
+    this.receipts.set(receipt,new Map(rows.map(r=>{
+      const proof:Proof={version:r.updatedAt,full:full(r)};
+      // A version alone cannot establish the text of a presentation.
+      // Keep a fingerprint only for complete, non-trivial direct replies.
+      if(tool&&proof.full&&!r.truncated&&!r.contentTruncated&&typeof r.content==='string'&&Buffer.byteLength(r.content)>512)
+        proof.body={tool,digest:fingerprint(r.content),at:this.now()};
+      return [r.id,proof];
+    })));
     if(this.receipts.size>8)this.receipts.delete(this.receipts.keys().next().value!);
     // Rank order is not a use decision. Partial material is not a full read.
     for(const row of [...rows].reverse())this.note(row,full(row)?'presented':'summary',receipt);
+  }
+  // Only the caller can say whether the earlier body is still visible.
+  // Authorization and a fresh lookup are required independently on every get.
+  reference(receipt:string,row:Version & {content:string}){
+    const proof=this.receipts.get(receipt)?.get(row.id),current=this.entries.get(row.id);
+    if(!proof?.body||proof.version!==row.updatedAt||proof.body.at<=this.now()-lifetime||
+       current?.updatedAt!==row.updatedAt||current.signal==='rejected'||proof.body.digest!==fingerprint(row.content))return;
+    return {tool:proof.body.tool,recallId:receipt,read:'Omit reuseRecallId to read the original.'};
   }
   // Follow an explicit open back to the same version, even if the brief only
   // showed a summary. A later passive listing cannot overwrite a stronger read.
@@ -79,15 +101,18 @@ export type WorkingReads=ReturnType<ReadWindow['snapshot']>;
 /** Only reliable native chat identities get implicit history. Starting a new
  * task replaces the window so late reads cannot spill into the new task. */
 export class ChatReads {
-  private windows=new Map<string,{at:number;window:ReadWindow}>();
+  private windows=new Map<string,{at:number;scope:string;window:ReadWindow}>();
   constructor(private now:()=>number=Date.now){}
-  window(fence:string|undefined,start=false){
+  window(fence:string|undefined,start=false,scope:string|null=''){
     if(!fence)return undefined;
+    // Concurrent active tasks have no unique attribution. Forget the old
+    // window as well, so ending one task cannot resurrect a stale proof.
+    if(scope===null){this.windows.delete(fence);return undefined;}
     const now=this.now();
     const old=this.windows.get(fence);
-    const window=!start&&old&&old.at>now-lifetime?old.window:new ReadWindow(this.now);
+    const window=!start&&old&&old.scope===scope&&old.at>now-lifetime?old.window:new ReadWindow(this.now);
     this.windows.delete(fence);
-    this.windows.set(fence,{at:now,window});
+    this.windows.set(fence,{at:now,scope,window});
     if(this.windows.size>128)this.windows.delete(this.windows.keys().next().value!);
     return window;
   }

@@ -92,6 +92,30 @@ try{
   assert.equal(scene.length,1);assert.equal(scene[0].recallId,brief.recallId);
   assert.deepEqual(scene[0].situation,situation);
   assert.equal(d.entries[0].preview,summary);
+  const mark={action:'impact',recallId:brief.recallId,memoryId:m.id,version:d.entries[0].version,
+    purpose:'knowledge',value:'helped',expected:0};
+  const noted=()=>manage({action:'list',filter:'annotated'});
+  assert.deepEqual(d.impacts[0].marks,{});
+  assert.equal(Object.keys(d.impactOptions).length,6);
+  await assert.rejects(graph.manageUsage(mark,{...manager,operator:false}),{code:'scope_denied'});
+  await assert.rejects(manage({...mark,taskId:'made-up'}),{code:'invalid_input'});
+  await assert.rejects(manage({...mark,purpose:'work'}),{code:'invalid_input'});
+  await assert.rejects(manage({...mark,memoryId:'not-delivered'}),{code:'stale_version'});
+  await assert.rejects(manage({...mark,version:mark.version+1}),{code:'stale_version'});
+  const saved=await manage(mark);
+  assert.deepEqual(await manage(mark),saved);
+  assert.deepEqual(saved.marks,{knowledge:'helped'});
+  await assert.rejects(manage({...mark,purpose:'history'}),{code:'stale_version'});
+  const secondMark={...mark,expected:1,purpose:'environment',value:'problem'};
+  const mixed=await manage(secondMark);
+  assert.deepEqual(mixed.marks,{knowledge:'helped',environment:'problem'});
+  assert.deepEqual((await noted()).rows[0].impact,{helped:['知识复用'],problem:['适应环境']});
+  assert.equal((await detail(brief.recallId)).state,'new','a label must not consume a future comparison');
+  assert.equal((await detail(brief.recallId)).receipt.used,0);
+  const clear={...secondMark,value:'clear',expected:2};
+  assert.deepEqual((await manage(clear)).marks,{knowledge:'helped'});
+  assert.equal((await manage(clear)).revision,3);
+  await assert.rejects(manage(secondMark),{code:'stale_version'});
   assert(!JSON.stringify(d).includes('Detailed evidence.'));
   assert.equal((await search('alternate-context-term')).rows[0].recallId,brief.recallId);
   assert.equal((await search('audit the signed')).rows[0].taskTitle,goal);
@@ -105,12 +129,15 @@ try{
   assert.equal(declined.rows.length,1);
   assert.equal(declined.rows[0].example.disposition,'rejected');
   assert.equal(declined.rows[0].example.reason,feedback.observations[0].reason);
+  assert.equal((await search('another VERSION')).rows[0].recallId,withReport.recallId);
   await db.run('DELETE FROM memory_usage_context WHERE seq=(SELECT seq FROM memory_usage_items WHERE id=?)',[withReport.recallId]);
   await db.run(`UPDATE memory_recalls SET result_ids=json_remove(result_ids,
     '$[0].representation','$[0].summaryHash','$[0].shown') WHERE id=?`,[withReport.recallId]);
   const old=await detail(withReport.recallId);
   assert.equal(old.entries[0].representation,'unknown');
   assert.equal(old.entries[0].preview,undefined,'a historical summary cannot be replaced by an original');
+  assert.equal((await search('another VERSION')).rows.length,0);
+  await assert.rejects(manage({...mark,recallId:withReport.recallId}),{code:'stale_version'});
   assert.equal((await manage({action:'list',filter:'declined'})).rows[0].example,undefined);
   assert.equal(old.context.input,null);assert.equal(old.context.tasks[0].task,feedback.task);
   assert.equal(old.entries[0].reason,feedback.observations[0].reason);
@@ -123,6 +150,7 @@ try{
   assert.equal(original.id,m.id);
   assert.equal(original.representation,'unknown');assert.equal(original.preview,undefined);
   assert.equal(original.depth,null);assert.equal(original.changed,null);
+  await assert.rejects(manage({...mark,recallId:bare.recallId}),{code:'stale_version'});
   const good=await graph.taskBrief(goal,{query,view:'full'});
   await graph.reportMemoryUse({...feedback,reportId:'receipt-good',recallId:good.recallId,
     observations:[{memoryId:m.id,disposition:'used',reason:'Verified',context:'Matched the installed release.'}]});
@@ -153,6 +181,10 @@ try{
   assert.equal(byEarlierTask[0].reportedTask,'Latest report');
   assert(!JSON.stringify(byEarlierTask).includes(token));
   const maskedHost='password=hidden routing evidence';
+  const redact=await graph.taskBrief('Check suppressed reasons',{query,view:'full'});
+  await graph.reportMemoryUse({...feedback,reportId:'receipt-redact',recallId:redact.recallId,
+    observations:[{memoryId:m.id,disposition:'rejected',reason:maskedHost}]});
+  assert(!JSON.stringify(await detail(redact.recallId)).includes(maskedHost));
   await graph.taskBrief('Check host label',{query,hostId:maskedHost});
   await graph.taskBrief('Check run label',{query,runId:maskedHost});
   const paged={action:'list',search:'routing evidence',limit:1};
@@ -162,6 +194,22 @@ try{
   assert.deepEqual([pageOne.rows[0].recallId,pageTwo.rows[0].recallId].sort(),[first.recallId,second.recallId].sort());
   assert.equal(pageTwo.before,undefined,'masked matches do not affect pagination');
   assert(!JSON.stringify([pageOne,pageTwo]).includes(maskedHost));
+  // More than a scan batch of hidden matches must not affect the visible
+  // page or its cursor, even when results arrive from different columns.
+  const recent=await call('routing evidence across many pages',codex);
+  await db.exec(`CREATE TEMP TABLE hidden_labels AS WITH RECURSIVE numbers(i) AS (
+      VALUES(1) UNION ALL SELECT i+1 FROM numbers WHERE i<264)
+    SELECT printf('00000000-0000-4000-8000-%012d',i) id FROM numbers;`);
+  await db.run(`INSERT INTO memory_recalls(id,query_hash,result_ids,host_id,created_at)
+    SELECT id,'masked','[]',?,? FROM hidden_labels`,[maskedHost,Date.now()]);
+  await db.run(`INSERT INTO memory_usage_items(id,recall_id,scope_hash,channel,continuation,build_id)
+    SELECT id,id,'masked','brief',0,'fixture' FROM hidden_labels`);
+  const checked=await manage({...paged,limit:2});
+  assert.deepEqual(checked.rows.map((row:any)=>row.recallId),[recent.recallId,pageOne.rows[0].recallId]);
+  assert.equal(checked.before,pageOne.before);
+  assert.equal((await manage({...paged,before:checked.before})).before,undefined);
+  assert.equal((await search('password=hidden')).rows.length,0);
+  await db.exec('DELETE FROM memory_recalls WHERE id IN (SELECT id FROM hidden_labels); DROP TABLE hidden_labels;');
   process.env.MINDPOND_USAGE_CONTEXT='off';
   const hidden=await call('Entry not recorded',codex);
   assert.equal((await detail(hidden.recallId)).context.input,null);
@@ -170,14 +218,34 @@ try{
   await graph.setSessionState(sessionId,'closed');
   await assert.rejects(session(brief.recallId),{code:'not_found'});
   assert.equal((await detail(brief.recallId)).context.input,null);
+  assert.equal((await noted()).rows.length,0);
+  assert.equal((await detail(brief.recallId)).impacts,undefined);
+  await assert.rejects(manage({...mark,expected:3,value:'clear'}),{code:'stale_version'});
   assert.equal((await search('rollback archive')).rows.length,0,'closed situations cannot match even by exact value');
   // The separate episode panel must enforce the same visibility as the
   // primary context. A temporary close must not destroy the receipt.
   assert.deepEqual(await episode(),{points:[],paths:[]},'closed session context must stay hidden in episode evidence');
   await graph.setSessionState(sessionId,'active');
+  assert.equal((await noted()).rows.length,1);
   assert.deepEqual((await episode()).situation,situation);
+  // Simulate a legacy repair that removes a summary without bumping the
+  // original version. Do not grant new annotations on an unseen excerpt.
+  await db.run('UPDATE memory_anchor_summaries SET summary=? WHERE summary=?',['Unrelated replacement',summary]);
+  const obsolete=await detail(brief.recallId);
+  assert.equal(obsolete.entries[0].preview,undefined);
+  assert.equal(obsolete.impacts[0].withdrawOnly,true);
+  await assert.rejects(manage({...secondMark,expected:3}),{code:'stale_version'});
+  const revoke={...mark,expected:3,value:'clear'};
+  const revoked=await manage(revoke);
+  assert.deepEqual(revoked.marks,{});
+  assert.deepEqual(await manage(revoke),revoked);
+  assert.equal((await noted()).rows.length,0);
+  assert.equal((await detail(brief.recallId)).impacts,undefined);
+  await db.run('UPDATE memory_anchor_summaries SET summary=? WHERE summary=?',[summary,'Unrelated replacement']);
+  await manage({...mark,expected:4});
   await graph.setSessionState(sessionId,'closed');
   await graph.purgeClosedSession(sessionId);
+  assert.equal((await db.get('SELECT COUNT(*) n FROM memory_usage_impacts')).n,0);
   assert.deepEqual(await episode(),{points:[],paths:[]});
   assert.equal((await db.get('SELECT COUNT(*) n FROM memory_usage_context WHERE session_domain=?',[sessionId])).n,0);
   assert.equal((await session(first.recallId)).timeline[0].recallId,empty.recallId);
@@ -201,10 +269,21 @@ try{
   assert.deepEqual(preview.packet.input.situation,situation);
   assert(!JSON.stringify(preview.packet).includes(set.results[last-1].node.id));
   assert(!JSON.stringify(preview.packet).includes('reviewSpace'));
+  const manual={...mark,recallId:good.recallId};
+  await manage(manual);
+  const rated=await manage({action:'rate',rootId:good.recallId,value:'helpful'});
+  await manage({action:'forget',rootId:good.recallId,expected:rated.eventId,confirmed:true});
+  assert.equal((await noted()).rows.length,0);
+  await assert.rejects(manage(manual),{code:'stale_version'});
+  await manage({...manual,expected:2});
+  assert.equal((await noted()).rows.length,1);
   const node=await graph.getNodeById(m.id,{trackAccess:false});
   await graph.editMemory(m.id,{expectedUpdatedAt:node!.updatedAt,anchors:[],content:'A changed release note.',reason:'Version changed.'});
   const changed=(await detail(withReport.recallId)).entries[0];
   assert(changed.changed);assert.equal(changed.preview,undefined);
+  assert.equal((await noted()).rows.length,0);
+  await assert.rejects(manage({...manual,expected:3}),{code:'stale_version'});
+  console.log('PASS operator-only multi-purpose observations, redacted reason search, retries, conflict, forget, visibility, version and session erasure');
   assert.equal((await db.get('PRAGMA quick_check')).quick_check,'ok');
   assert.deepEqual(await db.all('PRAGMA foreign_key_check'),[]);
   console.log('PASS usage context: concurrent native chats, scoped pre-call scenes, old reports, edits, close/purge, redaction and aggregate privacy');

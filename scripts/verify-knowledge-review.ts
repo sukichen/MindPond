@@ -133,6 +133,12 @@ import {fieldSources,practiceInbox} from '../src/core/knowledge-sources.js';
   await assert.rejects(propose(bundle.jobId,{...skill,check:undefined}),/check/);
   await assert.rejects(propose(bundle.jobId,{...skill,kind:'rule'}),/role reminder/);
   const submitted=await curatorTool({action:'field_propose',jobId:bundle.jobId,drafts:[skill,knowledge]});
+  const reviewCard=(await manage('list',{space:office})).reviews.find((r:any)=>r.id===submitted.reviewId);
+  assert.equal(reviewCard.summary,undefined,'the first condition cannot stand for the entire packet');
+  assert.equal(reviewCard.limits,undefined);
+  assert.deepEqual(reviewCard.outline.map((d:any)=>[d.kind,d.title,d.revision,d.missing]),
+    [['skill',skill.title,false,4],['knowledge',knowledge.title,false,4]]);
+  assert(!JSON.stringify(reviewCard).includes(skill.content),'the list must not include bodies or quotes');
   assert.equal((await use('list',{space:office})).assets.length,0);
   assert.equal(await graph.knowledge.brief(chat,'Preview','lab'),undefined);
   const approved=await approveKnowledge(graph,admin,submitted);
@@ -308,11 +314,14 @@ import {fieldSources,practiceInbox} from '../src/core/knowledge-sources.js';
   const recordUsage=async(label:string)=>{
     const r=await mcp('memory_search',{query:'thermal headroom',view:'full'});
     await mcp('memory_use_report',{recallId:r.recallId,reportId:label,task:label,outcome:'completed',
-      observations:[{memoryId:registered.id,disposition:'used',reason:'Measured headroom'}]});
+      observations:[{memoryId:registered.id,disposition:'used',reason:'Measured headroom',context:'Test bench · '+label}]});
     return r.recallId;
   };
   const usage=(a:object):Promise<any>=>graph.manageUsage(a,admin);
   const link=await recordUsage('first attempt');
+  const impactTarget=(await usage({action:'detail',itemId:link})).impacts.find((i:any)=>i.id===registered.id);
+  await usage({action:'impact',recallId:link,memoryId:registered.id,version:impactTarget.version,
+    expected:0,purpose:'skill',value:'problem'});
   const describe=async(itemId=link)=>(await usage({action:'detail',itemId})).delivery;
   assert.equal(await describe(),undefined,'the predicted next version is not a delivery');
   await recordUsage('different name, same attempt');
@@ -351,6 +360,7 @@ import {fieldSources,practiceInbox} from '../src/core/knowledge-sources.js';
   const assigned=await usage({...confirm,includeDelivery:true});
   const packet=await curatorTool({action:'feedback',reviewId:assigned.reviewId});
   assert.deepEqual(packet.packet.delivery,shared.packet.delivery);
+  assert(!JSON.stringify(packet).includes('"impacts"'),'local observations are never in a curator packet');
   assert.equal((await formal(ruleId)).signal?.positive,1);
   assert.equal((await formal(signed.id)).signal?.positive,1);
   const currentRule=await formal(ruleId);
@@ -418,6 +428,10 @@ import {fieldSources,practiceInbox} from '../src/core/knowledge-sources.js';
   console.log('PASS manager sees the exact returned attempt even after a successful retry, without putting the assessment into shared text');
   const attempts=(await direct('effects',{space:role,uid}) as any).records.filter((e:any)=>e.id===registered.id&&e.stage==='used');
   assert.equal(attempts.find((e:any)=>e.recallId===link).deliveryVerdict,'revise');
+  assert.deepEqual(attempts.find((e:any)=>e.recallId===link).impacts,{skill:'problem'});
+  assert.equal(attempts.find((e:any)=>e.recallId===link).situation,'Test bench · first attempt');
+  assert(attempts.filter((e:any)=>e.recallId!==link).every((e:any)=>!e.impacts),
+    'same original, role or task cannot copy the judgment to another receipt');
   assert.equal(attempts.find((e:any)=>e.recallId===secondLink).deliveryVerdict,'accept');
   const selected={space:role,id:registered.id,roleId,uid,version:attempts[0].version,fingerprint:attempts[0].sha256};
   await assert.rejects(direct('verify',selected),/stale_version/);

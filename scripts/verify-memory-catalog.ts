@@ -8,6 +8,7 @@ import {memoryCatalog,type MemoryCatalog} from '../src/core/role-memory-catalog.
 import {MEMORY_CAPABILITY_CONTRACT} from '../src/core/memory-capability-contract.js';
 import {testRole} from './helpers/role-fixture.js';
 import {toolJson} from './helpers/tool-json.js';
+import {expectedLean} from './helpers/lean-contract.js';
 
 // Allow only specific presentation differences from SDK discovery. Compare
 // every other field including annotations, custom patterns and nested limits.
@@ -56,6 +57,7 @@ async function check(catalog:MemoryCatalog){
     assert.deepEqual([...names,...lean.actions.map((a:any)=>a.name)].sort(),expected);
     for(const t of tools){
       if(catalog==='full')complete.set(t.name,t);
+      else if(catalog==='lean')assert.deepEqual(contract(t),contract(expectedLean(complete.get(t.name)!)),t.name);
       else assert.deepEqual(contract(t),contract(complete.get(t.name)!),t.name);
       if(t.name==='memory_search'||t.name==='memory_brief'){
         assert.match(t.description!,/what to find/);
@@ -63,7 +65,7 @@ async function check(catalog:MemoryCatalog){
         for(const cue of ['Exact','1-3','purpose','environment','constraints'])assert(help.includes(cue));
       }
     }
-    if(catalog==='compact')assert.deepEqual(names,[...complete.keys()]);
+    if(catalog==='compact'||catalog==='lean')assert.deepEqual(names,[...complete.keys()]);
     if(catalog==='core'){
       assert(!names.includes('memory_save')&&names.includes('memory_action'));
       assert.match(client.getInstructions()!,/unlisted/);
@@ -103,7 +105,9 @@ async function check(catalog:MemoryCatalog){
       await reject('memory_action',{...curator,arguments:args});
     await reject('memory_action',{tool:'memory_curator',arguments:{forAction:'feedback'}});
     const length=bytes(tools),original=bytes([...complete.values()]);
-    if(catalog!=='full')assert(length<original*(catalog==='compact'?.8:.4),'Review the wire cost before expanding default discovery');
+    if(catalog!=='full')assert(length<original*({compact:.8,core:.4,lean:.7}[catalog]),'Review the wire cost before expanding default discovery');
+    await reject('memory_search',{query:''});
+    await reject('memory_brief',{task:'x'.repeat(10001)});
     await reject('memory_identity',{diagnosticId:'invalid-uuid'});
     await reject('memory_search',{query:'calendar',asOf:'2025-02-29'});
     await reject('memory_action',{tool:'memory_search',arguments:{query:'calendar',asOf:'2025-02-29'}});
@@ -128,5 +132,5 @@ async function check(catalog:MemoryCatalog){
     console.log('PASS catalog',catalog,names.length,'direct',expected.length,'total',length,'bytes',bytes(index),'directory bytes');
   }finally{await client.close();await service.close();}
 }
-try{for(const mode of ['full','compact','core'] as const)await check(mode);}
+try{for(const mode of ['full','compact','core','lean'] as const)await check(mode);}
 finally{await f[Symbol.asyncDispose]();}

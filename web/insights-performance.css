@@ -93,6 +93,16 @@
 .mp-effect-totals span{font-size:13px;padding:7px 12px;background:var(--wash);color:var(--muted);border-radius:8px}
 .mp-effect-totals b{font-size:16px;color:var(--deep);font-variant-numeric:tabular-nums;margin-left:8px}
 .mp-effect-note{font-size:14px;margin:12px 0}
+.mp-effect-observations{margin:12px 0;padding:14px 16px;border-radius:10px;background:var(--wash);font-size:14px}
+.mp-effect-observations>span,.mp-effect-observations>small,.mp-effect-context{color:var(--muted)}
+.mp-effect-observations>span{display:inline-block;margin-left:10px}
+.mp-effect-observations>div{display:flex;flex-wrap:wrap;gap:6px;margin:9px 0}
+.mp-effect-observations button[aria-pressed=true]{background:var(--deep);color:white}
+.mp-effect-mark{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-weight:600;color:var(--deep)}
+.mp-effect-mark{margin:8px 0;font-size:13px}
+.mp-effect-mark span{font-weight:550;font-size:13px;padding:4px 7px;border-radius:6px;background:var(--mint)}
+.mp-effect-mark span[data-value=problem]{color:#8a4511;background:#fff1db}
+.mp-effect-item details button{white-space:normal;text-align:left;max-width:100%;overflow-wrap:anywhere}
 .mp-effect-task{margin:14px 0;padding:16px 20px;border:1px solid var(--line);border-radius:12px;background:white;min-width:0;overflow-wrap:anywhere}
 .mp-effect-head>strong{font-size:16px}
 .mp-effect-head>span,.mp-effect-task small,.mp-effect-task details[open]>p{font-size:13px;color:var(--muted);margin:6px 0;line-height:1.6}
@@ -103,7 +113,11 @@
 .mp-effect-head b{font-size:13px;color:var(--deep);background:var(--mint);padding:3px 7px;border-radius:5px}
 .mp-effect-item[data-impact=rejected] b{color:#8a4511;background:#fff1db}
 .mp-effect-item[data-impact=unknown] b{background:var(--wash);color:var(--muted)}
-.mp-effect-item>p{font-size:14px;line-height:1.65}
+.mp-effect-item>p,.mp-effect-call{font-size:14px;line-height:1.65}
+.mp-effect-call{margin:8px 0}
+.mp-effect-call+.mp-effect-call{border-top:1px solid var(--line);padding-top:8px}
+.mp-effect-call>p{margin:6px 0}
+.mp-effect-item>details>summary{font-weight:550;font-size:14px}
 .mp-effect-run{margin-top:16px;padding:10px 14px 0;border:1px solid var(--line);border-radius:10px}
 .mp-effect-run>.mp-effect-delivery,.mp-effect-item>.mp-effect-delivery{font-weight:600;color:var(--deep);font-size:13px;margin:4px 0}
 .mp-effect-task .mp-effect-delivery.mp-effect-returned,.mp-effect-totals .mp-effect-attention{background:#fff3df;color:#83410d;border-color:#d6ab6e}

@@ -11,6 +11,10 @@ import {chatIdentityReceipt} from './core/chat-identity-receipt.js';
 import {withRunEvidence} from './core/run-environment.js';
 import {hostChatIdentity} from './integrations/host-correlation.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
+import {isDeepStrictEqual} from 'node:util';
+import {compactInput} from './core/mcp-catalog.js';
+import {fitOfficePage} from './core/office-context.js';
+import {officeCatalog,officeStart,officeHelp,conciseSync,type OfficeCatalog} from './core/office-catalog.js';
 import { roleRuntimeId } from './core/roles.js';
 import { roleOperations } from './core/role-tools.js';
 import { buildingOperations } from './core/building-tools.js';
@@ -40,7 +44,7 @@ import type {WorkCallRuntime} from './core/collaboration-wait.js';
 const textContent=(payload:unknown)=>({type:'text' as const,text:typeof payload==='string'?payload:JSON.stringify(payload)});
 
 /** Library and HTTP Office MCP. Public Memory sessions use createOwnerMemoryServer. */
-export function createMemoryMcpServer(graphMemory:GraphMemory, options:{trusted?:TrustedCallContext;toolProfile?:McpToolProfile;enableTasks?:boolean;pinnedRoleId?:string;authorizeWait?:()=>Promise<void>;waitSignal?:(requestId:string|number)=>AbortSignal|undefined}={}) {
+export function createMemoryMcpServer(graphMemory:GraphMemory, options:{trusted?:TrustedCallContext;toolProfile?:McpToolProfile;officeCatalog?:OfficeCatalog;enableTasks?:boolean;pinnedRoleId?:string;authorizeWait?:()=>Promise<void>;waitSignal?:(requestId:string|number)=>AbortSignal|undefined}={}) {
 const trustBound=options.trusted!==undefined;
 const baseTrusted=options.trusted??{v:1 as const,principal:'stdio-host',issuedAt:0,expiresAt:Number.MAX_SAFE_INTEGER};
 const contextStorage=new AsyncLocalStorage<TrustedCallContext>();
@@ -78,16 +82,22 @@ function nodeContext(sessionId?:string,domains?:MemoryDomainRef[]): DomainReadCo
 // A registered Office host can never expose the personal-domain tool catalog,
 // even when an embedding application requests work/full by mistake.
 const toolProfile = baseTrusted.agentId?'office':parseMcpToolProfile(options.toolProfile);
+const catalog=toolProfile==='office'?officeCatalog(options.officeCatalog):'full';
+const compactOffice=catalog!=='full';
+const leanOffice=catalog==='lean';
+const officeSchemas=new Map<string,{description:string;schema:z.ZodObject<any>}>();
 const taskStore=options.enableTasks!==false&&baseTrusted.agentId&&baseTrusted.runtimeId?graphMemory.officeTaskStore(baseTrusted):undefined;
 const server = new McpServer({
   name: 'agent-memory',
   version: RELEASE_VERSION,
-}, { maxToolInputElements:MAX_MCP_INPUT_ELEMENTS,instructions: baseTrusted.agentId?BUILDING_INSTRUCTIONS:MEMORY_BOOTSTRAP,...(taskStore?{taskStore,capabilities:{tasks:{list:{},cancel:{},requests:{tools:{call:{}}}}}}:{}) });
+}, { maxToolInputElements:MAX_MCP_INPUT_ELEMENTS,instructions: baseTrusted.agentId?(compactOffice?officeStart:BUILDING_INSTRUCTIONS):MEMORY_BOOTSTRAP,...(taskStore?{taskStore,capabilities:{tasks:{list:{},cancel:{},requests:{tools:{call:{}}}}}}:{}) });
 
 const exposedTools: string[] = [];
 if(taskStore){
   exposedTools.push('office_wait_task');
-  server.experimental.tasks.registerToolTask('office_wait_task',{description:'Experimental MCP task: durable five-minute wait with the same human-control, discussion, message and optional guided-task updates as office_wait (afterTaskChange, mutually exclusive with replyTo). Poll task status; fetching a match does not claim a message. Survives server reconnects with the same approved fixed host session. Does not wake a stopped model.',inputSchema:officeWaitSchema.shape,execution:{taskSupport:'required'}},{
+  const help='Experimental MCP task: durable five-minute wait with the same human-control, discussion, message and optional guided-task updates as office_wait (afterTaskChange, mutually exclusive with replyTo). Poll task status; fetching a match does not claim a message. Survives server reconnects with the same approved fixed host session. Does not wake a stopped model.';
+  if(leanOffice)officeSchemas.set('office_wait_task',{description:help,schema:officeWaitSchema});
+  server.experimental.tasks.registerToolTask('office_wait_task',{description:compactOffice?officeHelp.office_wait_task:help,inputSchema:officeWaitSchema.shape,execution:{taskSupport:'required'}},{
     createTask:async(_args,extra)=>{await options.authorizeWait?.();return {task:await extra.taskStore.createTask({ttl:3600000,pollInterval:1000})};},
     getTask:async(_args,extra)=>{await options.authorizeWait?.();return (await extra.taskStore.getTask(extra.taskId))!;},
     getTaskResult:async(_args,extra)=>{await options.authorizeWait?.();return await extra.taskStore.getTaskResult(extra.taskId) as any;}
@@ -191,6 +201,7 @@ function tool(name: string, description: string, shape: any, handler: (args: any
         }
         if(args.diagnosticId)data.diagnosticRecorded=Boolean(data.identity&&
           await graphMemory.officeModelChecks.record(args.diagnosticId,data.identity,'office','observed'));
+        if(compactOffice)conciseSync(data,args.includeGuidance);
       }
       const taskProbe=name==='office_guided_task_read'&&['get','list'].includes(args.action)?'tasks':
         name==='office_guided_task'&&args.action==='list'?'task_updates':null;
@@ -225,16 +236,23 @@ function tool(name: string, description: string, shape: any, handler: (args: any
       if(roleIdentity&&!released){
         const revision=String(roleIdentity.profileRevision)+':'+String(roleIdentity.bindingEpoch);
         const changed=seenRoleProfiles.get(roleIdentity.bindingId)!==revision;
-        if(seenRoleProfiles.size>=256)seenRoleProfiles.clear();
-        seenRoleProfiles.set(roleIdentity.bindingId,revision);
-        // Keep routine tool calls cheap; explicit sync/receive always include
-        // the full profile in their normal result. Cache is NOT authorization.
-        const badge=changed&&!(name==='office_context'&&args.action==='page')?roleIdentity:{roleId:roleIdentity.roleId,bindingId:roleIdentity.bindingId,bindingEpoch:roleIdentity.bindingEpoch,name:roleIdentity.name,profileRevision:roleIdentity.profileRevision,primaryAssignmentId:roleIdentity.primaryAssignmentId};
-        result.content.push(textContent({mindpondIdentity:badge,profileChanged:changed,notice:changed?'Use this updated server profile. role_sync restores the full profile and guidance after context loss.':'role_sync restores your profile and guidance.'}));
+        const page=name==='office_context'&&args.action==='page';
+        if(!page){
+          if(seenRoleProfiles.size>=256)seenRoleProfiles.clear();
+          seenRoleProfiles.set(roleIdentity.bindingId,revision);
+        }
+        // A page never acknowledges a new profile. Only deduplicate within
+        // this response, not across roles, chats or binding epochs.
+        const same=compactOffice&&name==='role_sync'&&isDeepStrictEqual(data.identity,roleIdentity);
+        const badge=changed&&!page&&!same?roleIdentity:{roleId:roleIdentity.roleId,bindingId:roleIdentity.bindingId,bindingEpoch:roleIdentity.bindingEpoch,name:roleIdentity.name,profileRevision:roleIdentity.profileRevision,primaryAssignmentId:roleIdentity.primaryAssignmentId};
+        const notice=compactOffice?(page&&changed?'Profile changed. Call role_sync({}).':same?'See identity above.':'role_sync({}) restores profile and guidance.')
+          :changed?'Use this updated server profile. role_sync restores the full profile and guidance after context loss.':'role_sync restores your profile and guidance.';
+        result.content.push(textContent({mindpondIdentity:badge,profileChanged:changed,notice}));
       }
       await graphMemory.logAction({action:'host_tool_completed',nodeId:typeof args.nodeId==='string'?args.nodeId:undefined,domain:trustBound&&!trusted.operator?(trusted.sessionId?{kind:'session',id:trusted.sessionId}:TRUST_DOMAINS[0]):undefined,reason:JSON.stringify({tool:name,...(trustBound?{principal:trusted.principal,agentId:trusted.agentId,workSessionId:trusted.workSessionId,roleId:trusted.roleId,roleBindingEpoch:trusted.roleBindingEpoch}:{})})});
       if(committedSend)return result; // Complete inbox delivery is intentional; do not replace it with a get/page round trip.
       if(name==='office_discussion'||name==='office_script'||name==='office_artifact'||name==='office_clone')return result; // Own bounded pages; never persist ephemeral posts or downloadable source in generic response caches.
+      if(name==='office_context'&&args.action==='page')return fitOfficePage(result,data,args.responseBudgetBytes??16384,args.characters);
       if(name.startsWith('office_')||name==='role_sync')return graphMemory.officeCollaboration.boundResponse(result,args.responseBudgetBytes??16384,current);
       return result;
       });
@@ -245,21 +263,34 @@ function tool(name: string, description: string, shape: any, handler: (args: any
       return {content:[textContent({error:e})],isError:true};
     } finally {release();activeCalls.delete(active);}
   };
-  if(name==='office_guided_task_read')server.registerTool(name,{description,inputSchema:z.object(shape).strict(),annotations:{readOnlyHint:true}},execute);
-  else if(['office_discussion','office_script'].includes(name))server.registerTool(name,{description,inputSchema:z.object(shape).strict()},execute);
-  else server.tool(name,description,shape,execute);
+  if(leanOffice&&name==='office_context'){
+    shape={...shape,action:z.enum([...shape.action.options,'describe'])};
+    description+=' For exact limits and patterns use action=describe with id=Office tool name.';
+  }
+  const strict=['office_guided_task_read','office_discussion','office_script'].includes(name);
+  if(!compactOffice&&!strict)return void server.tool(name,description,shape,execute);
+  const schema=strict?z.strictObject(shape):z.object(shape);
+  if(leanOffice)officeSchemas.set(name,{description,schema});
+  server.registerTool(name,{
+    description:compactOffice?officeHelp[name]??description:description,
+    inputSchema:compactOffice?compactInput(schema,{},leanOffice):schema,
+    ...(name==='office_guided_task_read'?{annotations:{readOnlyHint:true}}:{}),
+  },execute);
 }
 
 if (toolProfile==='office'||toolProfile==='full') for (const op of [...roleOperations,...buildingOperations]) {
   tool(op.name,op.description,op.schema.shape,async(args:any,runtime)=>{
     const {responseBudgetBytes,...operationInput}=args;
+    if(leanOffice&&op.name==='office_context'&&operationInput.action==='describe'){
+      // Schema lookup only: never dispatch a nested operation. The map is
+      // local to this connection and contains exactly the exposed tools.
+      const entry=officeSchemas.get(operationInput.id);
+      if(!entry)throw new MindPondError('invalid_input','Use id=one listed Office tool name.');
+      return {name:operationInput.id,description:entry.description,inputSchema:z.toJSONSchema(entry.schema,{target:'draft-7',io:'input'})};
+    }
     if(operationInput.diagnosticId&&op.name==='office_guided_task'&&operationInput.action!=='list')
       throw new MindPondError('invalid_input','Use action=list to probe the task update tool without changing a task.');
     if(['role_sync','office_guided_task_read','office_guided_task'].includes(op.name))delete operationInput.diagnosticId;
-    if(op.name==='office_context'&&operationInput.action==='page'){
-      const availableBytes=(responseBudgetBytes??16384)-1200;
-      operationInput.characters=Math.min(operationInput.characters??1024,Math.max(64,Math.floor(availableBytes/12)));
-    }
     // The response envelope is handled by tool(); strict domain schemas only
     // receive the operation fields advertised by their own schema.
     const input=op.schema.parse(operationInput);

@@ -286,22 +286,62 @@ export class RoleContinuityStore{
    const task=this.present(row);if(await access.references(task,row.scope))tasks.push(task);
   }return {access,tasks};
  }
- private page(records:Row[],scope:unknown,input:{cursor?:string;contextBudgetBytes:number},reserved=1024){
+ private page<T extends Row>(records:Row[],scope:unknown,input:{cursor?:string;contextBudgetBytes:number},base:T){
   const signature=digest({scope,records:records.map(r=>[r.kind,r.officeId,r.id,r.revision,r.run?.revision])});let offset=0;
   if(input.cursor){try{const c=JSON.parse(Buffer.from(input.cursor,'base64url').toString());if(c.signature!==signature||!Number.isInteger(c.offset)||c.offset<0||c.offset>records.length)throw version();offset=c.offset;}catch(error){if(error instanceof MindPondError)throw error;throw new MindPondError('invalid_input','Invalid continuity cursor');}}
-  const page:Row[]=[];let bytes=reserved;
-  for(const record of records.slice(offset)){const size=Buffer.byteLength(stableJSON(record))+1;if(bytes+size>input.contextBudgetBytes){if(!page.length)throw new MindPondError('material_over_budget','First complete working record exceeds the page budget',{details:{requiredBytes:bytes+size},nextAction:'Raise contextBudgetBytes. Working records are never truncated.'});break;}page.push(record);bytes+=size;}
-  return {records:page,total:records.length,nextCursor:offset+page.length<records.length?Buffer.from(JSON.stringify({signature,offset:offset+page.length})).toString('base64url'):null,contextBudget:{unit:'utf8_bytes',limit:input.contextBudgetBytes,used:bytes,appliesTo:'complete working records plus reserved envelope'}};
+  const budget=input.contextBudgetBytes;
+  const total=records.length;
+  const render=(page:Row[])=>({
+    ...base,total,
+    nextCursor:offset+page.length<total?Buffer.from(JSON.stringify({signature,offset:offset+page.length})).toString('base64url'):null,
+    checkpoints:page.filter(r=>r.kind==='checkpoint'),tasks:page.filter(r=>r.kind==='task'),
+  });
+  // Find an upper bound without a continuation token. The last page can
+  // fit even if adding a cursor to its penultimate record would not.
+  const page:Row[]=[];
+  let bytes=this.measure({...render([]),nextCursor:null},budget).contextBudget.used;
+  for(let index=offset;index<total;index++){
+    bytes+=Buffer.byteLength(JSON.stringify(records[index]));
+    if(bytes>budget&&page.length)break;
+    page.push(records[index]);
+  }
+  // Account for the real cursor, commas and the width of the byte count.
+  // A single oversized record must return its actual requirement, never
+  // an empty page pointing to itself.
+  while(page.length>1&&this.measure(render(page),budget).contextBudget.used>budget)page.pop();
+  return render(page);
  }
- private envelope<T extends Row>(data:T,budget:number){
+ private measure<T extends Row>(data:T,budget:number){
   const result={...data,contextBudget:{unit:'utf8_bytes',limit:budget,used:0,appliesTo:'whole response'}};
-  // Measure the payload once. Only the decimal width of "used" can still change.
   const fixed=Buffer.byteLength(JSON.stringify(result))-1;
   let width=1;
   while(String(fixed+width).length>width)width++;
   result.contextBudget.used=fixed+width;
-  if(result.contextBudget.used>budget)throw new MindPondError('material_over_budget','Complete working-state response exceeds the budget',{details:{requiredBytes:result.contextBudget.used},nextAction:'Raise contextBudgetBytes. No record is truncated.'});
   return result;
+ }
+ private envelope<T extends Row>(data:T,budget:number){
+  const result=this.measure(data,budget);
+  if(result.contextBudget.used>budget){
+   // The requested limit itself is in the envelope. Crossing a decimal
+   // boundary on retry (e.g. 9999 -> 10001) costs another byte.
+   let requiredBytes=result.contextBudget.used,previous=budget;
+   while(String(requiredBytes).length!==String(previous).length){
+    previous=requiredBytes;
+    requiredBytes=this.measure(data,previous).contextBudget.used;
+   }
+   throw new MindPondError('material_over_budget','Complete working-state response exceeds the budget',{details:{requiredBytes},nextAction:'Raise contextBudgetBytes. No record is truncated.'});
+  }
+  return result;
+ }
+ // Local continuity hint only. Never use the presence of a run as a
+ // permission. A pause/resume can reuse a run ID with a different segment.
+ async workingReadScope(roleId:string,bindingId:string,epoch:number){
+  const rows=await this.db.all<Array<{policy:number;id:string|null;segment:number|null}>>(`
+    SELECT p.revision policy,r.id,r.segment FROM task_recording_policy p
+    LEFT JOIN task_runs r ON p.mode<>'off' AND r.policy_revision=p.revision AND r.role_id=?
+      AND r.binding_id=? AND r.binding_epoch=? AND r.state<>'closed' AND r.state='active'
+    WHERE p.id=1 LIMIT 2`,[roleId,bindingId,epoch]);
+  return rows.length===1?JSON.stringify(rows[0]):null;
  }
  async resume(a:ContinuityAccess,value:unknown={}){
   const input=continuityReadSchema.parse(value),{access,tasks}=await this.visible(a),checkpoints=[];
@@ -315,18 +355,20 @@ export class RoleContinuityStore{
   // Addressed correspondence remains role-owned after an office move, as in office_receive.
   // Shared knowledge and office-scoped working records still follow current membership.
   const inbox=await this.db.all<Row[]>(`SELECT ${messageStateSql()} state,COUNT(*) n FROM role_messages m JOIN role_message_states s ON s.message_id=m.id WHERE m.recipient=? AND ${messageStateSql()} IN ('pending','processing') GROUP BY ${messageStateSql()}`,[a.roleId]);
-  const controls=await this.db.all('SELECT id,action,requested_at FROM office_control_requests WHERE role_id=? AND state=\'requested\' ORDER BY requested_at LIMIT 21',[a.roleId]);
+  const readControls=()=> this.db.all('SELECT id,action,requested_at FROM office_control_requests WHERE role_id=? AND state=\'requested\' ORDER BY requested_at LIMIT 21',[a.roleId]);
+  const controls=await readControls();
   const clone=await this.graph.roleClones.describe(a.roleId);
   const base={protocol:'mindpond.role-continuity.v1',...(clone.lineage||clone.returns.packages?{clone}:{}),role:{id:access.role.id,name:access.role.name,introduction:access.role.introduction},
    recordedCheckpoints:checkpoints.length,activeTasks:tasks.length,observedAt:this.clock(),
    attention:{pendingMessages:inbox.find(m=>m.state==='pending')?.n??0,processingMessages:inbox.find(m=>m.state==='processing')?.n??0,controlRequests:controls.slice(0,20),controlsHasMore:controls.length>20,controlDetails:'Check role_sync and acknowledge via office_host before writes.'},
-   next:'Honor pending pause/stop and call role_sync. Read every resume page, then list processing mail from afterSeq=0 and check new messages/office_context. Checkpoint time is recorded progress, not proof all earlier events were reviewed. Verify linked material versions before continuing. If no checkpoint exists, reconstruct from authorized messages/materials; never invent missing work. At milestones/before handoff or context loss update continuity; save reusable skills separately. A stopped host is not started by this tool.'};
-  const page=this.page([...checkpoints,...tasks],{roleId:a.roleId,mode:'resume',offices:access.offices.map(o=>[o.id,o.state,o.revision])},input,Buffer.byteLength(JSON.stringify(base))+512);
-  const payload={...base,...page,checkpoints:page.records.filter(r=>r.kind==='checkpoint'),tasks:page.records.filter(r=>r.kind==='task'),records:undefined};
+   next:input.cursor
+     ?'Honor pause/stop via role_sync. Finish all pages, verify versions and check processing and new mail. Checkpoints do not prove review. Use authorized sources and never invent progress.'
+     :'Check role_sync and honor pause/stop. Read all pages, list processing mail from afterSeq=0, then check new mail and office_context. Verify linked versions. A checkpoint records progress, not review. Reconstruct missing work from authorized sources, never invent it. Checkpoint milestones and handoffs. Save skills separately. Stopped hosts stay stopped.'};
+  const payload=this.page([...checkpoints,...tasks],{roleId:a.roleId,mode:'resume',offices:access.offices.map(o=>[o.id,o.state,o.revision])},input,base);
   const result=this.envelope(payload,input.contextBudgetBytes);
   // Never displace continuity records, page twice, or prefetch on a pending stop.
   const remaining=input.contextBudgetBytes-result.contextBudget.used;
-  if(a.human||input.cursor||page.nextCursor||controls.length||remaining<2600)return result;
+  if(a.human||input.cursor||payload.nextCursor||controls.length||remaining<2600)return result;
   // Do not prefetch a different office task while working on a private one.
   if(tasks.some(t=>t.run?.state==='active'&&!t.run.parallel))return result;
   const active=access.offices.filter(o=>o.state==='active').map(o=>o.id);
@@ -360,8 +402,36 @@ export class RoleContinuityStore{
   }catch(error){
     if(error instanceof MindPondError&&error.code!=='temporarily_unavailable')throw error;
     await a.authorize?.();
+    // A pause racing the prefetch takes priority over a retry hint.
+    const pending=await readControls();
+    if(pending.length)return this.envelope({...payload,attention:{...payload.attention,
+      controlRequests:pending.slice(0,20),controlsHasMore:pending.length>20}},input.contextBudgetBytes);
     return this.envelope({...payload,taskEvidence:{...ref,status:'unavailable',retry:'memory_brief'}},input.contextBudgetBytes);
   }
+ }
+ // Both list endpoints scan up to 100 rows plus one lookahead. Preserve
+ // progress over inaccessible rows, but never skip a visible record on
+ // budget overflow. The continuation depends on the last row consumed.
+ private async recordPage<T extends Row,U extends Row>(rows:Row[],budget:number,limit:number,
+   visible:(row:Row)=>Promise<T|undefined>,render:(records:T[],after?:Row)=>U){
+  const records:T[]=[],ends:Row[]=[];
+  let lower=this.measure(render([]),budget).contextBudget.used;
+  let scanned=0;
+  for(const row of rows.slice(0,100)){
+   const record=await visible(row);
+   if(record){
+    const bytes=Buffer.byteLength(JSON.stringify(record))+(records.length?1:0);
+    if(records.length>=limit||records.length&&lower+bytes>budget)break;
+    records.push(record);ends.push(row);lower+=bytes;
+   }
+   scanned++;
+  }
+  let page=render(records,scanned<rows.length?rows[scanned-1]:undefined);
+  while(records.length>1&&this.measure(page,budget).contextBudget.used>budget){
+   records.pop();ends.pop();
+   page=render(records,ends.at(-1));
+  }
+  return this.envelope(page,budget);
  }
  async tasks(a:ContinuityAccess,value:unknown={}){
   const input=continuityTasksSchema.parse(value),access=await this.access(a);if(input.officeId&&!access.allowed(input.officeId))throw denied();
@@ -374,24 +444,21 @@ export class RoleContinuityStore{
   if(input.state==='active')where.push("archived_at IS NULL AND status NOT IN ('done','cancelled')");if(input.state==='completed')where.push("archived_at IS NULL AND status IN ('done','cancelled')");if(input.state==='archived')where.push('archived_at IS NOT NULL');
   if(after){where.push('(priority<? OR (priority=? AND updated_at<?) OR (priority=? AND updated_at=? AND id>?))');params.push(after.priority,after.priority,after.updated_at,after.priority,after.updated_at,after.id);}
   const rows=await this.db.all<Row[]>(taskProjection+' WHERE '+where.join(' AND ')+' ORDER BY priority DESC,updated_at DESC,id LIMIT 101',params);
-  const records:Row[]=[];let used=512,last:Row|undefined,more=rows.length>100;
-  for(const row of rows.slice(0,100)){
-   const record=this.present(row);if(!await access.references(record,row.scope)){last=row;continue;}
-   const bytes=Buffer.byteLength(JSON.stringify(record))+1;if(used+bytes>input.contextBudgetBytes){if(!records.length)throw new MindPondError('material_over_budget','First complete task exceeds budget',{details:{requiredBytes:used+bytes}});more=true;break;}
-   records.push(record);last=row;used+=bytes;
-  }
-  return this.envelope({records,nextCursor:more&&last?Buffer.from(JSON.stringify({signature,after:{priority:last.priority,updated_at:last.updated_at,id:last.id}})).toString('base64url'):null},input.contextBudgetBytes);
+  return this.recordPage(rows,input.contextBudgetBytes,100,async row=>{
+   const record=this.present(row);
+   return await access.references(record,row.scope)?record:undefined;
+  },(records,last)=>({records,nextCursor:last?Buffer.from(JSON.stringify({signature,
+   after:{priority:last.priority,updated_at:last.updated_at,id:last.id}})).toString('base64url'):null}));
  }
  async history(a:ContinuityAccess,value:unknown={}){
   const input=continuityHistorySchema.parse(value),access=await this.access(a);if(input.officeId&&!access.allowed(input.officeId))throw denied();
   const rows=await this.db.all<Row[]>('SELECT * FROM role_continuity_history WHERE role_id=? AND seq<?'+(input.officeId?' AND scope=?':'')+(input.taskId?' AND entity_id=?':'')+' ORDER BY seq DESC LIMIT 101',[a.roleId,input.beforeSeq??Number.MAX_SAFE_INTEGER,...(input.officeId?[input.officeId]:[]),...(input.taskId?[input.taskId]:[])]);
-  const records=[];let used=512,last:number|undefined,stopped=false;
-  for(const row of rows.slice(0,100)){
-   const payload=JSON.parse(row.payload);if(!access.allowed(row.scope)||!await access.references(payload,row.scope)){last=row.seq;continue;}
-   const record={seq:row.seq,kind:row.kind,reason:row.reason,recordedAt:row.ts,recordedBy:{kind:row.binding_id?'role':'human',bindingId:row.binding_id,bindingEpoch:row.binding_epoch},payload},bytes=Buffer.byteLength(stableJSON(record))+1;
-   if(records.length>=input.limit||used+bytes>input.contextBudgetBytes){if(!records.length)throw new MindPondError('material_over_budget','First full history record exceeds budget',{details:{requiredBytes:used+bytes}});stopped=true;break;}
-   records.push(record);last=row.seq;used+=bytes;
-  }
-  return this.envelope({records,nextBeforeSeq:(stopped||rows.length>100)?last??null:null,note:'History is retained evidence, excluded from default startup. Current office access is checked on every read. Task status is an attributed report, not external verification.'},input.contextBudgetBytes);
+  return this.recordPage(rows,input.contextBudgetBytes,input.limit,async row=>{
+   const payload=JSON.parse(row.payload);
+   if(!access.allowed(row.scope)||!await access.references(payload,row.scope))return;
+   return {seq:row.seq,kind:row.kind,reason:row.reason,recordedAt:row.ts,
+    recordedBy:{kind:row.binding_id?'role':'human',bindingId:row.binding_id,bindingEpoch:row.binding_epoch},payload};
+  },(records,last)=>({records,nextBeforeSeq:last?.seq??null,
+   note:'History is retained evidence, excluded from default startup. Current office access is checked on every read. Task status is an attributed report, not external verification.'}));
  }
 }

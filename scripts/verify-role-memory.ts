@@ -29,11 +29,11 @@ try {
     const grant = { principal: 'human', agentId: 'host', credentialId: 'fixture', tokenHash: tokenDigest(hostToken), domains: [{ kind: 'personal' as const, id: 'default' }], toolProfile: 'work' as const };
     network = await testGateway(graph, { configuration: async () => ({ version: 2, grants: [grant] }), maxPerAccount: 32, idleMs: 300000 });
     const {port} = network;
-    async function connect(endpoint: string, token = hostToken, fixed = 'same-installation') {
+    async function connect(endpoint: string, token = hostToken, fixed = 'same-installation', catalog?:string) {
         const client = new Client({ name: 'fixture', version: '1' });
         clients.push(client);
         try {
-            await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}${endpoint}`), { requestInit: { headers: { Authorization: 'Bearer ' + token, 'X-MindPond-Session': fixed } } }));
+            await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}${endpoint}`), { requestInit: { headers: { Authorization: 'Bearer ' + token, 'X-MindPond-Session': fixed, ...(catalog?{'X-MindPond-Catalog':catalog}:{}) } } }));
         }
         catch (e) {
             throw Error('Connection fixture failed at ' + endpoint + ' ' + (token.startsWith('mpr_') ? 'role credential' : 'host credential'), { cause: e });
@@ -52,6 +52,39 @@ try {
     assert.equal((await call(office, 'role_sync', {}, 'chat-a')).data.identity.roleId, a.roleId);
     assert.equal((await call(office, 'role_sync', {}, 'chat-b')).data.identity.roleId, b.roleId);
     const memory = await connect('/memory/mcp');
+    // Two simultaneous clients on the same account can select different
+    // presentations. A header must never grant cross-chat or cross-endpoint access.
+    const leanOffice=await connect('/mcp',hostToken,undefined,'lean');
+    const leanMemory=await connect('/memory/mcp',hostToken,undefined,'lean');
+    for(const [normal,lean] of [[office,leanOffice],[memory,leanMemory]] as const){
+      const standard=(await normal.listTools()).tools,small=(await lean.listTools()).tools;
+      assert.deepEqual(small.map(t=>t.name),standard.map(t=>t.name));
+      assert(JSON.stringify(small).length<JSON.stringify(standard).length);
+      assert.deepEqual((await normal.listTools()).tools,standard);
+    }
+    assert.equal((await call(leanOffice,'role_sync',{},'chat-b')).data.identity.roleId,b.roleId);
+    assert.equal((await call(leanOffice,'office_context',{action:'describe',id:'role_sync'},'chat-a')).data.name,'role_sync');
+    // MCP SDK validation errors may be plain text rather than JSON.
+    const fixtureMeta={'ai.opencode/sessionID':'chat-a'};
+    assert((await office.callTool({name:'office_context',arguments:{action:'describe',id:'role_sync'},_meta:fixtureMeta})).isError);
+    assert((await leanMemory.callTool({name:'memory_search',arguments:{query:''},_meta:fixtureMeta})).isError);
+    await assert.rejects(connect('/mcp',hostToken,undefined,'unsupported'),(e:any)=>e.cause?.code===400);
+    const startMode=process.env.MINDPOND_MEMORY_CATALOG;
+    try{
+      process.env.MINDPOND_MEMORY_CATALOG='lean';
+      const restricted=await connect('/memory/mcp',hostToken,undefined,'compact');
+      assert.deepEqual((await restricted.listTools()).tools,(await memory.listTools()).tools);
+      process.env.MINDPOND_MEMORY_CATALOG='core';
+      for(const header of ['lean','compact']){
+        const core=await connect('/memory/mcp',hostToken,undefined,header);
+        const names=(await core.listTools()).tools.map(t=>t.name);
+        assert(names.includes('memory_action')&&!names.includes('memory_save'));
+      }
+    }finally{
+      if(startMode===undefined)delete process.env.MINDPOND_MEMORY_CATALOG;
+      else process.env.MINDPOND_MEMORY_CATALOG=startMode;
+    }
+    console.log('PASS per-connection compact and lean discovery, live validation and chat binding');
     const oversized=await memory.callTool({name:'memory_identity',arguments:{extra:Array(10001).fill(0)},_meta:{'ai.opencode/sessionID':'chat-a'}});
     assert(oversized.isError);assert.match(JSON.stringify(oversized.content),/maximum of 10000 elements/,'independent Memory server enables the SDK input limit');
 
@@ -72,6 +105,7 @@ try {
     const own = await call(memory, 'memory_get', { nodeId: saved.data.id }, 'chat-a');
     assert.equal(own.data.owner.id, a.roleId);
     assert((await call(memory, 'memory_get', { nodeId: saved.data.id }, 'chat-b')).r.isError);
+    assert((await call(memory, 'memory_get', {nodeId:saved.data.id,reuseRecallId:own.data.recallId}, 'chat-b')).r.isError);
     assert((await call(memory, 'memory_get', { nodeId: human.id }, 'chat-a')).r.isError);
     assert.equal((await call(memory, 'memory_identity', {}, 'unapproved-chat')).data.owner.kind,'user','identified unbound chats are human');
     {
@@ -129,8 +163,12 @@ try {
       assert.equal((await afterTool()).length,1,'do not restart a revoked turn');
       const reader=await create(),started=await fire(reader);
       user.info.id=started[0].messageID;
-      assert.equal((await afterTool(reader,{type:'tool',tool:'mindpond_memory_memory_get',state:{status:'completed',
-        input:{nodeId:held.data.id},output:JSON.stringify({id:held.data.id,content:'already read'})}})).length,1,'full read supersedes the hint');
+      const {updatedAt}=(await call(memory,'memory_get',{nodeId:held.data.id},'chat-a')).data;
+      const readPart=(tool:string,v:number)=>({type:'tool',tool,state:{status:'completed',
+        input:{nodeId:held.data.id},output:JSON.stringify({id:held.data.id,updatedAt:v,content:'already read'})}});
+      assert.equal((await afterTool(reader,readPart('other_memory_get',updatedAt))).length,2);
+      assert.equal((await afterTool(reader,readPart('mindpond_memory_memory_get',updatedAt-1))).length,2);
+      assert.equal((await afterTool(reader,readPart('mindpond_memory_memory_get',updatedAt))).length,1,'full read supersedes the hint');
       await graph.editMemory(held.data.id,{content:hint+' Changed scope.'});
       assert.equal((await graph.reminders.page('stale',0)).stats?.stale,1);
       assert.equal((await fire(await create())).length,1,'invalidated after rewrite');
@@ -389,7 +427,7 @@ try {
     const job=await graph.claimOrganizationJob({domain:target!.domain,spaceId:m.spaceId,memoryType:m.memoryType,membershipIds:[m.id]});
     assert(job);
     const queued=await graph.curation.assign(granted.revision,job.id);
-    const skill=await fs.readFile(new URL('../docs/skills/mindpond-memory/SKILL.md',import.meta.url),'utf8');
+    const skill=await fs.readFile(new URL('../docs/skills/mindpond-memory/references/organization.md',import.meta.url),'utf8');
     const start=[...skill.matchAll(/```json\n([\s\S]*?)\n```/gu)].map(m=>JSON.parse(m[1]))
       .find(a=>a.tool==='memory_curator'&&a.arguments?.action==='next');
     assert(start,'publish the curator next-job example');

@@ -213,24 +213,70 @@
     if (!cfg) { details.append(make('p', '配置暂不可用，请重新登录并刷新连接设置。')); box.append(details); return; }
     const colleague=agent.accountAccess==='collaborator';
     selectedMode=colleague?'native':selectedMode??cfg.identityMode??'connection';
-    const mode=make('select');for(const [value,title] of (colleague?[['native','逐聊天身份']]:[['connection','通用连接身份 · 无需插件'],['native','逐聊天身份 · 需要宿主支持']])){const option=make('option',title);option.value=value;mode.append(option);}mode.value=selectedMode;mode.disabled=colleague;details.append(label('导出配置的身份范围',mode));
-    mode.addEventListener('change',()=>run(async()=>{
-      const epoch=state.authEpoch,requested=mode.value;
-      details.dataset.connectionDraft='true';issue.disabled=true;
+    const mode=make('select');
+    for(const [value,title] of (colleague?[['native','逐聊天身份']]:[['connection','通用连接身份 · 无需插件'],['native','逐聊天身份 · 需要宿主支持']])){
+      const option=make('option',title);option.value=value;mode.append(option);
+    }
+    mode.value=selectedMode;mode.disabled=colleague;mode.dataset.identityMode='';
+    const catalog=make('select'),lean=cfg.leanCatalog===true;
+    for(const [value,title] of [['default','使用服务默认设置'],['lean','精简 · 按需查参数限制']]){
+      const option=make('option',title);option.value=value;catalog.append(option);
+    }
+    catalog.dataset.catalog='';catalog.value=lean?'lean':'default';
+    const templateOptions=lean?{leanCatalog:true}:{};
+    const changed=()=>details.dataset.configurationStale||mode.value!==selectedMode||(catalog.value==='lean')!==lean;
+    const fields=make('div');fields.className='office-template-fields';
+    fields.append(label('导出配置的身份范围',mode),label('工具声明',catalog));
+    const hint=make('p',lean
+      ?'已选择精简。已有连接只需按模板给 Office 和 Memory 添加 X-MindPond-Catalog 请求头并重连，原凭据可继续使用。'
+      :'精简可减少发送给模型的参数说明。工具和服务端校验保持不变。');
+    hint.className='office-template-hint';hint.dataset.catalogHint=catalog.value;
+    details.append(fields,hint);
+    const readTemplate=event=>run(async()=>{
+      const epoch=state.authEpoch,requested=mode.value,wantLean=catalog.value==='lean';
+      details.dataset.connectionDraft='true';issue.disabled=mode.disabled=catalog.disabled=true;
       try{
-        const template=await api('connection-template',{agentId:agent.id,identityMode:requested});
+        const template=await api('connection-template',{agentId:agent.id,identityMode:requested,...(wantLean?{leanCatalog:true}:{})});
         if(epoch!==state.authEpoch||!state.logged||!details.isConnected)return;
         if(details.dataset.configurationStale)throw Error('配置已更新，草稿仍保留。请先核对并重新读取配置。');
         if(template.identityMode!==requested)throw Error('服务返回的身份范围不一致，请重新读取配置。');
+        if((template.leanCatalog===true)!==wantLean)throw Error('服务返回的工具声明选项不一致，请重新读取配置。');
         const draft=details.dataset.connectionDraft?restrictions.value:null;
         const holder=make('div');connectionDetails(agent,holder,requested,template);const next=holder.firstElementChild;
         next.dataset.connectionDraft='true';if(draft!==null)next.querySelector('[data-restrictions]').value=draft;
         next.open=true;details.replaceWith(next);
-      }catch(error){if(epoch===state.authEpoch&&details.isConnected)mode.value=selectedMode;throw error;}
-      finally{if(epoch===state.authEpoch&&details.isConnected)issue.disabled=!state.data.credentialIssuance||state.data.credentialPolicyError||Boolean(policy?.ambiguous)||Boolean(details.dataset.configurationStale);}
-    },mode));
-    details.append(make('p',selectedMode==='connection'?'无需插件。共享这份配置的聊天共享一个角色；需要不同角色时分别创建连接。':'不同聊天可绑定不同角色；宿主需要提供可靠聊天标识。宿主版本或公司封装可能不提供聊天标识，须实际核对；OpenCode 请安装下方插件。'+(colleague?'每个聊天需要独立获批或绑定角色。':'个人账户也可使用通用连接身份。')));
+        if(event?.target&&document.activeElement===document.body)
+          next.querySelector(event.target===mode?'[data-identity-mode]':'[data-catalog]')?.focus({preventScroll:true});
+      }catch(error){
+        if(epoch===state.authEpoch&&details.isConnected){mode.value=selectedMode;catalog.value=lean?'lean':'default';}
+        throw error;
+      }finally{
+        if(epoch===state.authEpoch&&details.isConnected){
+          mode.disabled=colleague;catalog.disabled=false;
+          issue.disabled=!state.data.credentialIssuance||state.data.credentialPolicyError||Boolean(policy?.ambiguous)||Boolean(details.dataset.configurationStale);
+        }
+      }
+    });
+    mode.addEventListener('change',readTemplate);
+    catalog.addEventListener('change',readTemplate);
+    details.append(make('p',selectedMode==='connection'?'使用同一连接的聊天共用角色。需要不同角色时，请分别创建连接。':'不同聊天可以绑定不同角色。请确认宿主会提供聊天标识，使用 OpenCode 时请安装下方插件。'+(colleague?'每个聊天需要独立获批或绑定角色。':'个人账户也可使用通用连接身份。')));
     for(const [filename,source] of Object.entries(cfg.files??{}))details.append(button('下载逐聊天身份插件',async()=>{if(state.logged)download(source,filename.split('/').at(-1));}));
+    if(agent.host==='opencode'){
+      const shared=selectedMode==='connection';
+      details.append(make('p',shared
+        ?'可选插件只合并模型输入中同一轮的重复正文，保留聊天原文。放到项目的 .opencode/plugins/ 后重启，移除文件即可关闭。'
+        :'逐聊天身份插件已包含正文去重。请先移除同一连接的独立去重插件，以免重复加载。'));
+      if(shared)details.append(button('下载正文去重插件（可选）',async()=>{
+        if(!state.logged||!details.isConnected||changed())return;
+        const epoch=state.authEpoch;
+        const template=await api('connection-template',{agentId:agent.id,identityMode:selectedMode,contextPlugin:true,...templateOptions});
+        if(epoch!==state.authEpoch||!state.logged||!details.isConnected||changed())return;
+        const plugin=template.contextPlugin;
+        if(!plugin?.source||template.identityMode!==selectedMode||template.name!==cfg.name)
+          throw Error('插件配置已变化，请重新读取配置。');
+        download(plugin.source,plugin.filename);
+      }));
+    }
     details.append(make('p','配置包含 Office 和 Memory。合并到宿主设置并重连后，调用 role_sync 和 memory_identity 核对身份。'));
     if (['localhost','127.0.0.1','[::1]'].includes(new URL(url).hostname)) {
       details.append(make('p','当前 MCP 地址只适用于本机。其它电脑请使用中心电脑的局域网地址。'));
@@ -238,7 +284,7 @@
     const configFilename = agent.id + (agent.host === 'codex' ? '.toml' : agent.host === 'other' ? '.txt' : '.json');
     details.append(button('查看 / 复制配置模板', () => {
       if (!state.logged || !details.isConnected || issuingConnectionConfig) return;
-      if (details.dataset.configurationStale || mode.value !== selectedMode) throw Error('请先读取当前配置。');
+      if (changed()) throw Error('请先读取当前配置。');
       showConnectionConfig({text:cfg.text,filename:configFilename}, cfg.place, false);
     }));
     if(agent.host==='codex'){
@@ -246,20 +292,23 @@
       for(const [value,title] of [['inspection','仅查看任务与身份'],['reviewer','只读工作区审查 · 可领取、发布证据和交付'],['supervisor','任务主管 · 可派单与验收']]){
         const option=make('option',title);option.value=value;profile.append(option);
       }
-      const preview=button('预览逐工具审批配置',()=>run(async()=>{
+      const preview=button('预览逐工具审批配置',async()=>{
         const epoch=state.authEpoch,selectedProfile=profile.value;
-        if(issuingConnectionConfig||el('officeConnectionConfig').open||details.dataset.configurationStale||mode.value!==selectedMode)return;
-        const template=await api('connection-template',{agentId:agent.id,identityMode:selectedMode,approvalProfile:selectedProfile});
+        if(issuingConnectionConfig||el('officeConnectionConfig').open||changed())return;
+        const template=await api('connection-template',{agentId:agent.id,identityMode:selectedMode,approvalProfile:selectedProfile,...templateOptions});
         if(epoch!==state.authEpoch||!state.logged||!details.isConnected||issuingConnectionConfig||el('officeConnectionConfig').open||
-          details.dataset.configurationStale||mode.value!==selectedMode||profile.value!==selectedProfile)return;
+          changed()||profile.value!==selectedProfile)return;
+        if(template.identityMode!==selectedMode||(template.leanCatalog===true)!==lean)throw Error('服务返回的配置不一致，请重新读取配置。');
         showConnectionConfig({text:template.text,filename:configFilename},cfg.place,false);
-      },preview));
+      });
       presets.append(make('summary','Codex 非交互用法'),label('工具范围',profile),
         make('p','模板预授权明确列出的 MCP 工具。文件系统权限由 Codex 沙箱控制。领取、提交、派单和验收仍须符合角色权限。'),
+        make('p','这些预设只允许读取记忆，始终保留 Memory 参数限制。精简选项仅作用于 Office。'),
         preview);
       details.append(presets);
     }
     const advanced=make('details');advanced.append(make('summary','高级：环境变量模板与访问范围'),make('p','连接编号：'+agent.id+' · 账户：'+agent.principal),make('p',cfg.place),make('pre',cfg.text),make('p','上面的模板使用环境变量 '+cfg.env+'；完整配置下载会直接包含凭据。请私下保存配置，不要发给模型或提交仓库。'));
+    if(lean)advanced.append(make('p','Agent 可用 memory_action 的 describe 或 office_context 的 describe 查询单个工具的完整参数限制。'));
     for(const warning of cfg.warnings)advanced.append(make('p',warning));
     for(const filename of Object.keys(cfg.files??{}))advanced.append(make('p','逐聊天模式：将上方下载的插件保存到项目 '+filename+'，或用户配置目录 plugins/。'));
     advanced.append(make('p',agent.accountAccess==='collaborator'?'同事账户仅支持逐聊天身份。请在每个目标聊天调用 role_sync，再回到角色目录绑定。':'我的连接：已识别但未绑定角色时可以使用人类记忆。'));
@@ -273,10 +322,10 @@
     const issue = button(
       agent.state === 'pending' ? '生成完整配置（含凭据）' : '重新生成配置（当前凭据失效）',
       async () => {
-        if (issuingConnectionConfig || el('officeConnectionConfig').open) return;
+        if (issuingConnectionConfig || el('officeConnectionConfig').open || changed()) return;
         const epoch = state.authEpoch;
         issuingConnectionConfig = true;
-        mode.disabled = true;
+        mode.disabled = catalog.disabled = true;
         try {
           if (
             agent.state !== 'pending' &&
@@ -290,7 +339,7 @@
           if(epoch!==state.authEpoch||!state.logged||!details.isConnected)return;
           if(details.dataset.configurationStale)throw Error('配置已更新，草稿仍保留。请先核对并重新读取配置。');
           const response = await api('credential', {
-            id: agent.id, identityMode: selectedMode,
+            id: agent.id, identityMode: selectedMode,...templateOptions,
             expectedRevision: agent.revision,
             ...(restrictionsChanged ? { assignmentIds: assignmentIds.length ? assignmentIds : null } : {})
           });
@@ -306,7 +355,7 @@
           await refresh();
         } finally {
           issuingConnectionConfig = false;
-          mode.disabled = false;
+          mode.disabled = colleague;catalog.disabled=false;
         }
       }
     );

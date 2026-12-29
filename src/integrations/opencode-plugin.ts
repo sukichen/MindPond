@@ -1,3 +1,4 @@
+import {ROLE_MEMORY_INSTRUCTIONS} from '../core/role-memory-instructions.js';
 /** OpenCode hooks are kept outside the portable memory core. Native session
  * identity never appears in model-authored arguments. No model service/key. */
 import { expandDescription, expandShape } from '../core/memory-expansion.js';
@@ -7,9 +8,10 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import {nativeFields} from '../core/role-memory-catalog.js';
+import {nativeFields,savePolicyShape,reuseRecallId} from '../core/role-memory-catalog.js';
 import {openCodeModels} from './host-correlation.js';
 import {reminderHooks} from './opencode-reminders.js';
+import {compactMemoryTurn} from './opencode-context.js';
 import {layeredRecallShape,briefFocus,searchFocus} from '../core/memory-recall-schema.js';
 
 interface OpenCodeHost {
@@ -19,6 +21,8 @@ interface OpenCodeHost {
 export interface OpenCodeMemoryOptions {
   dbPath:string; nodePath?:string; workerPath?:string;embeddingConfigPath?:string;modelDirectory?:string;
   timeoutMs?:number;
+  /** Set false to keep repeated full bodies in the model's outgoing turn. */
+  compactContext?:boolean;
 }
 class WorkerTransport {
   private child?:ChildProcessWithoutNullStreams;
@@ -68,6 +72,13 @@ export async function createOpenCodeMemoryPlugin(host:OpenCodeHost,options:OpenC
   },(session,input)=>call(session,'memory_action',{tool:'memory_task_create',arguments:input}));
   return {
     ...reminders,
+    'experimental.chat.messages.transform':async(input:unknown,output:any)=>{
+      await reminders['experimental.chat.messages.transform'](input,output);
+      if(options.compactContext!==false&&Array.isArray(output?.messages)){
+        try{compactMemoryTurn(output.messages);}
+        catch{/* Unknown host formats retain the full, original tool output. */}
+      }
+    },
     tool:{
       memory_resume:tool('memory_resume','Restore this approved role’s current working summary and unfinished tasks after reconnect/context loss; follow pages and check role_sync controls.',{cursor:z.string().max(2048).optional(),contextBudgetBytes:z.number().int().min(2048).max(65536).optional()}),
       memory_identity:tool('memory_identity','Verify the chat identity: unbound human or approved Office role. Missing chat metadata is an error.',{}),
@@ -75,9 +86,9 @@ export async function createOpenCodeMemoryPlugin(host:OpenCodeHost,options:OpenC
       memory_brief:tool('memory_brief',briefFocus+' Verify sources.',{...scope,...layeredRecallShape,task:z.string().min(1).max(10000)}),
       memory_search:tool('memory_search',searchFocus,{...scope,...layeredRecallShape,query:z.string().min(1).max(10000)}),
       memory_expand:tool('memory_expand',expandDescription,expandShape),
-      memory_get:tool('memory_get','Read an authorized memory.',{nodeId:z.string().min(1).max(160)}),
+      memory_get:tool('memory_get','Read an authorized memory.',{nodeId:z.string().min(1).max(160),reuseRecallId}),
       memory_directory:tool('memory_directory','List knowledge allowed to the current human or role.',{...scope,offset:z.number().int().min(0).optional(),limit:z.number().int().min(1).max(50).optional()}),
-      memory_save_policy:tool('memory_save_policy','Read current saving guidance and dimensions.',{}),
+      memory_save_policy:tool('memory_save_policy','Read save rules and dimensions. detail restores full guidance.',savePolicyShape),
       memory_action:{description:'Use a layered Memory tool: memory_save (scored related[], anchors), memory_update/delete, memory_connections, memory_association_get/upsert/review/delete or memory_use_report. describe:true returns its schema; identity cannot be selected.',args:{tool:z.string().min(1).max(100),describe:z.boolean().optional(),arguments:z.record(z.string(),z.unknown()).optional()},execute:async(a:{tool:string;describe?:boolean;arguments?:unknown},c:{sessionID:string})=>{
         return JSON.stringify(await call(c.sessionID,'memory_action',a));
       }}
@@ -88,7 +99,13 @@ export async function createOpenCodeMemoryPlugin(host:OpenCodeHost,options:OpenC
       try{await reminders['chat.message'](input,_output);await call(input.sessionID,'memory_identity');}
       catch{await host.client.app?.log({body:{service:'mindpond',level:'warn',message:'MindPond chat identity unavailable. Reconnect the native session integration and verify memory_identity.'}});}
     },
-    'experimental.chat.system.transform':async(_input:unknown,output:{system:string[]})=>{output.system.push('MindPond follows this chat. Unbound humans see all knowledge, bound roles see their own and current offices. Missing chat metadata is an error. Verify memory_identity after role_sync or reconnect. No identity arguments. Bound roles call memory_resume on activation/reconnect/context loss and check controls and mail. Limit situation to key known purpose, environment or constraints. No logs or secrets. At milestones and handoff use memory_action for memory_continuity_checkpoint/task and memory_save for proven lessons. Archive only explicitly ended tasks. Link verified sources actually used via related[] with memoryId, expectedUpdatedAt, score, reason and context. Skip uncertain links.');},
+    'experimental.chat.system.transform':async(_input:unknown,output:{system:string[]})=>{
+      const bundled=output.system.some(text=>typeof text==='string'&&text.includes(ROLE_MEMORY_INSTRUCTIONS));
+      const steps='Use memory_action for unlisted tools including memory_save and memory_use_report. Checkpoint milestones and handoffs via memory_continuity_checkpoint/task. Archive only ended tasks.';
+      const prompt=(bundled?'':'MindPond uses this chat. Missing identity is an error. Verify memory_identity after role_sync/reconnect. No identity arguments. Unbound humans see all knowledge, roles see their own and current offices. On activation/context loss page memory_resume and check controls/mail. Give only key known situation facts. No logs or secrets. Save proven lessons. Link used originals via related[] with memoryId, expectedUpdatedAt, score, reason and context. Skip weak links. ')+steps+
+        (options.compactContext===false?'':' contentRef identifies the same text by receipt, ID and version.');
+      if(!output.system.includes(prompt))output.system.push(prompt);
+    },
     dispose:async()=>{transport.close();}
   };
 }

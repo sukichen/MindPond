@@ -58,7 +58,11 @@ export async function verifyKnowledgeWorkspace({root,dir,base,headers,operatorKe
       await el('#reviewRows .review-source:first-child input').check();
       assert(await el('#reviewAssign').isDisabled(),'without a curator, materials must stay local');
       await fit('review source selection');
-      await click('#reviewHint button:text-is("指定整理角色")');
+      const roles=el('#reviewHint a:text-is("打开角色与申请")');
+      assert.equal(await roles.getAttribute('href'),'./collaboration#officeCharacters');
+      assert.equal(await roles.getAttribute('rel'),'noopener');
+      assert.match(await el('#reviewHint').innerText(),/无需开启完整整理授权/);
+      await click('#reviewHint button:text-is("管理完整整理授权")');
       await visible('#curatorPick');
     }
     const {reviews}=await(await request({action:'list',history:true},auth)).json();

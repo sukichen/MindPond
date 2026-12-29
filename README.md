@@ -65,7 +65,7 @@ Codex CLI / OpenCode CLI 还可通过原生 HTTP MCP 在聊天中申请角色，
 
 普通聊天以[分层 Memory 接入](docs/role-memory.md)和当前 MCP 的初始化提示为准。以下生命周期与宿主队列文档供显式 SDK/宿主管理集成使用，其中的 session/domain 参数不能用于选择聊天身份。
 
-- [工作时主动关联与整理 Skill](docs/skills/mindpond-memory/SKILL.md) 可将 `docs/skills/mindpond-memory` 整个目录复制到支持 SKILL.md 的宿主技能目录。安装可选，权限和实际工具由当前 Memory MCP 连接提供。
+- [工作时主动关联与整理 Skill](docs/skills/mindpond-memory/SKILL.md) 安装或升级时，请把 `docs/skills/mindpond-memory` 整个目录连同 `references/` 复制到宿主技能目录。日常检索读入口，保存、反馈和审核等专项说明按需读取。安装可选，权限和实际工具由当前 Memory MCP 连接提供。
 - [首次连接提示](docs/memory-bootstrap-prompt.md)：初始化时给出检索、代码审查期间保存、阶段核对与信任边界；完整规则按需读取。
 - [写入规范](docs/memory-save-prompt.md)：何时保存、如何形成完整且可复用的记忆、稳定分类、事实与不确定性、关联场景、提交前检查及完整示例。
 - [整理规范 organization.v2](docs/memory-organization-prompt.md)：完整来源、条件保留、去重整合、关联依据和逐条复核。
@@ -98,7 +98,7 @@ MCP 的 `memory_brief`、`memory_search` 和 `memory_event_search` 默认返回�
 
 普通双向关联沿用已保存的权重。[经历检索](docs/episodes.md)默认开启。已手动关闭的数据库保持关闭，工作采集与语义线索需单独开启。经历检索单独计算有方向的连接，按任务线索、明确的适用条件及经人工确认的历史反馈调整。场景条件按键值匹配，宿主负责核对实际权限与事实。设计、边界与模型质量评估方案见 [情境关联说明](docs/contextual-associations.md)。
 
-[Memory 工具目录](docs/memory-catalog.md)默认保留全部直调工具，按需读取某一项的完整参数。上下文很紧的宿主可给 Memory 服务设置 `MINDPOND_MEMORY_CATALOG=core`。依赖旧版详细目录的宿主可选 `full`。修改后重连。
+减少 Agent 的上下文占用时，先保留默认设置。Memory 和 Office 会缩短工具说明、保存指引及会话恢复回执。模型每轮都收到大量工具参数时，可在「宿主连接 → HTTP MCP 配置与凭据 → 工具声明」选择「精简」，复制请求头到已有配置后重连。精简模式保持原有直调工具，部分参数限制改为按需查询。OpenCode 可选用正文去重插件。详见[工具声明、正文去重和完整信息恢复](docs/memory-catalog.md)。
 
 ## HTTP 示例
 

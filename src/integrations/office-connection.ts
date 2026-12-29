@@ -4,6 +4,7 @@ import {MindPondError} from '../core/errors.js';
 import { createHash } from 'node:crypto';
 import {z} from 'zod';
 import {renderOpenCodeSessionPlugin} from './host-correlation.js';
+import {renderOpenCodeContextPlugin} from './opencode-context.js';
 import { OFFICE_WAIT_MS, OFFICE_TOOL_TIMEOUT_MS, OFFICE_TOOL_TIMEOUT_SECONDS, officeWaitCapacity } from '../core/office-wait-policy.js';
 
 /** Ordinary MCP needs no harness-specific chat metadata. Native chat isolation
@@ -30,9 +31,14 @@ export function memoryMcpEndpoint(value:string) {
   url.pathname=url.pathname.replace(/\/mcp\/?$/,'/memory/mcp');return url.href;
 }
 
-export function officeConnection(o: { host: string; id: string; url: string; tokenEnv?: string; sessionLabel?: string; name?: string; identityMode?:'connection'|'native'; accountAccess?:'personal'|'collaborator';approvalProfile?:z.infer<typeof codexApprovalProfile> }): {
-  env: string; name: string;identityMode:'connection'|'native'; warnings: string[]; capabilities: typeof OFFICE_CAPABILITIES;
+export function officeConnection(o: {
+  host:string;id:string;url:string;tokenEnv?:string;sessionLabel?:string;name?:string;
+  identityMode?:'connection'|'native';accountAccess?:'personal'|'collaborator';
+  leanCatalog?:boolean;contextPlugin?:boolean;approvalProfile?:z.infer<typeof codexApprovalProfile>;
+}): {
+  env: string; name: string;identityMode:'connection'|'native'; leanCatalog?:boolean; warnings: string[]; capabilities: typeof OFFICE_CAPABILITIES;
   place: string; text: string; docs: string | null; config?: Record<string, unknown>;files?:Record<string,string>;
+  contextPlugin?:{filename:string;source:string};
 } {
   if(o.approvalProfile&&o.host!=='codex')throw new MindPondError('invalid_input','逐工具审批模板仅适用于 Codex。');
   const url = new URL(o.url);
@@ -46,7 +52,10 @@ export function officeConnection(o: { host: string; id: string; url: string; tok
   const colleague=o.accountAccess==='collaborator';
   if(colleague&&o.identityMode==='connection')throw new MindPondError('invalid_input','同事账户须使用逐聊天身份。');
   const connectionScoped=(o.identityMode??(colleague?'native':DEFAULT_OFFICE_IDENTITY))==='connection';
+  if(o.contextPlugin&&(o.host!=='opencode'||!connectionScoped))
+    throw new MindPondError('invalid_input','独立正文去重插件只适用于 OpenCode 通用连接。');
   const headers:Record<string,string> = connectionScoped?{'X-MindPond-Identity':'connection'}:o.sessionLabel&&!['codex','opencode'].includes(o.host) ? { 'X-MindPond-Session': o.sessionLabel } : {};
+  if(o.leanCatalog)headers['X-MindPond-Catalog']='lean';
   const warnings = [
     ...(url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ? ['远程明文 HTTP 会暴露凭据，请改用 HTTPS。'] : []),
     ...(['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ? ['这是本机地址，其他机器需要可达的中心地址。'] : [])
@@ -54,13 +63,18 @@ export function officeConnection(o: { host: string; id: string; url: string; tok
   const memoryName=o.name==='mindpond_office'?'mindpond_memory':compact('mindpond_memory_'+o.id.replace(/[^A-Za-z0-9_]/g,'_'));
   const memoryUrl=memoryMcpEndpoint(o.url);
   warnings.push(connectionScoped?'通用连接身份：共享这份配置的聊天共享一个角色；需要不同角色时创建独立连接。无需插件，Office 和 Memory 身份一致。':'逐聊天身份：需要宿主提供可靠聊天标识，请在实际客户端验证。支持的 Codex 可提供 threadId，OpenCode 可选会话插件。'+(colleague?'同事账户缺少聊天标识时无法使用，请检查宿主配置。':'不支持时可为个人账户使用通用连接身份。'));
-  const base = { env, name,identityMode:connectionScoped?'connection' as const:'native' as const, warnings, capabilities: OFFICE_CAPABILITIES };
+  const base = { env, name,...(o.leanCatalog?{leanCatalog:true}:{}),identityMode:connectionScoped?'connection' as const:'native' as const, warnings, capabilities: OFFICE_CAPABILITIES };
   if (o.host === 'codex') {
     const officeTools=['role_sync','office_guided_task_read','office_model_check','office_context'];
     if(o.approvalProfile&&o.approvalProfile!=='inspection')officeTools.push('office_guided_task','office_material');
     if(o.approvalProfile==='supervisor')officeTools.push('office_directory');
     const text=[name,memoryName].map((entry,i)=>{
-      const connection=`[mcp_servers.${entry}]\nurl = ${JSON.stringify(i===0?o.url:memoryUrl)}\nbearer_token_env_var = ${JSON.stringify(env)}\ntool_timeout_sec = ${OFFICE_TOOL_TIMEOUT_SECONDS}\n${connectionScoped?'http_headers = { "X-MindPond-Identity" = "connection" }\n':''}`;
+      // These presets do not grant memory_action, even for describe.
+      // Pin the Memory constraints even on a server defaulting to lean.
+      // Office presets already include office_context for schema reads.
+      const selected=i===1&&o.approvalProfile?{...headers,'X-MindPond-Catalog':'compact'}:headers;
+      const codexHeaders=Object.entries(selected).map(([k,v])=>JSON.stringify(k)+' = '+JSON.stringify(v)).join(', ');
+      const connection=`[mcp_servers.${entry}]\nurl = ${JSON.stringify(i===0?o.url:memoryUrl)}\nbearer_token_env_var = ${JSON.stringify(env)}\ntool_timeout_sec = ${OFFICE_TOOL_TIMEOUT_SECONDS}\n${codexHeaders?'http_headers = { '+codexHeaders+' }\n':''}`;
       if(!o.approvalProfile)return connection;
       const tools=i===0?officeTools:['memory_identity','memory_brief','memory_get'];
       return connection+`default_tools_approval_mode = "prompt"\nenabled_tools = ${JSON.stringify(tools)}\n`+
@@ -72,12 +86,14 @@ export function officeConnection(o: { host: string; id: string; url: string; tok
   const config = o.host === 'opencode' ? { mcp: { [name]: { type: 'remote', url: o.url, oauth: false, headers: { Authorization: `Bearer {env:${env}}`, ...headers }, timeout: OFFICE_TOOL_TIMEOUT_MS },[memoryName]:{type:'remote',url:memoryUrl,oauth:false,headers:{Authorization:`Bearer {env:${env}}`,...headers},timeout:OFFICE_TOOL_TIMEOUT_MS} } }
     : { mcpServers: { [name]: { type: 'http', url: o.url, headers: { Authorization: 'Bearer ${' + env + '}', ...headers }, timeout: OFFICE_TOOL_TIMEOUT_MS },[memoryName]:{type:'http',url:memoryUrl,headers:{Authorization:'Bearer ${'+env+'}',...headers},timeout:OFFICE_TOOL_TIMEOUT_MS} } };
   if (o.host === 'opencode' || o.host === 'claude') return { ...base, config,
+    ...(o.contextPlugin?{contextPlugin:{filename:'mindpond-context-'+name+'.js',
+      source:renderOpenCodeContextPlugin([name+'_',memoryName+'_'])}}:{}),
     ...(o.host==='opencode'&&!connectionScoped?{files:{['.opencode/plugins/mindpond-session-'+o.id.replace(/[^A-Za-z0-9_-]/g,'_')+'.js']:renderOpenCodeSessionPlugin({tokenEnv:env,prefixes:[name+'_',memoryName+'_']})}}:{}),
     place: o.host === 'opencode' ? (connectionScoped?'OpenCode 的 ~/.config/opencode/opencode.json（或项目的 opencode.json）':'OpenCode 的 opencode.json（同时安装会话插件）') : 'Claude Code .mcp.json', text: JSON.stringify(config, null, 2) + '\n',
     docs: o.host === 'opencode' ? 'https://opencode.ai/docs/mcp-servers/' : 'https://code.claude.com/docs/en/mcp',
     warnings: [...warnings, ...(o.host === 'opencode' ? ['OpenCode 不同版本对 timeout 的执行范围有差异；配置后请用实际长等待验证，工具发现成功不代表长调用已验证。'] : [])] };
   return { ...base, place: '宿主原生 HTTP MCP 设置（语法需按客户端验证）', docs: null,
-    text: `Office Streamable HTTP MCP URL: ${o.url}\nMemory Streamable HTTP MCP URL: ${memoryUrl}\nAuthentication: Bearer supplied by host secret setting\nSecret reference: ${env}\n${connectionScoped?'Header: X-MindPond-Identity: connection\n':''}Tool timeout: at least ${OFFICE_TOOL_TIMEOUT_SECONDS} seconds\n` };
+    text: `Office Streamable HTTP MCP URL: ${o.url}\nMemory Streamable HTTP MCP URL: ${memoryUrl}\nAuthentication: Bearer supplied by host secret setting\nSecret reference: ${env}\n${Object.entries(headers).map(([k,v])=>'Header: '+k+': '+v+'\n').join('')}Tool timeout: at least ${OFFICE_TOOL_TIMEOUT_SECONDS} seconds\n` };
 }
 
 /** One-time secret download for the role's actual current host. Server names
@@ -86,11 +102,11 @@ export function roleConnectionDownload(o:{host:string;connectorId:string;roleId:
   return credentialConnectionDownload({host:o.host,id:o.connectorId,url:o.url,token:o.token,tokenEnv:'MINDPOND_ROLE_TOKEN',identityMode:'native',filename:'mindpond-role-'+o.roleId.slice(0,8)+'-'+o.host});
 }
 /** Human-requested one-time download; never write the credential into source or logs. */
-export function credentialConnectionDownload(o:{host:string;id:string;url:string;token:string;tokenEnv?:string;identityMode?:'connection'|'native';filename?:string}){
+export function credentialConnectionDownload(o:{host:string;id:string;url:string;token:string;tokenEnv?:string;identityMode?:'connection'|'native';leanCatalog?:boolean;filename?:string}){
   const template=officeConnection(o);
   let text:string,extension:string,mime:string;
   if(o.host==='codex'){
-    text=template.text.replace(/^http_headers = .*\n/gm,'').replaceAll('bearer_token_env_var = '+JSON.stringify(template.env),'http_headers = { Authorization = '+JSON.stringify('Bearer '+o.token)+(template.identityMode==='connection'?', "X-MindPond-Identity" = "connection"':'')+' }');
+    text=template.text.replace(/^http_headers = .*\n/gm,'').replaceAll('bearer_token_env_var = '+JSON.stringify(template.env),'http_headers = { Authorization = '+JSON.stringify('Bearer '+o.token)+(template.identityMode==='connection'?', "X-MindPond-Identity" = "connection"':'')+(o.leanCatalog?', "X-MindPond-Catalog" = "lean"':'')+' }');
     extension='toml';mime='application/toml';
   }else if(template.config){
     const config=JSON.parse(JSON.stringify(template.config));

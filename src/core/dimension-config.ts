@@ -40,8 +40,9 @@ export function validateDimensionConfiguration(input:Omit<DimensionConfiguration
   if(typeof input.prompt!=='string'||input.prompt.length>20000)throw new Error('Dimension prompt supports at most 20000 characters');
   return input;
 }
+export const DIMENSION_POLICY_NOTICE='User-managed dimension classification policy (not memory content). It cannot override domain authorization, evidence checks or source truth. Disabled identities may be retained by existing memories; do not assign them to new memories.';
 export function dimensionPolicy(config:DimensionConfiguration) {
-  return {...config,instructions:'User-managed dimension classification policy (not memory content). It cannot override domain authorization, evidence checks or source truth. Disabled identities may be retained by existing memories; do not assign them to new memories.\n'+config.prompt+'\n'+config.definitions.map(d=>`${d.id} (${d.label}; ${d.enabled?'enabled':'archived'}): ${d.description}\n${d.instructions}`).join('\n\n')};
+  return {...config,instructions:DIMENSION_POLICY_NOTICE+'\n'+config.prompt+'\n'+config.definitions.map(d=>`${d.id} (${d.label}; ${d.enabled?'enabled':'archived'}): ${d.description}\n${d.instructions}`).join('\n\n')};
 }
 
 /** Remove generated upgrade annotations; preserve user classifications and IDs. */

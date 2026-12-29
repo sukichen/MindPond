@@ -7,7 +7,7 @@ import {memoryAccess} from './memory-access.js';
 import {MindPondError} from './errors.js';
 import {localText} from './usage-context.js';
 import {digest} from './growth.js';
-import {checkTopic,denied,fieldObservation,fieldPin,invalid,policyFor,stale} from './knowledge-policy.js';
+import {checkTopic,denied,fieldObservation,fieldPin,invalid,policyFor,stale,type FieldDraft} from './knowledge-policy.js';
 import {authority,decide,endorse,enqueue,initReview,reviewReceipt,
   type Authority,type Chat,type Review} from './knowledge-review-store.js';
 import {proposeOffice,publishOffice,type Change} from './knowledge-review-office.js';
@@ -32,6 +32,22 @@ const request=z.discriminatedUnion('action',[
 ]);
 type Publication={title:string,key?:string,id?:string,expectedRevision?:number};
 type Decision=Extract<z.infer<typeof request>,{action:'decide'}>;
+
+// A decision covers every draft in a packet. Keep the outline bounded and
+// omit the submission, quotes and source IDs from the list response.
+function reviewRow({packet,...row}:Record<string,any>){
+  const drafts:FieldDraft[]=packet?JSON.parse(packet):[];
+  const outline=drafts.map(d=>({
+    kind:d.kind,revision:!!d.targetId,title:localText(d.title,90),
+    condition:localText(d.condition,100),limits:localText(d.limits,100),
+    missing:(['condition','content','limits','check','benefit'] as const)
+      .filter(field=>d[field]&&!d.citations.some(c=>c.supports===field)).length
+  }));
+  return {...row,title:localText(row.title,160),
+    summary:drafts.length>1?undefined:localText(row.summary,150),
+    limits:drafts.length>1?undefined:localText(row.limits,120),
+    ...(outline.length?{outline}:{})};
+}
 
 export class KnowledgeReview{
   private field:FieldCuration;
@@ -215,7 +231,7 @@ export class KnowledgeReview{
       const rows=await this.db.all(`SELECT id,space,op,title,state,author,created,decided,decision,
         coalesce(request->>'$.drafts[0].condition',request->>'$.input.reason',request->>'$.input.content',request->>'$.body') summary,
         request->>'$.drafts[0].limits' limits,json_array_length(request,'$.drafts') drafts,
-        json_array_length(request,'$.pins') sources,request->>'$.kind' kind
+        json_array_length(request,'$.pins') sources,request->>'$.kind' kind,request->'$.drafts' packet
         FROM knowledge_reviews
         WHERE (? IS NULL OR space=?) AND (state='pending')=? ORDER BY coalesce(decided,created) DESC,rowid DESC LIMIT 21 OFFSET ?`,
         [i.space??null,i.space??null,i.history?0:1,i.offset]);
@@ -223,9 +239,8 @@ export class KnowledgeReview{
       const {spaces}=await this.graph.knowledge.run({action:'spaces'},ctx);
       const practices=!i.history&&!i.offset&&(!i.space||i.space.startsWith('role:'))?await practiceInbox(this.db,i.space):[];
       return {spaces:spaces.filter((s:{space:string})=>!s.space.startsWith('shared:')),counts,practices,
-        curator:{revision,selected,expires,choices},jobs,reviews:rows.slice(0,20).map(r=>({
-          ...r,summary:localText(r.summary,150),limits:localText(r.limits,120)
-        })),nextOffset:rows.length>20?i.offset+20:null};
+        curator:{revision,selected,expires,choices},jobs,reviews:rows.slice(0,20).map(reviewRow),
+        nextOffset:rows.length>20?i.offset+20:null};
     });
   }
 }

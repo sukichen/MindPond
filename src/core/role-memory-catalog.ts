@@ -1,3 +1,4 @@
+import {compactInput,standardPatterns} from './mcp-catalog.js';
 import {z} from 'zod';
 import {MindPondError} from './errors.js';
 import {briefFocus,searchFocus} from './memory-recall-schema.js';
@@ -35,10 +36,10 @@ export function describeCuratorStep(schema:z.ZodObject<any>,name:unknown){
 }
 
 /** Static for the lifetime of a connection. No client-side listChanged support required. */
-export type MemoryCatalog='compact'|'core'|'full';
+export type MemoryCatalog='compact'|'core'|'full'|'lean';
 export function memoryCatalog(value=process.env.MINDPOND_MEMORY_CATALOG??'compact'):MemoryCatalog{
-  if(value==='compact'||value==='core'||value==='full')return value;
-  throw Error('MINDPOND_MEMORY_CATALOG must be compact, core or full');
+  if(value==='compact'||value==='core'||value==='full'||value==='lean')return value;
+  throw Error('MINDPOND_MEMORY_CATALOG must be compact, core, lean or full');
 }
 
 // Same entry points as the native OpenCode adapter. Never register a new
@@ -48,81 +49,64 @@ const core=new Set(['memory_identity','memory_resume','memory_brief','memory_sea
 export const isDirect=(name:string,catalog:MemoryCatalog)=>catalog!=='core'||core.has(name);
 
 const concise:Record<string,string>={
-  memory_identity:'Check current chat, binding and offices. Never infer identity.',
-  memory_resume:'Resume a role on activation or context loss. Page nextCursor. Check taskEvidence and honor pause/stop.',
-  memory_clone:'Review immutable clone returns. Start with reports. Read all pages and sources before deciding. See memory_action(describe:true).',
-  memory_roles:'List grants to inspect other roles’ private knowledge only.',
-  memory_role_action:'Use one granted role’s private knowledge as yourself. Edits need organize permission. No officeId or nested delegation.',
+  memory_identity:'Verify chat identity and offices. Never guess.',
+  memory_resume:'On activation/context loss page nextCursor. Check taskEvidence. Honor pause/stop.',
+  memory_clone:'Review all frozen clone pages and sources before deciding.',
+  memory_roles:'List cross-role knowledge grants.',
+  memory_role_action:'Use granted private knowledge as self. Edits need organize. No officeId or nesting.',
   memory_brief:briefFocus+' Page nextCursor. Verify originals and exceptions.',
   memory_search:searchFocus+' Filters never select identity.',
-  memory_get:'Read an authorized original, sources, anchors and memberships.',
-  memory_directory:'List authorized previews. officeId narrows scope.',
+  memory_get:'Read original, sources, anchors, memberships.',
+  memory_directory:'List previews. officeId narrows scope.',
   memory_offices:'List authorized offices.',
-  memory_save_policy:'Read current save rules and dimensions.',
-  memory_save:'Save verified lessons. officeId requests review. Omit uncertain dimensions. Link used originals of same owner and type via related[] with reason and context. Check linkReview.',
-  memory_use_report:'Report actual impact or problems for this receipt. Suggestions require review.',
-  memory_connections:'Page associations and weights. Verify via memory_association_get.',
-  memory_association_get:'Read one association and its evidence history.',
-  memory_association_upsert:'Link read originals of the same owner and space/type. Disambiguate via membership IDs. For different types propose associate in organization.',
-  memory_association_review:'Read both originals and context first. Retire only disproved or obsolete evidence.',
-  memory_association_delete:'Permanently delete one authorized association with a reason.',
-  memory_update:'Edit using the version read. Office changes need review.',
+  memory_save_policy:'Save rules and dimensions. detail for full guidance.',
+  memory_save:'Save proven lessons. officeId needs review. Omit unsure dimensions. related[] links used originals of same owner/type with reason and context. Check linkReview.',
+  memory_use_report:'Report actual impact or errors by receipt. Suggestions need review.',
+  memory_connections:'Page weighted links. Verify via memory_association_get.',
+  memory_association_get:'Read link and evidence history.',
+  memory_association_upsert:'Link read originals of same owner and space/type via membership IDs. Cross-type: propose associate in organization.',
+  memory_association_review:'Read both originals and context. Retire disproved or obsolete evidence only.',
+  memory_association_delete:'Permanently delete link with reason.',
+  memory_update:'Edit at read version. Office edits need review.',
   memory_delete:'Delete authorized knowledge. Office deletion is manager-only.',
   memory_expand:'Read missing evidence. Related gives links only. Stop when supported.',
-  memory_capabilities:'List operations. Set detail for policies and descriptions.',
-  memory_action:'Call a listed operation with arguments. Use describe:true for exact schema. Create tasks only for explicit assignments.',
+  memory_capabilities:'List operations. detail adds policies and help.',
+  memory_action:'Call with arguments. describe:true for schema. Only explicit assignments create tasks.',
 };
 const fieldHelp:Record<string,string>={
-  episodes:'False skips episodes.',
-  diagnostics:'Include scores, paths and sources.',
-  asOf:'Compare source dates (YYYY-MM-DD), no filtering.',
-  preferTime:'Prefer [from,until) Unix ms, no filtering.',
-  view:'Compact may summarize. Excerpts quote originals.',
-  cursor:'Pass nextCursor.',
-  turn:'Zero-based transcript turn for repeated quotes.',
-  summary:'One factual digest. Preserve dates, numbers, exceptions and negation.',
-  details:'Index facts by topic and exact quote.',
-  hint:'Conditional reminder supported by basis. Requires approval.',
+  episodes:'False disables.',
+  situation:'Exact known pairs (1-3 typical): purpose, environment, constraints. No grants.',
+  diagnostics:'Scores, paths, sources.',
+  asOf:'Compare YYYY-MM-DD, no filter.',
+  preferTime:'Prefer [from,until) ms, no filter.',
+  view:'Compact may summarize. Excerpts quote.',
+  cursor:'Use nextCursor.',
+  turn:'Zero-based turn for repeated quotes.',
+  summary:'Preserve dates, numbers, exceptions and negation.',
+  details:'Topic and exact quote.',
+  hint:'Conditional, needs basis and approval.',
   effectiveUntil:'Exclusive end.',
-  expectedUpdatedAt:'Use the version read.',
+  expectedUpdatedAt:'Read version.',
   relation:'A relative to B. On save A is new.',
-  memberAId:'Memory or membership ID.',
-  memberBId:'Memory or membership ID.',
+  memberAId:'Memory/membership ID.',
+  memberBId:'Memory/membership ID.',
   items:'Per id choose ref, query, or mode.',
-  nodeId:'Read one original, optionally budgeted.',
+  nodeId:'Original, optional budget.',
   recallId:'Skip quotes already shown.',
-  maxGroups:'Groups per budget. Default 1.',
+  maxGroups:'Default 1 per budget.',
 };
-
-// Only hide Zod's standard date/UUID patterns behind their existing format.
-// The server still validates the original patterns, including leap days.
-// Leave custom patterns and ranges intact for client-side validation.
-const patterns=new Map([
-  ['date',z.toJSONSchema(z.iso.date()).pattern],
-  ['uuid',z.toJSONSchema(z.uuid()).pattern],
-]);
-type Schema=z.core.JSONSchema.JSONSchema;
-function shorten(schema:Schema,key?:string){
-  if(schema.format&&schema.pattern===patterns.get(schema.format))delete schema.pattern;
-  if(key&&schema.description&&fieldHelp[key]&&fieldHelp[key].length<schema.description.length)
-    schema.description=fieldHelp[key];
-  for(const [prop,child] of Object.entries(schema.properties??{}))
-    if(typeof child==='object')shorten(child,prop);
-  if(schema.items&&typeof schema.items==='object'&&!Array.isArray(schema.items))shorten(schema.items);
-  for(const child of schema.anyOf??[])if(typeof child==='object')shorten(child);
-}
 
 // Zod metadata changes discovery only. Keep the SDK's own tools/list,
 // task and annotation handling, parser, and the full memory_action schema.
 export function catalogEntry(name:string,description:string,schema:z.ZodObject<any>,catalog:MemoryCatalog){
   if(catalog==='full')return {description,inputSchema:schema};
-  const json=z.toJSONSchema(schema,{target:'draft-7',io:'input'});
-  shorten(json);
   return {
     description:catalog==='core'&&name==='memory_action'
       ?'Use arguments to call operations including memory_save, memory_update and memory_use_report. Use describe:true for schema. Create tasks only for explicit assignments.'
       :concise[name]??description,
-    inputSchema:schema.meta({$schema:undefined,properties:json.properties}),
+    // A recursive describe of memory_action is forbidden. Always advertise
+    // the complete constraints of the dispatcher itself.
+    inputSchema:compactInput(schema,fieldHelp,catalog==='lean'&&name!=='memory_action'),
   };
 }
 
@@ -135,7 +119,15 @@ export function nativeFields(shape:Record<string,z.ZodType>){
     const {format,pattern}=z.toJSONSchema(field,{io:'input'});
     return [key,field.meta({
       description:fieldHelp[key].length<text.length?fieldHelp[key]:text,
-      ...(format&&pattern&&patterns.get(format)===pattern?{pattern:undefined}:{}),
+      ...(format&&pattern&&standardPatterns.get(format)===pattern?{pattern:undefined}:{}),
     })];
   }));
 }
+
+export const savePolicyShape={
+  detail:z.boolean().optional(),
+  sinceDimensionRevision:z.number().int().nonnegative().optional().describe('Reuse cached definitions with cachedPondId.'),
+  cachedPondId:z.string().min(1).max(160).optional().describe('pondId from memory_identity when cached.'),
+};
+export const reuseRecallId=z.string().min(1).max(160).optional()
+  .describe('Reuse only still-visible full brief/search text.');

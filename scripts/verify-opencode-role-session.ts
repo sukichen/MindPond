@@ -1,6 +1,5 @@
-/** Installed OpenCode plugin loader + real session events. Loopback model fixture only.
- * The hook is exercised with native chat IDs; tool execution itself is covered
- * separately by verify-role-memory's generated-plugin / real HTTP MCP test. */
+/** Installed OpenCode plugin loader, real session events and tools. The
+ * loopback completion fixture only issues a fixed set of read calls. */
 import {toolJson} from './helpers/tool-json.js';
 import {approveRole} from './helpers/role-fixture.js';
 import assert from 'node:assert/strict';
@@ -26,6 +25,8 @@ let logs = '';
 let network: TestGateway | undefined, child: ReturnType<typeof spawn> | undefined;
 const clients: Client[] = [];
 const requests:string[]=[];
+const replayMarker='Verify the synthetic shipping log';
+const plan:Array<[string,Record<string,string>]>=[],outgoing:string[][]=[];
 const mock=createServer(async(req,res)=>{
     // A fresh OpenCode home may try to update its optional SDK at startup.
     // Simulate an offline registry without contacting npm or waiting for retries.
@@ -33,9 +34,18 @@ const mock=createServer(async(req,res)=>{
     let body='';
     for await (const chunk of req)body+=chunk;
     requests.push(body);
-    const frame={id:'fixture',object:'chat.completion.chunk',created:1,model:'fixture',choices:[{index:0,delta:{role:'assistant',content:'verified'},finish_reason:null}]};
+    const input=JSON.parse(body);
+    let call:typeof plan[number]|undefined;
+    if(input.messages?.some((m:any)=>m.role==='user'&&JSON.stringify(m.content).includes(replayMarker))&&
+       input.tools?.some((t:any)=>t.function?.name==='mindpond_memory_memory_brief')){
+      outgoing.push(input.messages.filter((m:any)=>m.role==='tool').map((m:any)=>m.content));
+      call=plan.shift();
+    }
+    const delta=call?{role:'assistant',tool_calls:[{type:'function',index:0,id:'read-'+outgoing.length,
+        function:{name:call[0],arguments:JSON.stringify(call[1])}}]}:{role:'assistant',content:'verified'};
+    const frame={id:'fixture',object:'chat.completion.chunk',created:1,model:'fixture',choices:[{index:0,delta,finish_reason:null}]};
     res.writeHead(200,{'Content-Type':'text/event-stream'});
-    res.end('data: '+JSON.stringify(frame)+'\n\ndata: '+JSON.stringify({...frame,choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{prompt_tokens:20,completion_tokens:3,total_tokens:23}})+'\n\ndata: [DONE]\n\n');
+    res.end('data: '+JSON.stringify(frame)+'\n\ndata: '+JSON.stringify({...frame,choices:[{index:0,delta:{},finish_reason:call?'tool_calls':'stop'}],usage:{prompt_tokens:20,completion_tokens:3,total_tokens:23}})+'\n\ndata: [DONE]\n\n');
 });
 try {
     await graph.init();
@@ -53,7 +63,8 @@ try {
     const mockPort=(mock.address() as net.AddressInfo).port;
     const cfg = {model:'fixture/fixture',small_model:'fixture/fixture',enabled_providers:['fixture'],provider:{fixture:{npm:'@ai-sdk/openai-compatible',name:'Fixture',options:{baseURL:'http://127.0.0.1:'+mockPort+'/v1',apiKey:'test'},models:{fixture:{name:'Fixture'}}}},mcp: { mindpond_office: { type: 'remote', url: `http://127.0.0.1:${port}/mcp`, oauth: false, headers: { Authorization: 'Bearer ' + token } }, mindpond_memory: { type: 'remote', url: `http://127.0.0.1:${port}/memory/mcp`, oauth: false, headers: { Authorization: 'Bearer ' + token } } } };
     const configFile = path.join(dir, 'opencode.json');
-    await fs.writeFile(configFile, JSON.stringify(cfg), { mode: 0o600 });
+    const permission=Object.fromEntries(['brief','search','get'].map(op=>['mindpond_memory_memory_'+op,'allow']));
+    await fs.writeFile(configFile, JSON.stringify({...cfg,permission}), { mode: 0o600 });
     const reserve = net.createServer();
     await new Promise<void>(r => reserve.listen(0, '127.0.0.1', r));
     const hostPort = (reserve.address() as net.AddressInfo).port;
@@ -143,6 +154,38 @@ try {
         assert.equal(report.usage.groups[0].source,'signed');
         assert.equal(report.usage.direct.knownTokens,23);
         console.log('PASS OpenCode signed receipt, only during claimed work');
+        if(seen.length){
+          const content='Shipping log.\n'+Array.from({length:42},(_,i)=>'Warehouse '+i+' requires a packing receipt. 请核对运单。').join('\n');
+          const domain=await graph.memoryOwners.domain({kind:'agent',id:owner.id});
+          const {id}=await graph.saveMemory(content,{domain,memberships:[{spaceId:'memory',memoryType:'work'}]});
+          plan.push(['mindpond_memory_memory_brief',{task:'shipping log'}],
+            ['mindpond_memory_memory_search',{query:'shipping log'}],['mindpond_memory_memory_get',{nodeId:id}]);
+          const chat=(text:string)=>api('/session/'+session.id+'/message',
+            {model:{providerID:'fixture',modelID:'fixture'},parts:[{type:'text',text}]});
+          await chat(replayMarker);
+          assert.deepEqual(outgoing.map(v=>v.length),[0,1,2,3]);
+          const last=outgoing.at(-1)!;
+          const [brief,search,get]=last.map(s=>JSON.parse(s));
+          assert.equal(get.content,content);
+          for(const item of [brief,search]){
+            const row=item.results.find((r:any)=>r.id===id);
+            assert(!Object.hasOwn(row,'content'));
+            assert.equal(row.updatedAt,get.updatedAt);
+            assert.deepEqual(row.contentRef,{tool:'mindpond_memory_memory_get',recallId:get.recallId});
+          }
+          await chat('Check the same receipt again.');
+          assert.equal(outgoing.length,5);
+          assert.deepEqual(outgoing.at(-1),last,'replay must not expand the prior turn');
+          const history=await api('/session/'+session.id+'/message');
+          const reads=history.flatMap((m:any)=>m.parts??[]).filter((p:any)=>p.type==='tool');
+          assert.equal(reads.length,3);
+          for(const part of reads){
+            const record=JSON.parse(part.state.output);
+            assert.equal((record.results?.find((r:any)=>r.id===id)??record).content,content);
+            assert(!part.state.output.includes('contentRef'));
+          }
+          console.log('PASS original persisted reads and stable duplicate references across two real OpenCode requests');
+        }
         seen.push(owner.id);
     }
     assert.notEqual(seen[0], seen[1]);

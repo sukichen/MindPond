@@ -11,7 +11,7 @@ import {verifyFeedbackWorkspace} from './helpers/verify-feedback-workspace.mjs';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdtemp, rm} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
 import http from 'node:http';
 import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
@@ -151,6 +151,69 @@ async function makeClient(width,height,touch){
     for(const id of ['officeCharacters','officeProjects','officeAgents','officeOperations','officeInsights','officeSetup']){
       await jump(id);await visible('#'+id);await fit(id);
     }
+    // An isolated pending connection. Preview only, never issue credentials.
+    const issued=[];
+    page.on('request',r=>{if(r.url().endsWith('/office-admin/credential'))issued.push(r.method());});
+    if(create){
+      await el('#officeEndpoint [name=mcpUrl]').fill('https://office.example/mcp');
+      const saved=page.waitForResponse(r=>r.url().endsWith('/office-admin/settings')&&r.ok());
+      await click('#officeEndpoint button[type=submit]');await saved;
+    }
+    await jump('officeAgents');
+    if(create){
+      await click('#officeAddAgent > summary');
+      await el('#officeAgentForm [name=name]').fill('开发用 Codex');
+      await click('#officeAgentForm button[type=submit]');
+    }
+    const agentCard=label=>'#officeAgentList .office-agent:has(> h3:text-is("'+label+'"))';
+    const card=agentCard('开发用 Codex'),selector=card+' [data-catalog]';
+    await click(card+' > details > summary');
+    await visible(selector);
+    assert.equal(await el(selector).inputValue(),'default');
+    await el(selector).selectOption('lean');
+    await visible(card+' [data-catalog-hint=lean]');
+    await fit('lean catalog selection');
+    if(process.env.MINDPOND_CHECK_SCREENSHOTS){
+      const folder=process.env.MINDPOND_CHECK_SCREENSHOTS;
+      await mkdir(folder,{recursive:true});
+      await el(selector).evaluate(n=>n.scrollIntoView({block:'center'}));
+      await page.screenshot({path:path.join(folder,'catalog-'+width+'.png')});
+    }
+    const field='#officeConnectionConfig textarea';
+    await click(card+' button:has-text("复制配置模板")');await visible(field);
+    assert.equal((await el(field).inputValue()).match(/"X-MindPond-Catalog" = "lean"/g)?.length,2);
+    await click('#officeConnectionConfigClose');await hidden(field);
+    await click(card+' summary:has-text("Codex 非交互用法")');
+    await click(card+' button:has-text("预览逐工具审批配置")');await visible(field);
+    const preset=await el(field).inputValue();
+    assert(preset.includes('"X-MindPond-Catalog" = "compact"')&&!preset.includes('memory_action'));
+    assert(preset.includes('"X-MindPond-Catalog" = "lean"')&&preset.includes('office_context'));
+    await click('#officeConnectionConfigClose');await hidden(field);
+    await el(selector).selectOption('default');
+    await visible(card+' [data-catalog-hint=default]');
+    if(create){
+      await click('#officeAddAgent > summary');
+      await el('#officeAgentForm [name=name]').fill('开发用 OpenCode');
+      await el('#officeAgentForm [name=host]').selectOption('opencode');
+      await click('#officeAgentForm button[type=submit]');
+    }
+    const open=agentCard('开发用 OpenCode');
+    await click(open+' > details > summary');
+    const plugin=open+' button:has-text("下载正文去重插件")';
+    await visible(plugin);
+    if(create){
+      const received=page.waitForEvent('download');
+      await click(plugin);
+      const download=await received;
+      assert.match(download.suggestedFilename(),/^mindpond-context-[\w-]+\.js$/);
+      const source=await readFile(await download.path(),'utf8');
+      assert(source.includes('experimental.chat.messages.transform'));
+      assert.doesNotMatch(source,/Authorization|tokenEnv|office\.example|fetch\s*\(/i);
+    }
+    await fit('optional OpenCode plugin');
+    assert.deepEqual(issued,[]);
+    await jump('officeSetup');
+    console.log('PASS catalog preview and restricted Codex permissions without credential issuance',width);
     await click('#officeLogout');await visible('#officeLogin');
     assert(!await page.evaluate(()=>Object.keys(sessionStorage).some(k=>k.startsWith('mindpond:room:'))));
     await page.reload();await visible('#officeLogin');

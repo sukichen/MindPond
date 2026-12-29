@@ -1464,7 +1464,7 @@ on('deleteMemory', async () => {
   if (state.view === 'library') await loadLibrary();
   if (state.view === 'search' && state.search) $('searchOwner').onchange();
 });
-const reviewUI=window.MindPondReview({$,api,run,show,empty,text,button,state,notice,when,inspect:id=>usageUI.inspect(id),
+const reviewUI=window.MindPondReview({$,api,run,show,empty,text,button,state,notice,when,relationLabel,sourceLabel,inspect:id=>usageUI.inspect(id),
   confirm:(message,options)=>memoryUI.confirm(message,options)});
 const episodeUI=window.MindPondEpisodes({$,api,run,text,button,when,state,notice,openMemory,
   openGraph:selection=>openMemoryGraph('',selection),

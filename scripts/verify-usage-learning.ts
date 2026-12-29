@@ -81,7 +81,20 @@ try{
   const a=await recall();
   await past(a.recallId,timeline[3].from);
   await adopt(a.recallId,one.id);
-  await adopt((await recall()).recallId,one.id);
+  const retry=await recall();
+  await adopt(retry.recallId,one.id);
+  const tag=async(recallId:string,purpose:string,value:string,expected=0)=>{
+    const item=(await manage({action:'detail',itemId:recallId})).impacts.find((i:{id:string})=>i.id===one.id);
+    await manage({action:'impact',recallId,memoryId:one.id,version:item.version,purpose,value,expected});
+  };
+  await tag(first.recallId,'knowledge','problem');
+  await tag(a.recallId,'knowledge','helped');
+  await tag(retry.recallId,'knowledge','helped');
+  await tag(retry.recallId,'history','problem',1);
+  const filter={action:'list',filter:'annotated',purpose:'history'};
+  assert.deepEqual((await manage(filter)).rows.map((r:{recallId:string})=>r.recallId),[retry.recallId]);
+  assert.equal((await manage({...filter,search:'Warehouse'})).rows.length,1);
+  await assert.rejects(manage({...filter,filter:'recent'}),/invalid_input/);
   await manage({action:'rate',rootId:a.recallId,value:'neutral'});
   const page=await recall({limit:1});
   assert(page.nextCursor);
@@ -121,6 +134,10 @@ try{
   assert.deepEqual([c.assessedReads,c.adopted,c.alsoPrevious,c.onlyLater],[3,2,1,1]);
   assert.deepEqual([c.rated,c.helpful,c.batches,c.feedbackBatches],[1,0,1,0]);
   assert.deepEqual([c.checked,c.helped,c.recurred,c.relapsed,c.recovered],[1,1,0,1,1]);
+  assert.deepEqual(report.impacts.map((p:{purpose:string;counts:unknown})=>[p.purpose,p.counts]),[
+    ['knowledge',[null,null,{helped:0,problem:1},{helped:1,problem:0}]],
+    ['history',[null,null,null,{helped:0,problem:1}]]
+  ],'deduplicate repeated receipts by original and purpose in each period');
   for(const needle of [secret,rootId,one.id,actor.principal,'Warehouse'])assert(!JSON.stringify(report).includes(needle));
   assert(usageReportSchema.safeParse((await manage({action:'overview'})).report).success);
   await manage({action:'forget',rootId,expected,confirmed:true});

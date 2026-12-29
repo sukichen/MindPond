@@ -318,8 +318,12 @@ export class OfficeCollaboration {
             if (total.n >= 512 || total.bytes + bytes > 16 * 1024 * 1024)
                 throw new MindPondError('temporarily_unavailable', 'Response storage is full; retry later');
             await this.db.run('INSERT INTO office_response_pages VALUES(?,?,?,?)', [id, actor, payload, this.clock() + 3600000]);
-            const characters=Math.min(1024,Math.max(64,Math.floor((budget-1200)/12)));
-            const response:CallToolResult={ ...(result.isError ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify({ paged: true, id, tool: 'office_context', action: 'page', offset: 0, characters, nextCall:{tool:'office_context',arguments:{action:'page',id,offset:0,characters}}, totalBytes: Buffer.byteLength(JSON.stringify(result)), notice: 'Complete invocation snapshot retained for one hour, not live state. Read pages before repeating a mutation; recheck role_sync before new work. Read the retained response for full details.' }) }] };
+            const characters=1024;
+            const nextCall={tool:'office_context',arguments:{action:'page',id,offset:0,characters,responseBudgetBytes:budget}};
+            const response:CallToolResult={ ...(result.isError ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify({
+                paged:true,id,tool:nextCall.tool,action:'page',offset:0,characters,nextCall,totalBytes:bytes,
+                notice:'Snapshot for one hour. Read pages before repeating a mutation. Recheck role_sync before new work.',
+            }) }] };
             if(result.structuredContent&&Buffer.byteLength(JSON.stringify({...response,structuredContent:result.structuredContent}))<=budget)
                 response.structuredContent=result.structuredContent;
             // Keep whole human guidance visible when it fits, even if the large payload needs paging.

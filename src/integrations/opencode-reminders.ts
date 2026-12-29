@@ -3,6 +3,18 @@ import {createHash} from 'node:crypto';
  * the outgoing copy. Tool steps refresh authorized IDs only. */
 export function reminderHooks(fetchHints:(session:string,query:string,signal:AbortSignal,refresh?:{stamp:string;refreshIds:string[];receipt?:string})=>Promise<any>,
   register?:(session:string,input:{key:string;goal:string})=>Promise<any>){
+  // Keep this local: the optional standalone adapter embeds this function
+  // without importing any application modules.
+  function showsOriginal(part:any,body:string,tool:string,memoryId:string,version:number){
+    if(part.type!=='tool'||part.tool!==tool||!Number.isSafeInteger(version)||
+       part.state?.input?.nodeId!==memoryId||part.state.metadata?.truncated)return false;
+    try{
+      const result=JSON.parse(body);
+      return result?.id===memoryId&&result.updatedAt===version&&!result.error&&!result.isError&&!result.truncated&&!result.contentTruncated&&
+        typeof result.content==='string'&&result.content.length>0&&
+        (result.representation===undefined||result.representation==='full');
+    }catch{return false;}
+  }
   type Entry={id:string;started:boolean;seen:Set<string>;receipt?:string;refresh?:{stamp:string;refreshIds:string[]}};
   const chats=new Map<string,Entry>();
   return {
@@ -98,12 +110,13 @@ export function reminderHooks(fetchHints:(session:string,query:string,signal:Abo
           return false;
         };
         const pending=new Map<string,typeof reply.hints[number]>();
+        const seenKey=(item:any)=>JSON.stringify([reply.stamp,item.id,item.updatedAt]);
         for(const item of reply.hints.slice(0,3)){
-          if(refresh?!refresh.refreshIds.includes(item.id):chat.seen.has(item.id))continue;
+          if(refresh?!refresh.refreshIds.includes(item.id):chat.seen.has(seenKey(item)))continue;
           const key=normalize(item.hint);
           if(key&&!pending.has(key))pending.set(key,item);
         }
-        for(const message of output.messages){
+        for(const [position,message] of output.messages.entries()){
           if(!pending.size)break;
           if(message.info?.sessionID&&message.info.sessionID!==session)continue;
           if(!Array.isArray(message.parts))continue;
@@ -115,8 +128,7 @@ export function reminderHooks(fetchHints:(session:string,query:string,signal:Abo
             const visible=normalize(body);
             for(const [key,item] of pending){
               // A successful full read already supplies stronger context.
-              if(part.type==='tool'&&/(?:^|_)memory_get$/.test(part.tool??'')&&
-                part.state.input?.nodeId===item.memoryId&&visible.includes(item.memoryId)&&visible.includes('"content"')){
+              if(position>index&&showsOriginal(part,body,reply.readTool??'memory_get',item.memoryId,item.updatedAt)){
                 pending.delete(key);continue;
               }
               if(contains(visible,key)||(/["\\]/.test(key)&&contains(visible,JSON.stringify(key).slice(1,-1))))pending.delete(key);
@@ -139,7 +151,7 @@ export function reminderHooks(fetchHints:(session:string,query:string,signal:Abo
         // IDs that actually survived filtering, never the conversation.
         if(reply.receipt)void fetchHints(session,'',AbortSignal.timeout(3000),
           {...chat.refresh,receipt:reply.receipt}).catch(()=>{});
-        for(const id of ids)chat.seen.add(id);
+        for(const item of pending.values())if(ids.includes(item.id))chat.seen.add(seenKey(item));
         while(chat.seen.size>128)chat.seen.delete(chat.seen.values().next().value!);
       }catch{/* An unavailable pond never blocks the user's request. */}
       finally{clearTimeout(timer);}

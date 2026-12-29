@@ -34,7 +34,7 @@ import { getErrorMessage, MindPondError } from './errors.js';
 import { asOfSchema, linkNotes, relationSchema, sourceWindows } from './evidence-context.js';
 import { UsageFeedback } from './usage-feedback.js';
 import type { RecallChannel } from './usage-receipt.js';
-import { RecallHistory } from './graph-recall-history.js';
+import { RecallHistory, type RecallDelivery } from './graph-recall-history.js';
 import { HUMAN_OWNED_NODE_SQL, bufferToVector, NODE_COLUMNS_NO_EMBEDDING, readMemberships, rowToEdge, rowToMembership, rowToNode, safeParse, storedDomain, type NodeRow } from './graph-records.js';
 import { GraphRetrieval } from './graph-retrieval.js';
 import { initializeGraphSchema } from './graph-schema.js';
@@ -392,7 +392,7 @@ export class GraphMemory {
     await this.memoryOwners.init();
     this.roleMemoryPermissions=this.coordinator.service(new RoleMemoryPermissions(this.db,work=>this.growthWrite(work),this.clock),['init','get','manage','authorize','directory','revoke','audit']);await this.roleMemoryPermissions.init();
     await this.roles.migrateModel();
-    this.roleContinuity=this.coordinator.service(new RoleContinuityStore(this.db,this,work=>this.growthWrite(work),this.clock),['init','resume','assign','claim','execution','checkpoint','updateTask','tasks','history','archive']);
+    this.roleContinuity=this.coordinator.service(new RoleContinuityStore(this.db,this,work=>this.growthWrite(work),this.clock),['init','workingReadScope','resume','assign','claim','execution','checkpoint','updateTask','tasks','history','archive']);
     await this.roleContinuity.init();
     this.guidedTasks=this.coordinator.service(new OfficeGuidanceTasks(this.db,this,work=>this.growthWrite(work),this.clock,work=>this.coordinator.transaction(this.db!,work,'read')),['init','run','readTask','settings','attention','usage','console']);
     await this.guidedTasks.init();
@@ -3906,7 +3906,7 @@ export class GraphMemory {
     authorize?:()=>Promise<void>,
     defaultBudget?:number,
     channel:RecallChannel='api',
-    presentation:{concise?:boolean;task?:string;guidedTaskId?:string}={},
+    presentation:RecallDelivery & {concise?:boolean}={},
   ) {
     query=normalizeSituation(query);
     const {cursor,contextBudgetBytes,...scope}=query;

@@ -54,6 +54,10 @@ if (pkg.license !== 'MIT' || !fs.existsSync(path.join(root, 'LICENSE'))) failure
 if (pkg.repository?.url !== 'git+https://github.com/sukichen/MindPond.git') failures.push('Unexpected public repository URL');
 if (pkg.files.some(name => name.includes('*'))) failures.push('npm files must be explicit; wildcard publication is forbidden');
 const sourceFiles = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], { cwd: root }).toString().split('\0').filter(Boolean);
+// The skill is also installed by copying just this directory. A valid
+// repository link can still be missing from that copy or from the npm tarball.
+const skillDir = 'docs/skills/mindpond-memory/';
+const skillFiles = new Set([skillDir + 'SKILL.md']);
 for (const name of new Set(sourceFiles)) {
   const full = path.join(root, name);
   if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue;
@@ -68,7 +72,13 @@ for (const name of new Set(sourceFiles)) {
     for (const match of text.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
       const target = match[1].split('#')[0];
       if (!target || /^(?:https?:|mailto:)/.test(target)) continue;
-      if (!fs.existsSync(path.resolve(path.dirname(full), target))) failures.push(`${name}: missing local link ${target}`);
+      const resolved = path.resolve(path.dirname(full), target);
+      if (!fs.existsSync(resolved)) failures.push(`${name}: missing local link ${target}`);
+      if (name.startsWith(skillDir)) {
+        const relative = path.relative(root, resolved).split(path.sep).join('/');
+        if (!relative.startsWith(skillDir)) failures.push(`${name}: link outside standalone skill ${target}`);
+        else skillFiles.add(relative);
+      }
     }
   }
 }
@@ -84,7 +94,7 @@ for (const { path: name } of packed.files) {
   if (!permitted || (name !== '.env.example' && !screenshots.has(name) && forbid.test(name))) failures.push(`${name}: npm publication allowlist`);
   inspect(name, fs.readFileSync(path.join(root, name)));
 }
-for (const required of ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/dependencies.txt', 'licenses/inventory.json', 'dist/server.js', 'dist/mcp.js'])
+for (const required of ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/dependencies.txt', 'licenses/inventory.json', 'dist/server.js', 'dist/mcp.js', ...skillFiles])
   if (!packed.files.some(file => file.path === required)) failures.push(`${required}: missing from package`);
 if (failures.length) throw new Error('Public release rejected:\n' + [...new Set(failures)].join('\n'));
 console.log(`PASS public source (${new Set(sourceFiles).size} files), npm package (${packed.files.length} files), licenses and documentation links`);

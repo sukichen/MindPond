@@ -1,5 +1,6 @@
 import type {Database} from 'sqlite';
 import {inventoryAt} from './memory-inventory.js';
+import {impactHistory} from './usage-impact.js';
 import {DAY,type UsageReport} from './usage-report.js';
 
 // A local management view, independent of the versioned export. Four
@@ -67,5 +68,5 @@ export async function usageLearning(db:Database,now:number,days:UsageReport['day
   ) SELECT t.i,COUNT(*) checked,COUNT(*) FILTER(WHERE e.value='helped') helped,
       COUNT(*) FILTER(WHERE e.value='recurred') recurred,SUM(relapse) relapsed,SUM(recovery) recovered
     FROM trajectories t JOIN memory_usage_events e ON e.id=t.last_id GROUP BY t.i`,[start,now]));
-  return {days,inventorySince:since,periods};
+  return {days,inventorySince:since,periods,impacts:await impactHistory(db,start,now,span)};
 }

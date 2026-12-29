@@ -47,6 +47,11 @@ body:has(#officeLogin[hidden]) #officeShellStatus::before{background:#209b7f;box
 .office-agent>details{border-block:1px solid var(--line);padding-block:6px}
 .office-agent>details[open]{padding-bottom:14px}
 .office-agent>details>summary{color:var(--pine)}
+.office-template-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(244px,100%),1fr));gap:10px 14px;margin:8px 0}
+.office-template-fields label{min-width:0}
+.office-agent .office-template-hint{padding:8px 12px;margin-bottom:10px;background:var(--wash);border-radius:8px;overflow-wrap:anywhere}
+.office-agent [data-catalog-hint=lean]{color:var(--pine);background:var(--mint)}
+.office-agent>details>p+button{margin:8px 0}
 .office-agent .office-fields{align-items:center;margin-top:12px}
 .office-agent .office-fields>label{flex:1 1 140px}
 .office-agent pre{max-height:250px}

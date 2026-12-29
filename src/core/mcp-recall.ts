@@ -1,6 +1,15 @@
 import type {SearchResult,RetrievalDiagnostics} from './graph-types.js';
 import type {MemoryOwner} from './memory-owners.js';
-import type {RecallBudget,RecallPresentation} from './context-assembly.js';
+import type {recallEntry,RecallBudget,RecallPresentation} from './context-assembly.js';
+
+// The save preview already restricts duplicate lookup to the target domain
+// and zero hops. Project only after selection, independently of linkReview.
+export function duplicatePreview(entry:ReturnType<typeof recallEntry>){
+  if(entry.depth||entry.associationPath?.length)return entry;
+  // Even an empty evidence array is part of the record contract.
+  const {routes,domain,layer,score,rerankScore,depth,path,membershipPath,associationPath,...evidence}=entry;
+  return evidence;
+}
 
 // Project before measuring the result budget. The unabridged hits still
 // drive ranking, version checks, audit paths, and the delivery receipt.

@@ -5,6 +5,9 @@
 #reviewDetail .review-draft .main{margin-inline:-6px}
 #reviewDetail>.between h2{flex:1 1 180px}
 #usageInboxHint{flex:1 1 220px}
+#usagePurposeRow{display:flex;align-items:center;gap:10px}
+#usagePurposeRow[hidden]{display:none}
+.usage-impact-history .text-btn{padding:4px 0;white-space:normal}
 #view-review a.text-btn,#usageInbox a.text-btn{font-size:13px;line-height:1.6;text-decoration:underline;text-underline-offset:3px}
 #reviewScope{width:auto;max-width:min(100%,420px)}
 .review-modes{display:inline-flex;flex-wrap:wrap;gap:4px;background:var(--wash);padding:4px;border-radius:10px}
@@ -27,6 +30,18 @@
 .review-fact>span{font-size:13px;font-weight:550;color:var(--muted)}
 .review-fact.main{padding:12px 14px;border-radius:8px;background:var(--paper);font-weight:550;color:var(--deep)}
 .review-fact.limit>span,.review-row .review-limit{color:#884710}
+.review-flag{display:block;color:#884710;font-size:13px;font-weight:600}
+.review-warning span{flex:1 1 200px}
+.review-quote:focus,.review-draft:focus{outline:2px solid var(--pine);outline-offset:2px}
+.review-fact button{margin-left:8px}
+.review-outline{border-left:3px solid var(--line);padding-left:12px;line-height:1.5}
+.review-outline .text-btn{padding:2px 0;text-align:left;font-weight:650}
+.review-outline p{font-size:14px;margin:4px 0}
+#view-review :is(.review-draft,.review-quote){scroll-margin-top:14px}
+#view-review :is(.review-content,.review-fact>div,.review-outline button,#reviewHint details){min-width:0;overflow-wrap:anywhere;white-space:normal}
+#view-review .review-fact>div{white-space:pre-wrap}
+#reviewHint select{max-width:100%}
+#reviewHint details>summary{color:var(--deep);font-weight:600;cursor:pointer}
 .review-quote{border-left:3px solid var(--pine);padding:8px 14px;background:var(--paper);border-radius:6px;margin:5px 0}
 .review-quote b{font-size:13px;color:var(--muted)}
 .review-quote blockquote{line-height:1.65;margin:6px 0;white-space:pre-wrap}
@@ -327,6 +342,21 @@
 .usage-trace .current{border-radius:8px;background:var(--mint);padding:9px 12px;font-size:14px;color:var(--deep)}
 .usage-sample{border-top:1px solid var(--line);padding-top:10px;font-size:14px;overflow-wrap:anywhere}
 .usage-record-text{line-height:1.65;margin:4px 0}
+#usageDetail .usage-observation{background:var(--paper);padding:8px 10px;margin-top:8px;min-width:0}
+.usage-observation summary{font-size:14px;color:var(--deep);cursor:pointer;font-weight:600}
+.usage-purpose-list{display:grid;gap:4px}
+.usage-reminder{background:#fff5e8;color:#824208;padding:10px 12px;border-radius:8px;overflow-wrap:anywhere}
+.usage-purpose{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:8px;border-top:1px solid var(--line);padding:7px 0}
+.usage-purpose span{display:block;font-size:13px;color:var(--muted);line-height:1.5}
+.usage-purpose button{min-height:36px;padding:5px 9px;font-size:13px}
+.usage-purpose [aria-pressed=true]{color:var(--paper);background:var(--pine);border-color:var(--pine)}
+.usage-purpose [aria-pressed=true][data-value=problem]{background:#914610;border-color:#914610}
+@media(max-width:500px){
+  .usage-purpose{gap:3px 5px;padding:5px 0}
+  .usage-purpose>div{display:contents}
+  .usage-purpose span{grid-column:1/-1;grid-row:2}
+  .usage-purpose button{min-height:42px;padding:6px 8px}
+}
 .usage-manifest{padding:12px;background:var(--wash);border-radius:9px;max-height:42vh;overflow:auto}
 .usage-manifest .usage-line span:last-child{white-space:pre-wrap;overflow-wrap:anywhere}
 #usageDetail .usage-packet{padding:12px;background:var(--wash);color:var(--ink);max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.65 var(--mono)}
@@ -370,6 +400,8 @@
 .usage-decision b{color:var(--deep)}
 .usage-decision[data-choice=rejected]{border-left-color:#c17c2f}
 .usage-decision[data-choice=rejected] b{color:#874413}
+.usage-decision[data-choice=unassessed]{border-left-color:var(--line)}
+.usage-decision[data-choice=unassessed] b{color:var(--muted)}
 .usage-quote{background:var(--wash);border-radius:6px;line-height:1.65;margin-top:6px;padding:8px 12px;white-space:pre-wrap}
 .usage-quote::before{content:"当时交付 · ";color:var(--muted);font-size:13px}
 #usageDialog{width:min(780px,96vw)}

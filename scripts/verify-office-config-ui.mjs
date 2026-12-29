@@ -30,8 +30,8 @@ const copies=[],downloads=[],navigator={clipboard:{async writeText(text){copies.
 let requests=[],errors=[];
 const context=vm.createContext({state,make,URL,navigator,el:id=>ids[id],refresh:async()=>{},download:(text,filename)=>downloads.push({text,filename}),input(value){const n=make('input');n.value=value;return n;},label(text,control){const n=make('label',text);n.append(control);return n;},
  api(route,args){return new Promise((resolve,reject)=>requests.push({route,args,resolve,reject}));},
- async run(fn,control){control.disabled=true;try{await fn();}catch(error){errors.push(error);}finally{control.disabled=false;}},
- button(text,click){const n=make('button',text);n.click=click;return n;}
+ async run(fn,control){if(control?.disabled)return;if(control)control.disabled=true;try{await fn();}catch(error){errors.push(error);}finally{if(control)control.disabled=false;}},
+ button(text,click){const n=make('button',text);n.click=()=>context.run(click,n);return n;}
 });
 vm.runInContext(source.slice(source.indexOf('  function clearConnectionConfig('),source.indexOf('  function roleChoices(')),context);
 context.connectionDetails({id:'host',state:'pending',revision:1},root);
@@ -99,6 +99,51 @@ await pendingProfile;assert(!textField(),'a stale template cannot replace the vi
 const chosen=preview.click();requests.at(-1).resolve({...template('connection'),text:'Public inspection template'});
 await chosen;assert.equal(textField().value,'Public inspection template');
 context.clearConnectionConfig();
+
+// Changing the catalog only refreshes the public template, including approval presets.
+let catalog=detail.querySelector('[data-catalog]');
+assert.equal(catalog.value,'default');
+catalog.value='lean';loading=catalog.listeners.change();
+assert.equal(requests.at(-1).args.leanCatalog,true);
+assert(detail.querySelector('[data-issue-credential]').disabled);
+assert(detail.all().filter(n=>n.tagName==='select')[0].disabled);
+requests.at(-1).resolve(template('connection'));await loading;
+assert.equal(catalog.value,'default');assert.match(errors.at(-1).message,/工具声明选项不一致/);
+catalog.value='lean';loading=catalog.listeners.change();
+detail.querySelector('[data-restrictions]').value='seat-a,seat-b';
+const leanTemplate={...template('connection'),leanCatalog:true,text:'Public lean configuration'};
+requests.at(-1).resolve(leanTemplate);await loading;
+detail=root.firstElementChild;
+assert.equal(detail.querySelector('[data-catalog]').value,'lean');
+assert.equal(detail.querySelector('[data-restrictions]').value,'seat-a,seat-b');
+const leanPreview=detail.all().find(n=>n.textContent==='预览逐工具审批配置').click();
+assert.equal(requests.at(-1).route,'connection-template');assert.equal(requests.at(-1).args.leanCatalog,true);
+requests.at(-1).resolve(leanTemplate);await leanPreview;
+assert.equal(textField().value,leanTemplate.text);context.clearConnectionConfig();
+const leanIssue=detail.querySelector('[data-issue-credential]').click();
+assert.equal(requests.at(-1).route,'credential');assert.equal(requests.at(-1).args.leanCatalog,true);
+assert.equal(requests.at(-1).args.assignmentIds.join(','),'seat-a,seat-b');
+requests.at(-1).resolve({token:'fixture',download:{text:'Synthetic',filename:'example.toml'}});await leanIssue;
+context.clearConnectionConfig();
+detail.remove();context.connectionDetails({id:'host',state:'pending',accountAccess:'collaborator'},root);
+detail=root.firstElementChild;catalog=detail.querySelector('[data-catalog]');catalog.value='lean';
+loading=catalog.listeners.change();assert.equal(requests.at(-1).args.identityMode,'native');
+requests.at(-1).reject(Error('Synthetic unavailable'));await loading;
+assert.equal(detail.all().find(n=>n.tagName==='select').disabled,true);
+assert.equal(catalog.disabled,false);
+detail.remove();context.connectionDetails({id:'host',state:'active',host:'opencode'},root);
+detail=root.firstElementChild;
+const plugin=detail.all().find(n=>n.textContent==='下载正文去重插件（可选）');
+const priorDownloads=downloads.length;
+const pending=plugin.click();
+assert.equal(requests.at(-1).route,'connection-template');
+assert.equal(requests.at(-1).args.contextPlugin,true);
+requests.at(-1).resolve({...template('connection'),contextPlugin:{source:'Example optional plugin',filename:'optional.js'}});
+await pending;
+assert.deepEqual(downloads.at(-1),{text:'Example optional plugin',filename:'optional.js'});
+const stalePlugin=plugin.click();state.authEpoch++;
+requests.at(-1).resolve({...template('connection'),contextPlugin:{source:'stale',filename:'stale.js'}});
+await stalePlugin;assert.equal(downloads.length,priorDownloads+1);
 
 const diagnostics=make('section');ids.officeDiagnostics=diagnostics;
 context.states={active:'启用'};

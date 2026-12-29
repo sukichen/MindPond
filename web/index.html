@@ -787,6 +787,7 @@
             </div>
             <select id="usageFilter" aria-label="筛选反馈">
               <option value="recent">全部记录</option>
+              <option value="annotated">已标记实际作用</option>
               <option value="unrated">待用户评价</option>
               <option value="declined">有记忆未被采用</option>
               <option value="empty">未返回结果</option>
@@ -804,8 +805,13 @@
             </select>
           </div>
           <div class="row" id="usageQueue"></div>
+          <label class="row" id="usagePurposeRow" hidden>本次作用
+            <select id="usagePurpose" aria-label="按本次作用筛选">
+              <option value="">全部作用</option>
+            </select>
+          </label>
           <form class="row" id="usageFind">
-            <input id="usageSearch" type="search" maxlength="256" autocomplete="off" placeholder="检索词、任务、情境、会话 ID 或回执编号" aria-label="按检索词、任务或会话查找" />
+            <input id="usageSearch" type="search" maxlength="256" autocomplete="off" placeholder="检索词、任务、采用理由、情境、会话或回执编号" aria-label="按检索词、任务、采用或未采用的理由、情境或会话查找" />
             <button type="submit">查找</button>
             <button type="button" id="usageClear" hidden>清除</button>
           </form>

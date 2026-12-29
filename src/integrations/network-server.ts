@@ -224,6 +224,11 @@ export function createNetworkMcpApp(
         return;
       }
       const identityHeader=req.header('x-mindpond-identity');
+      const catalog=req.header('x-mindpond-catalog');
+      if(catalog!==undefined&&catalog!=='lean'&&catalog!=='compact'){
+        res.status(400).json(httpError('invalid_input','Use X-MindPond-Catalog: lean or compact, or omit this optional header.'));
+        return;
+      }
       if(identityHeader!==undefined&&identityHeader!=='connection'){res.status(400).json(httpError('invalid_input','X-MindPond-Identity must be connection when supplied'));return;}
       const connectionIdentity=identityHeader==='connection';
       const logicalSession = req.header('x-mindpond-session') ?? '';
@@ -318,7 +323,12 @@ export function createNetworkMcpApp(
               );
           }
         };
-        const service = memory ? createOwnerMemoryServer(graph,{trusted:serviceOptions.trusted,roleId:pinnedMemoryRole?.role_id,authorize:serviceOptions.authorizeWait}) : createMemoryMcpServer(graph,serviceOptions);
+        // Only presentation is negotiated at initialization. Tool grants,
+        // native identity and any configured core-only dispatch stay fixed.
+        const service = memory ? createOwnerMemoryServer(graph,{
+          trusted:serviceOptions.trusted,roleId:pinnedMemoryRole?.role_id,authorize:serviceOptions.authorizeWait,
+          catalog:process.env.MINDPOND_MEMORY_CATALOG==='core'?undefined:catalog,
+        }) : createMemoryMcpServer(graph,{...serviceOptions,officeCatalog:catalog});
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => id!,
           enableJsonResponse: true
