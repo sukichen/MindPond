@@ -1287,7 +1287,7 @@
     },
     {
       "package": "tar",
-      "version": "8.1.9",
+      "version": "8.2.3",
       "license": "BlueOak-1.0.0",
       "location": "node_modules/tar"
     },
