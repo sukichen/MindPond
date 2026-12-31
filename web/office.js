@@ -199,6 +199,46 @@
     copy.focus();
   }
   let issuingConnectionConfig = false;
+  function compactSetup(agent,cfg,details,options,changed){
+    const box=make('details'),output=make('div'),codex=agent.host==='codex';
+    box.className='office-compact-setup';
+    box.append(make('summary','压缩后自动接续（可选）'),
+      make('p','没有正式交接时，让下一次 memory_resume 使用最近的压缩摘要。只保留一份，可在角色的「接续工作」查看或清除。'),
+      make('p','安装后，客户端会向此 MindPond 服务发送当前角色的摘要。内容可能包含隐私，仅在可信项目启用。生成配置不会修改客户端。'),
+      make('p','在启动客户端的环境中设置 '+cfg.env+'，使用这个宿主的凭据。即使用了含凭据的完整配置，也需要设置此变量。不要把值粘贴到聊天里。'));
+    const version=make('select');
+    if(!codex){
+      for(const major of ['1','2']){
+        const option=make('option','OpenCode '+major+'.x');option.value=major;version.append(option);
+      }
+      version.value='1';
+      version.onchange=()=>output.replaceChildren();
+      box.append(label('插件版本',version));
+    }
+    const valid=()=>state.logged&&details.isConnected&&!changed();
+    box.append(button('生成自动接续配置',async()=>{
+      if(!valid())return;
+      const epoch=state.authEpoch,selected=version.value,v2=!codex&&selected==='2';
+      const current=()=>valid()&&epoch===state.authEpoch&&selected===version.value;
+      const template=await api('connection-template',{agentId:agent.id,identityMode:'native',
+        compactResume:true,...(v2?{openCode2:true}:{}),...options});
+      if(!current())return;
+      const files=Object.entries(template.files??{});
+      if(files.length!==1||template.identityMode!=='native'||template.name!==cfg.name||template.env!==cfg.env||
+         Boolean(template.leanCatalog)!==Boolean(cfg.leanCatalog)||(!v2&&template.text!==cfg.text))
+        throw Error('接续配置已变化，请重新读取连接设置。');
+      const [file,content]=files[0];
+      output.replaceChildren(make('p',codex
+        ?'把两条钩子合并到项目的 .codex/hooks.json。确认 PATH 中可用 mindpond-connect，在 Codex 的 /hooks 中审核并信任两条命令。关闭时移除这两条钩子。'
+        :v2?'使用下面的 2.x 连接配置和项目插件，移除旧版会话插件后重启。移除此插件即可关闭自动接续。'
+          :'用此文件替换上面的逐聊天身份插件，保留正文去重。不要同时安装两份。重启生效，换回原插件即可关闭。'));
+      const save=(text,name)=>async()=>{if(current())download(text,name);};
+      if(v2)output.append(button('下载 2.x 连接配置',save(template.text,'opencode.json')));
+      output.append(make('p','安装路径 '+file),button(codex?'下载压缩钩子':'下载接续插件',save(content,file.split('/').at(-1))),
+        make('p','重启后绑定角色，压缩一次非敏感样例，在「角色与申请 → 接续工作」核对来源和时间。'));
+    }),output);
+    return box;
+  }
   function connectionDetails(agent, box, selectedMode=null, customTemplate=null) {
     const details = make('details'),
       summary = make('summary', 'HTTP MCP 配置与凭据');
@@ -276,6 +316,10 @@
           throw Error('插件配置已变化，请重新读取配置。');
         download(plugin.source,plugin.filename);
       }));
+    }
+    if(['opencode','codex'].includes(agent.host)){
+      if(selectedMode==='native')details.append(compactSetup(agent,cfg,details,templateOptions,changed));
+      else details.append(make('p','需要在压缩后自动保留交接摘要时，请先选择「逐聊天身份」。'));
     }
     details.append(make('p','配置包含 Office 和 Memory。合并到宿主设置并重连后，调用 role_sync 和 memory_identity 核对身份。'));
     if (['localhost','127.0.0.1','[::1]'].includes(new URL(url).hostname)) {
@@ -694,7 +738,7 @@
     directoryFooter(box,'agents',state.data.directory?.agents);
   }
   function renderDiagnostics(){
-    const box=el('officeDiagnostics');box.replaceChildren(make('h3','连接诊断'));
+    const box=el('officeDiagnostics');box.replaceChildren(make('h2','连接诊断'));
     box.append(make('p','选择实际处理任务的角色，在绑定的聊天运行诊断。分别检查 Office、Memory、交付预检和任务更新工具。'));
     if(!state.data.settings.mcpUrl)box.append(make('p','尚未保存中心 MCP 地址。'));
     for(const agent of state.data.agents){
@@ -752,7 +796,15 @@
   }
   function renderRoomChoices() {
     const box = el('officeRoomList'); box.replaceChildren();
-    el('officeNavRoomCount').textContent=String(state.data?.directory?.offices.total??state.data?.offices.length??0);
+    const total=state.data?.directory?.offices.total??state.data?.offices.length??0;
+    el('officeNavRoomCount').textContent=String(total);
+    el('officeToggleRoomList').hidden=state.appView!=='officeRooms'||!total;
+    el('officeEmptyChoose').hidden=!total;
+    el('officeEmptyTitle').textContent=total?'进入办公室':'新建第一间办公室';
+    el('officeEmptyHint').textContent=total?'选择办公室，查看角色、任务和通信。':
+      '为一组协作任务取个名字。可以先建空办公室，等聊天中的角色获批后，再邀请进来。';
+    el('officeEmptyRole').hidden=!!total||roleChoices().some(role=>role.state==='active');
+    el('officeEmptyRole').textContent=pendingRoles()?'查看申请':'先接入角色';
     const rooms = state.data?.offices ?? [], query = state.roomQuery.trim().toLocaleLowerCase();
     const matches = rooms.filter(room => !query || [room.title, room.goal, room.id].join(' ').toLocaleLowerCase().includes(query));
     for (const room of matches) {
@@ -774,11 +826,27 @@
       box.append(row);
     }
     directoryFooter(box,'offices',state.data?.directory?.offices);
-    if (!matches.length) box.append(make('p', rooms.length ? '已加载的办公室中没有匹配项。' : '还没有办公室。可以直接创建一个空房间。'));
+    if(!matches.length){
+      box.append(make('p',total?'已加载的办公室中没有匹配项。':'还没有办公室。可以直接创建一个空房间。'));
+      if(query)box.append(button('清除搜索',()=>{
+        state.roomQuery=el('officeRoomSearch').value='';
+        renderRoomChoices();el('officeRoomSearch').focus();
+      }));
+    }
+  }
+  function pendingRoles(data=state.data?.characters){
+    return (data?.directory?.pending?.total??data?.pending?.length??0)+(data?.directory?.connections?.total??data?.connections?.length??0);
   }
   function refreshSeatChoices() {
     const selected=new Set([...el('officeSeatRows').querySelectorAll('select')].map(n=>n.value).filter(Boolean));
     const choices=seatChoices();
+    const available=choices.some(choice=>!choice.disabled&&!selected.has(choice.value));
+    el('officeAddSeat').hidden=!available;
+    el('officeSeatHelp').textContent=selected.size?
+      '已选择 '+selected.size+' 位参与者。称呼和职责可以留空。保存后，参与者可以读取办公室共享记忆。':
+      available?'可以先建空办公室。每位角色只能在一间办公室任职，跨办公室协作时可派遣分身。':
+      !choices.length?'还没有已启用的角色。可以先保存办公室，去「角色与申请」接入聊天后再邀请。':
+      '暂无空闲角色。需要跨办公室协作时，可以从角色资料派遣分身。';
     for (const row of el('officeSeatRows').children) {
       const select = row.querySelector('[name=roleId]'),
         value = select.value;
@@ -826,7 +894,7 @@
     const pending = el('officeApplications');
     const selected=new Map([...pending.querySelectorAll('[data-request-id]')].map(card=>[card.dataset.requestId,card.querySelector('select')?.value]));
     pending.replaceChildren();
-    const awaiting=(data.directory?.pending.total??data.pending.length)+(data.directory?.connections.total??data.connections?.length??0);
+    const awaiting=pendingRoles(data);
     el('officePendingCount').textContent = awaiting;
     el('officeNavPending').textContent=String(awaiting);el('officeNavPending').hidden=!awaiting;
     for (const app of data.pending) {
@@ -940,6 +1008,18 @@
       if(select.options.length===1)body.append(make('p','尚无可选目标。请让目标聊天调用 role_sync；服务只能列出已调用过 MindPond 的聊天，不能扫描宿主中所有聊天。'));
     }catch(error){if(generation===roleConnectionGeneration&&epoch===state.authEpoch&&dialog.open)body.replaceChildren(make('p',error.message));}
   }
+  function renderRoleStart(visible){
+    el('officeRoleStart').hidden=!visible;
+    if(!visible)return;
+    const pending=pendingRoles()>0;
+    const registered=(state.data?.directory?.agents.total??agentChoices().length)>0;
+    el('officeRoleStartTitle').textContent=pending?'有申请或聊天等待核对':'在聊天里申请第一个角色';
+    el('officeCheckRequest').hidden=!pending;
+    const next=pending?'officeCheckRequest':registered?'officeCopyPhrase':'officeStartConnect';
+    for(const id of ['officeStartConnect','officeCopyPhrase','officeCheckRequest']){
+      el(id).classList.toggle('office-primary',id===next);
+    }
+  }
   function renderRoleDirectory() {
     const list=el('officeCharacterList'),data=state.data?.characters;
     const focused=document.activeElement?.closest('.office-character-row')?.dataset.roleId;
@@ -957,6 +1037,8 @@
     const roles=filteredRoles().sort((a,b)=>Number(b.cloneState==='returned')-Number(a.cloneState==='returned')||a.name.localeCompare(b.name,'zh-CN')||a.id.localeCompare(b.id));
     const category=state.roleView==='clones'?'clones':'roles';
     const page=data?.directory?.[category];
+    const first=state.roleView==='main'&&counts?.main===0&&!page?.nextCursor&&!roles.length;
+    renderRoleStart(first);
     el('officeRoleCount').textContent=roles.length+' 个'+(page?.nextCursor?'（已加载）':'');
     list.replaceChildren();
     if(roles.length){
@@ -987,7 +1069,17 @@
       row.append(identity,account,conn,badge);list.append(row);
       if(focused===role.id)row.focus({preventScroll:true});
     }
-    if(!roles.length)list.append(make('p',state.roleQuery||state.roleFilter!=='all'?'没有匹配的角色。':state.roleView==='clones'?'暂无待管理的分身。':'暂无主角色。','office-empty'));
+    if(!roles.length&&!first){
+      const filtered=state.roleQuery||state.roleFilter!=='all';
+      const note=make('div',filtered?'已加载的角色中没有匹配项。':state.roleView==='clones'?
+        '暂无分身。需要让主角色到另一间办公室协作时，可以从主角色资料派遣分身。':'暂无主角色。','office-empty');
+      if(filtered)note.append(button('清除筛选',()=>{
+        state.roleQuery=el('officeRoleSearch').value='';
+        state.roleFilter=el('officeRoleFilter').value='all';
+        renderRoleDirectory();el('officeRoleSearch').focus();
+      }));
+      list.append(note);
+    }
     directoryFooter(list,category,page);
   }
   async function deleteCharacter(record) {
@@ -1047,6 +1139,12 @@
     intro.value = record.introduction;
     const fields=make('div',null,'office-role-profile-fields');
     const identityFields=make('div');identityFields.append(label('名字',name),label('能力与介绍',intro));
+    if(!application){
+      const help=make('p','简介会展示给联系人。角色可提议更新身份、职责和边界，由你在','office-hint');
+      const link=make('a','记忆审核');link.href='./#review';link.target='_blank';link.rel='noopener noreferrer';
+      help.append(link,'确认。直接保存角色资料会让原提议失效。');
+      identityFields.append(help);
+    }
     fields.append(identityFields);form.append(fields);
     const guidance=application?null:make('textarea');
     let guidanceLoaded=false,guidanceLimit=2048;
@@ -1282,7 +1380,7 @@
     if(state.expanded)setExpanded(null);
     state.appView=id;
     window.MindPondWorkspace.activate(id);
-    el('officeToggleRoomList').hidden=id!=='officeRooms';
+    el('officeToggleRoomList').hidden=id!=='officeRooms'||!(state.office||state.data?.offices.length);
     if(id==='officeInsights')window.MindPondInsights?.mount(api,{
       officeName:id=>state.data?.offices?.find(o=>o.id===id)?.title,
       openRecording:()=>{showAppView('officeSetup');document.querySelector('[aria-controls="officeRecording"]')?.click();}
@@ -1335,6 +1433,7 @@
       if(selected&&focus)tab.focus();
     }
     for(const panel of document.querySelectorAll('[data-room-panel]'))panel.hidden=panel.id!==id;
+    window.MindPondWorkspace.syncHelp();
     if(id!=='officeCanvas'){
       if(state.expanded)setExpanded(null);
       replayController.pause();scenePlayer.setActive(false);
@@ -1401,7 +1500,7 @@
     if(roomEditor.open||roomSaving)return;
     if(!state.logged){showAppView('officeSetup');el('officeLogin').elements.operatorKey.focus();return;}
     const office=officeData?.office;
-    state.editing=office?{id:office.id,revision:office.revision,state:office.state}:null;
+    state.editing=office?{id:office.id,revision:office.revision,state:office.state,empty:!officeData.seats.length}:null;
     roomForm.reset();
     el('officeSeatRows').replaceChildren();
     el('officeRoomEditorTitle').textContent=office?'编辑办公室与参与者':'新建办公室';
@@ -1410,9 +1509,9 @@
       roomForm.elements.title.value=office.title;
       roomForm.elements.goal.value=office.goal;
       for(const seat of officeData.seats.filter(s=>s.enabled))addSeat(seat);
-      refreshSeatChoices();
       document.querySelector('.office-room-actions').open=false;
     }
+    refreshSeatChoices();
     roomDraft=roomValues();
     roomEditor.showModal();
     roomForm.elements.title.focus();
@@ -1430,8 +1529,42 @@
   }
   el('officeCreateButton').onclick=()=>{el('officeRoomPicker').close();showRoomEditor();};
   el('officeEmptyCreate').onclick=()=>showRoomEditor();
+  el('officeStartConnect').onclick=()=>{
+    showAppView('officeAgents');
+    if(!agentChoices().length){
+      el('officeAddAgent').open=true;
+      el('officeAgentForm').elements.namedItem('name').focus();
+    }
+  };
+  el('officeCopyPhrase').onclick=()=>run(async()=>{
+    const phrase=el('officeRolePhrase');
+    try{
+      await navigator.clipboard.writeText(phrase.textContent);
+      notice('已复制申请用语。请粘贴到已连接的聊天中。');
+    }catch{
+      const range=document.createRange();range.selectNodeContents(phrase);
+      const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
+      notice('已选中申请用语，请手动复制。');
+    }
+  },el('officeCopyPhrase'));
+  el('officeCheckRequest').onclick=()=>{
+    const tab=el('officeRoleViews').querySelector('[data-role-view=applications]');
+    tab.click();tab.focus();
+  };
+  function showRoleStart(){
+    showAppView('officeCharacters');
+    const target=pendingRoles()?'applications':'main';
+    const tab=el('officeRoleViews').querySelector('[data-role-view='+target+']');
+    tab.click();tab.focus();
+  }
+  el('officeEmptyRole').onclick=event=>{
+    if(event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return;
+    event.preventDefault();
+    showRoleStart();
+  };
   el('officeInviteMembers').onclick=()=>{
     if(!state.office)return;
+    if(!seatChoices().some(choice=>!choice.disabled))return showRoleStart();
     showRoomEditor(state.office);
     el('officeAddSeat').click();
   };
@@ -1895,6 +2028,8 @@
     const occupied=data.seats.some(s=>s.enabled);
     el('officeReplyWaitRoles').hidden=archived||!occupied;
     el('officeInviteMembers').hidden=archived||occupied;
+    const canInvite=!occupied&&seatChoices().some(choice=>!choice.disabled);
+    el('officeInviteText').textContent=canInvite?'邀请角色':pendingRoles()?'查看申请':roleChoices().length?'管理角色':'接入角色';
     const seatItemsTab=el('officeTabTasks');
     seatItemsTab.hidden=!data.items.length;
     if(seatItemsTab.hidden&&state.roomTab===seatItemsTab.dataset.roomTab)setRoomTab('officeCanvas');
@@ -1937,7 +2072,7 @@
     const removeOffice=button('永久删除办公室',()=>deleteRoom(o));removeOffice.className='office-danger';
     controls.append(button('查看删除影响',()=>window.MindPondOfficeCollaboration?.deleteImpact?.('office',o.id)),removeOffice);
     const people=el('officeMessagePerson');if(people){const selected=people.value;people.replaceChildren(new Option('全部人物',''),...roleChoices().map(r=>new Option(r.name,r.id)));people.value=selected;}
-    const deskSnapshot = JSON.stringify([o.id, o.state, data.seats, data.access, data.waits, data.items.filter(t => !t.archived && t.status === 'claimed'), data.facilities?.activity, data.facilities?.activity?.map(r=>[Boolean(r.hostSeenAt&&Date.now()-r.hostSeenAt<120000),Boolean(r.presenceAt&&Date.now()-r.presenceAt<120000)]), roleChoices().map(r => [r.id, r.name, r.state])]);
+    const deskSnapshot = JSON.stringify([o.id, o.state, canInvite, data.seats, data.access, data.waits, data.items.filter(t => !t.archived && t.status === 'claimed'), data.facilities?.activity, data.facilities?.activity?.map(r=>[Boolean(r.hostSeenAt&&Date.now()-r.hostSeenAt<120000),Boolean(r.presenceAt&&Date.now()-r.presenceAt<120000)]), roleChoices().map(r => [r.id, r.name, r.state])]);
     if (state.deskSnapshot !== deskSnapshot) {
       state.deskSnapshot = deskSnapshot;
       const focusedSeat = document.activeElement?.closest('[data-seat]')?.dataset.seat;
@@ -2036,7 +2171,8 @@
       node.append(station, body);
       desks.append(node);
     }
-    if(!occupied)desks.append(make('p',archived?'办公室已归档，暂无在岗角色。':'还没有参与者。点击上方「邀请角色」安排工位。'));
+    if(!occupied)desks.append(make('p',archived?'办公室已归档，暂无在岗角色。':
+      canInvite?'点击上方「邀请角色」安排工位。':'暂无空闲角色。先在「角色与申请」准备一位参与者。'));
       if (focusedSeat) [...desks.children].find(n => n.dataset.seat === focusedSeat)?.focus({preventScroll: true});
     }
     layoutScene(data.seats.filter(s => s.enabled).length);
@@ -2419,7 +2555,15 @@
       throw Error('请先批准角色，再为每位参与者选择角色。');
     if(roomSaving)return;
     if(new Set(seats.map(s=>s.roleId)).size!==seats.length)throw Error('同一个角色只能安排一次，请移除重复的工位。');
-    if(state.editing && !(await confirmAction('保存会更新办公室分工，撤销受影响工作项的领取凭据，保留聊天绑定和知识。确认保存？')))return;
+    const firstInvite=state.editing?.empty&&seats.length>0;
+    if(state.editing){
+      const editing=state.editing;
+      const confirmed=firstInvite?await confirmAction(
+        '将 '+seats.length+' 位角色加入「'+data.get('title')+'」。加入后可以读取办公室共享记忆，各自的私人记忆不会自动共享。',
+        {title:'确认邀请角色？'}
+      ):await confirmAction('保存会更新办公室分工，撤销受影响工作项的领取凭据，保留聊天绑定和知识。确认保存？');
+      if(!confirmed||editing!==state.editing)return;
+    }
     const id = state.editing?.id ?? 'office-' + uuid();
     roomSaving=true;
     roomForm.inert=true;
@@ -2437,7 +2581,7 @@
     closeRoomEditor();
     await refresh();
     await openOffice(id);
-    notice('办公室已保存。如何使用这个空间由你和参与者决定。');
+    notice(firstInvite?'已安排 '+seats.length+' 位参与者。可在「任务」中交办工作。':'办公室已保存。');
   });
   el('officeAddSeat').onclick = () => {
     addSeat();

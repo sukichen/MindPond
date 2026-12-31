@@ -17,6 +17,21 @@ function check(ok:unknown, field:string):asserts ok {
   if(!ok)throw new MindPondError('invalid_input','Invalid conversation '+field,{field});
 }
 
+const segmenter=new Intl.Segmenter('und',{granularity:'word'});
+/** Match complete labels, including multiword names. Callers choose
+ * whether to normalize text or require the original spelling. */
+export function topicMentions(text:string){
+  const edges=new Set<number>([text.length]);
+  for(const part of segmenter.segment(text))edges.add(part.index);
+  return (key:string)=>{
+    if(!key)return false;
+    for(let at=text.indexOf(key);at!==-1;at=text.indexOf(key,at+1)){
+      if(edges.has(at)&&edges.has(at+key.length))return true;
+    }
+    return false;
+  };
+}
+
 export const conversationKey=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ').trim();
 const oneLine=(s:string)=>s.replace(/\s+/gu,' ').trim();
 const singleLine=(s:unknown,max:number):s is string=>typeof s==='string'&&s.trim().length>0&&s.length<=max&&!/[\u0000-\u001f\u007f\u2028\u2029]/u.test(s);

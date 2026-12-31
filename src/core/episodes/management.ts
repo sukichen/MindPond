@@ -2,8 +2,12 @@ import {localText} from '../usage-context.js';
 import {digest} from '../growth.js';
 import {MindPondError} from '../errors.js';
 import type {TrustedCallContext} from '../trust.js';
+import type {MemoryOwner,MemoryOwners} from '../memory-owners.js';
 import type {CueHealth,CueBuild} from './cue-index.js';
 import {EpisodeLedger,type ReadPin} from './ledger.js';
+import {inspectEnvironment,searchState} from './environment.js';
+import {fieldReviews,fieldStamp,reviewField,vocabulary,type FieldReview} from './fields.js';
+import {fieldRepairs} from './field-repairs.js';
 import {adjusted,conditions,denied,invalid,managementSchema,stale,type Command,type Delivery,
   type DirectedLink,type EpisodePoint,type EpisodeSettings,type ReadMethod,type Route,type Situation} from './model.js';
 import {live} from './store.js';
@@ -14,6 +18,7 @@ import {enqueueAssociationEvidence,hiddenWitnesses,visibleEpisodes,visibleVotes}
 type Counts={total:number;active:number;pending:number;stale:number;links:number;votes:number;reads:number;suppressed:number;queued:number};
 type Status={settings:EpisodeSettings;counts:Counts;usageContext:boolean;cueIndex:CueHealth};
 type Summary=Pick<EpisodePoint,'id'|'seq'|'kind'|'state'|'revision'|'reason'|'cause'>&{
+  fields?:FieldReview[];owner?:MemoryOwner;
   domain:{kind:EpisodePoint['domain_kind'];id:string};cues:string[];conditions:Situation;
   createdAt:number;expiresAt:number|null;expired:boolean;recallId:string|null;associationId:string|null;evidenceId:string|null;
 };
@@ -22,12 +27,14 @@ type Original={
   spaceId:string;memoryType:string;active:number;currentMembershipVersion:number;preview:string;quote?:string;
 };
 type Detail={
+  fields:FieldReview[];
   enabled:boolean;point:Summary;members:Original[];history:{action:string;at:number}[];witnesses:string[];current:boolean;
   links:(Omit<DirectedLink,'conditions'>&{conditions:Situation;votes:number;otherCue:string|null})[];
   suggestions:{id:string;revision:number;shared:number;cues:string[]}[];
 };
 type Decision={id:string;vote:1|-1};
 type Evidence={
+  inherited?:{assumed:Situation;current:boolean};
   points:Summary[];method?:ReadMethod;parent?:string|null;children?:{id:string;method:ReadMethod}[];situation?:Situation;
   groups?:{method:ReadMethod;nodeIds:string[]}[];
   paths:{nodeId:string;route:Route;valid:boolean;full:boolean;independent:boolean;canVote:boolean;
@@ -46,7 +53,10 @@ export type EpisodeResult<A extends Command['action']>={
   purge:Status;
   list:{items:Summary[];before:number|null};
   detail:Detail;
+  defineField:{version:number};
+  revokeField:{version:number};
   receipt:Evidence;
+  forgetEnvironment:{forgotten:boolean};
   record:Summary;
   review:{id:string;forgotten?:boolean;state?:EpisodePoint['state']};
   link:{id:string;revision:number};
@@ -57,7 +67,7 @@ export type EpisodeResult<A extends Command['action']>={
 }[A];
 
 export class EpisodeManagement {
-  constructor(private ledger:EpisodeLedger){}
+  constructor(private ledger:EpisodeLedger,private owners:Pick<MemoryOwners,'labelGraphNodes'>){}
   private get s(){return this.ledger.s;}
   private get db(){return this.s.db;}
 
@@ -114,6 +124,12 @@ export class EpisodeManagement {
     const filter=['e.seq<?'],values:unknown[]=[a.before??Number.MAX_SAFE_INTEGER];
     if(a.state!=='all'){filter.push('e.state=?');values.push(a.state);}
     if(a.receipt){filter.push('e.receipt=?');values.push(a.receipt);}
+    if(a.fields){
+      const matches=a.fields==='proposed'?' AND f.proposal IS NOT NULL':a.fields==='defined'?' AND f.definition IS NOT NULL':'';
+      filter.push(`EXISTS (SELECT 1 FROM json_each(e.conditions) c LEFT JOIN episode_fields f
+        ON f.episode=e.id AND f.name=c.value->>'key' WHERE substr(c.value->>'key',1,4)='env.'
+        AND length(c.value->>'key')>4${matches})`);
+    }
     if(a.nodeId){filter.push('EXISTS (SELECT 1 FROM episode_members m WHERE m.episode=e.id AND m.node=?)');values.push(a.nodeId);}
     if(a.linkFrom){
       const from=await this.s.get(a.linkFrom);
@@ -121,10 +137,20 @@ export class EpisodeManagement {
       filter.push("e.id<>? AND e.domain_kind=? AND e.domain_id=? AND e.state='active' AND (e.expires_at IS NULL OR e.expires_at>?)");
       values.push(from.id,from.domain_kind,from.domain_id,this.s.u.now());
     }
-    if(a.query){filter.push("(instr(lower(e.cues||' '||e.reason),lower(?))>0 OR id=?)");values.push(a.query,a.query);}
+    if(a.query){
+      const terms=a.fields?`||' '||e.conditions||' '||coalesce((SELECT group_concat(coalesce(definition,proposal),' ')
+        FROM episode_fields WHERE episode=e.id),'')`:'';
+      filter.push(`(instr(lower(e.cues||' '||e.reason${terms}),lower(?))>0 OR e.id=?)`);
+      values.push(a.query,a.query);
+    }
     const rows=await this.db.all<EpisodePoint[]>(`SELECT e.* FROM ${visibleEpisodes} e
       WHERE ${filter.join(' AND ')} ORDER BY e.seq DESC LIMIT ?`,[...values,a.limit+1]);
-    return {items:rows.slice(0,a.limit).map(p=>this.point(p)),before:rows.length>a.limit?rows[a.limit-1].seq:null};
+    const visible=rows.slice(0,a.limit),items=await this.owners.labelGraphNodes(visible.map(p=>this.point(p)));
+    if(a.fields){
+      const current=await this.s.resolveMany(visible);
+      for(const [i,p] of visible.entries())items[i].fields=await fieldReviews(this.s,p,current.has(p.id));
+    }
+    return {items,before:rows.length>a.limit?rows[a.limit-1].seq:null};
   }
   private async detail(id:string):Promise<Detail>{
     const p=await this.s.get(id);
@@ -145,9 +171,30 @@ export class EpisodeManagement {
     const history=await this.db.all<Detail['history']>('SELECT action,at FROM episode_changes WHERE subject=? ORDER BY seq DESC LIMIT 30',[id]);
     const related=await this.s.related(p);
     const current=await this.s.resolve(p);
-    return {enabled:(await this.s.settings()).enabled,point:this.point(p),members,history,witnesses:await this.s.witnesses(id),current:!!current,
+    const [point]=await this.owners.labelGraphNodes([this.point(p)]);
+    const {enabled}=await this.s.settings();
+    const fields=await fieldReviews(this.s,p,!!current);
+    if(enabled&&current&&live(p,this.s.u.now()))for(const field of fields){
+      const repairs=await fieldRepairs(this.ledger,p,field);
+      if(repairs.length)field.repairs=repairs;
+    }
+    return {enabled,point,members,history,witnesses:await this.s.witnesses(id),current:!!current,fields,
       links:links.map(l=>({...l,conditions:JSON.parse(l.conditions)})),
       suggestions:related.map(r=>({...r,cues:JSON.parse(r.cues)}))};
+  }
+  private async inherited(id:string){
+    const row=await this.ledger.findReceipt(id);
+    if(!row)return;
+    const basis=row.envRef;
+    if(!basis)return;
+    const routes=Object.values(JSON.parse(row.routes) as Record<string,Route>);
+    const positions=new Set(routes.flatMap(route=>route.assumed??[]));
+    if(!positions.size)return;
+    const proof=await this.ledger.findReceipt(basis);
+    if(!proof||proof.fence!==row.fence)return;
+    const assumed=this.ledger.query(proof).situation?.filter((_,i)=>positions.has(i));
+    if(assumed?.length!==positions.size)return;
+    return {basis,assumed,current:await inspectEnvironment(this.s,basis,assumed)};
   }
   private async evidence(id:string):Promise<Evidence>{
     const r=await this.ledger.findReceipt(id);
@@ -158,6 +205,11 @@ export class EpisodeManagement {
     const cfg=await this.s.settings();
     const paths:Evidence['paths']=[];
     const q=this.ledger.query(r);
+    if(r.fieldStamp){
+      const book=await vocabulary(this.s,q);
+      if(fieldStamp(book,q.situation)===r.fieldStamp)
+        q[searchState]={area:'audit',workspace:null,book,fieldStamp:r.fieldStamp};
+    }
     const results=JSON.parse(r.result_ids) as Delivery[];
     // Routes are serialized by key. The delivery, not the order of random
     // IDs in that object, defines the positions shown in the feedback UI.
@@ -180,7 +232,7 @@ export class EpisodeManagement {
         [edge.id,r.task_key]):undefined;
       const independent=valid&&!!edge&&await this.ledger.independent(r,route);
       const full=delivery.representation==='full';
-      const canVote=independent&&full&&!own,now=this.s.u.now();
+      const canVote=independent&&full&&!own&&!route.interpreted,now=this.s.u.now();
       // Show the operator what a decision would change in this scenario.
       // A host's use report is deliberately not a vote.
       const project=(vote:number)=>adjusted(edge!.prior,[...votes,{vote,created_at:now}],cfg.halfLifeDays,now);
@@ -205,7 +257,9 @@ export class EpisodeManagement {
     if(r.method==='batch')for(const {id,method,group} of JSON.parse(r.pins) as ReadPin[]){
       if(method&&group!==undefined)(groups[group]??={method,nodeIds:[]}).nodeIds.push(id);
     }
-    return {points,paths,method:r.method,parent:r.parent,children,situation:q.situation,...(groups.length?{groups}:{})};
+    const context=paths.some(p=>p.route.assumed)?await this.inherited(id):undefined;
+    return {points,paths,method:r.method,parent:r.parent,children,situation:q.situation,
+      ...(context?{inherited:{assumed:context.assumed,current:context.current}}:{}),...(groups.length?{groups}:{})};
   }
 
   private async dispatch(a:Exclude<Command,{action:'indexCues'}>):Promise<EpisodeResult<Command['action']>>{
@@ -240,6 +294,14 @@ export class EpisodeManagement {
       case 'list':return this.list(a);
       case 'detail':return this.detail(a.id);
       case 'receipt':return this.evidence(a.recallId);
+      case 'forgetEnvironment':{
+        // Version-bound. Never let a stale tab erase a newer confirmation.
+        const context=await this.inherited(a.recallId);
+        if(!context?.current)return {forgotten:false};
+        const result=await this.db.run('DELETE FROM role_search_environments WHERE basis=?',[context.basis]);
+        return {forgotten:!!result.changes};
+      }
+      case 'defineField':case 'revokeField':return reviewField(this.s,a);
       case 'record':{
         if(!cfg.enabled)denied();
         const members=await this.s.pin(a.members);

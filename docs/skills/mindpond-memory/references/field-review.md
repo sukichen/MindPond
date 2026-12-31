@@ -1,6 +1,6 @@
 ## 接到「记忆审核」的资料委派
 
-用户明确指定本批整理聊天，或者 `memory_identity`、`memory_brief` 返回 `fieldAssignment` 时，先调用下面的操作。此权限仅覆盖这批被选择的资料。
+用户明确指定本批整理聊天，或者 `memory_identity`、`memory_resume` 或 `memory_brief` 返回 `fieldAssignment` 时，先调用下面的操作。此权限仅覆盖这批被选择的资料。
 
 ```json
 {"tool":"memory_curator","arguments":{"action":"field_next"}}

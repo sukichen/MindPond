@@ -185,6 +185,8 @@ export interface MemoryQuery {
 
 export interface SearchResult {
   episodeUse?:'reference'|'check_conditions'|'check_exception';
+  /** Retrieval hints only. Verify locally before using the original. */
+  assumed?:Record<string,string>;
   viaProfile?:{membershipId:string;hops:number};
   sourceWindows?: ReturnType<typeof sourceWindows>;
   routes?:string[];
@@ -224,6 +226,8 @@ export interface RecallResult {
   results: SearchResult[];
 }
 
+export const APPLICABILITY=['applies','excluded','unknown'] as const;
+export const ACTION_CONDITIONS=['met','unmet','unknown'] as const;
 export type RecallDisposition = 'used' | 'rejected' | 'unassessed';
 export interface RecallFeedbackInput {
   recallId: string;
@@ -246,6 +250,8 @@ export interface MemoryFinishInput {
 export interface MemoryUseReportInput {
   reportId: string;
   recallId: string;
+  /** Only an originating role receipt can withdraw its exact assumption. */
+  envMismatch?: boolean;
   runId?: string;
   hostId?: string;
   task: string;
@@ -254,6 +260,8 @@ export interface MemoryUseReportInput {
     memoryId: string;
     disposition: RecallDisposition;
     reason: string;
+    /** Are the prerequisites of the action satisfied, even if a warning helped avoid it? */
+    actionCheck?: {action:string;prerequisites:typeof ACTION_CONDITIONS[number]};
     issue?: 'incorrect' | 'outdated' | 'incomplete' | 'missing_anchor';
     context?: string;
     sourceRefs?: SourceReference[];

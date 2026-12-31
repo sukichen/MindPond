@@ -9,18 +9,18 @@ import { MindPondError } from './errors.js';
 
 const id=z.string().trim().min(1).max(160);
 export const expandShape={
-  supplement:supplementSchema.optional().describe('First recallId reuses situation. Use episode for links, source for detail, next for more, auto if unsure.'),
+  supplement:supplementSchema.optional().describe('Initial brief/search recallId reuses situation. Use episode for links, source for unread text, next for more, auto if unsure.'),
   maxGroups:z.number().int().min(1).max(8).optional().describe('Supplement groups sharing one budget. Default 1.'),
   nodeId:id.optional().describe('Read one complete record. With contextBudgetBytes, returns a budgeted one-item batch.'),
   items:z.array(z.object({
     id,ref:id.optional(),query:z.string().trim().min(1).max(500).optional(),
     mode:z.enum(['related','full']).optional(),
-  }).strict()).min(1).max(8).optional().describe('One selector per id: details[].ref, query for exact passages, or mode related/full.'),
-  recallId:id.optional().describe('Optional preceding search receipt. Skip quotes already shown.'),
+  }).strict()).min(1).max(8).optional().describe('Use result.id and exactly one of details[].ref, query for exact passages, or mode related/full.'),
+  recallId:id.optional().describe('With items, skip previously shown quotes. Supplement needs the initial brief/search receipt.'),
   contextBudgetBytes:z.number().int().min(512).max(2000000).optional(),
 };
 export const expandSchema=z.object(expandShape).strict();
-export const expandDescription='If a summary misses a date, quantity, exception or source, read original evidence. Batch items [{id,ref}] or [{id,query}] across sources. Related returns links only. Stop when supported.';
+export const expandDescription='Fill evidence gaps. Choose nodeId for one original, items with optional recallId for a batch, or supplement + initial brief/search recallId. Related lists links only.';
 type Input=z.infer<typeof expandSchema>;
 type Item=NonNullable<Input['items']>[number];
 

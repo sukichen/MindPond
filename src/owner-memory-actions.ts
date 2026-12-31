@@ -1,6 +1,6 @@
 /** Advanced operations share the exact identity/authorization boundary of the
  * small direct catalog. Schemas are fetched on demand, not repeated in prompts. */
-import {describeCuratorStep} from './core/role-memory-catalog.js';
+import {describeCuratorStep,describeKnowledgeStep} from './core/role-memory-catalog.js';
 import {conciseEntry,duplicatePreview} from './core/mcp-recall.js';
 import { expandDescription, expandShape, expandBatch, normalizeExpansion } from './core/memory-expansion.js';
 import {z} from 'zod';
@@ -69,12 +69,28 @@ export function registerOwnerMemoryActions(api:Options){
     tool:z.string().min(1).max(100),describe:z.boolean().optional(),arguments:z.record(z.string(),z.unknown()).optional()
   },async(a,o,g)=>{
     const entry=operations.get(a.tool);
-    if(!entry||a.tool==='memory_action')throw new MindPondError('invalid_input','Unknown Memory tool or recursive action');
-    if(a.describe&&a.tool==='memory_curator'&&a.arguments&&Object.hasOwn(a.arguments,'forAction')){
-      if(Object.keys(a.arguments).length!==1)throw new MindPondError('invalid_input','Only forAction is needed to describe a curator action.');
-      return describeCuratorStep(entry.schema,a.arguments.forAction);
+    if(!entry||a.tool==='memory_action')throw new MindPondError('invalid_input','Unknown Memory tool or recursive action',{
+      nextAction:'Use memory_capabilities for names. Describe one via memory_action({tool:"memory_knowledge",describe:true}). Run via {tool,arguments:{...}}.'});
+    // Action-based tools also accept an explicit nested describe request.
+    // This is a read-only alias: never infer intent from a write's shape,
+    // pass through extra fields or fall through to execution on a conflict.
+    const steps=a.tool==='memory_knowledge'||a.tool==='memory_curator';
+    const args=a.arguments??{};
+    const nested=steps&&args.action==='describe';
+    if(a.describe||nested){
+      if(nested&&a.describe===false)throw new MindPondError('invalid_input','Conflicting describe flags.');
+      if(steps&&Object.hasOwn(args,'forAction')){
+        const {forAction,space,action,...unused}=args;
+        if(Object.keys(unused).length||!nested&&action!==undefined&&action!==forAction||
+            a.tool==='memory_curator'&&space!==undefined)
+          throw new MindPondError('invalid_input','Use forAction only. Add space only to describe a knowledge observation.',{
+            nextAction:'Use describe:true with arguments:{forAction:"<action name>"}. Omit execution fields.'});
+        return a.tool==='memory_knowledge'?describeKnowledgeStep(entry.schema,forAction,space):
+          describeCuratorStep(entry.schema,forAction);
+      }
+      if(nested&&Object.keys(args).length!==1)throw new MindPondError('invalid_input','Use forAction to select one action.');
+      return {name:a.tool,description:entry.description,inputSchema:z.toJSONSchema(entry.schema)};
     }
-    if(a.describe)return {name:a.tool,description:entry.description,inputSchema:z.toJSONSchema(entry.schema)};
     return execute(a.tool,a.arguments??{},o,g);
   });
   action('memory_dimension_policy','Read configured dimensions, meanings and current classification instructions.',{},async()=>graph.getDimensionPolicy());
@@ -117,7 +133,8 @@ export function registerOwnerMemoryActions(api:Options){
     const node=await graph.getNodeById(a.nodeId,{trackAccess:true,context:scope});
     if(!node)throw new MindPondError('not_found','Memory not found in your knowledge');
     const presented=await graph.memoryOwners.present(node);
-    const recallId=await graph.trackExpansion([{id:node.id,updatedAt:node.updatedAt,content:node.content,representation:'full'}],grants,hostId,window?.source(node),g,true);
+    const recallId=await graph.trackExpansion([{id:node.id,updatedAt:node.updatedAt,content:node.content,representation:'full',
+            sourceRefs:node.sourceRefs,profiles:node.profiles}],grants,hostId,window?.source(node),g,true);
     if(recallId)window?.recalled(recallId,[node]);
     window?.opened(node,recallId);
     return recallId?{...presented,recallId}:presented;

@@ -8,7 +8,7 @@
   --border:#d3deda;
   --ink:#192d2b;
   --text:#344946;
-  --muted:#607470;
+  --muted:#546a65;
   --pine:#087968;
   --deep:#075d52;
   --mint:#e5f4ef;
@@ -35,6 +35,7 @@
 }
 * {box-sizing:border-box}
 [hidden]{display:none!important}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 body {margin:0}
 :where(div,article,section,nav,aside,main,form,header,footer,li){min-width:0}
 :where(h1,h2,h3,h4,h5,h6,p,ul,ol,figure,pre){margin:0}
@@ -80,7 +81,7 @@ h4 {font-size:14px}
   min-height:38px;border-radius:9px;padding:8px 11px;font-size:14px;font-weight:400;line-height:1.45;
   outline:0;transition:border-color .14s,box-shadow .14s;
 }
-:where(input,textarea)::placeholder{color:#80908f;opacity:1}
+:where(input,textarea)::placeholder{color:#63756f;opacity:1}
 :where(input:not([type=checkbox],[type=radio],[type=range],[type=color]),select,textarea):focus{
   outline:0;border-color:#379888;box-shadow:0 0 0 3px #09947b1a;
 }
@@ -157,7 +158,7 @@ dialog[open]{animation:mp-pop .18s cubic-bezier(.2,.8,.3,1)}
 .mp-mark{width:35px;height:35px;color:var(--pine);flex:none}
 .mp-rail>nav{flex:1;overflow-y:auto;overscroll-behavior:contain;padding:2px 13px 12px;scrollbar-width:thin;scrollbar-color:#d4e2de transparent}
 .mp-rail section{display:grid;gap:3px}
-.mp-rail h2{font-size:11px;color:#798985;letter-spacing:.09em;font-weight:550;margin:14px 13px 6px}
+.mp-rail h2{font-size:12px;color:var(--muted);letter-spacing:.07em;font-weight:550;margin:14px 13px 6px}
 .mp-rail section+section{margin-top:8px}
 .mp-rail :is(nav a,footer a,.mp-quick),.mp-palette nav a {
   display:flex;align-items:center;justify-content:flex-start;gap:13px;
@@ -184,7 +185,10 @@ dialog[open]{animation:mp-pop .18s cubic-bezier(.2,.8,.3,1)}
 .mp-palette input,.mp-palette input:focus{border:none;box-shadow:none;padding:4px;font-size:16px}
 .mp-palette button{flex:none;white-space:nowrap;font-size:12px;min-height:27px;padding:2px 6px}
 .mp-palette nav{padding:9px;max-height:55dvh;overflow:auto}
-.mp-palette a span{flex:1;display:flex;align-items:center;justify-content:space-between}
+.mp-palette nav a{height:auto;min-height:45px;padding-block:8px;white-space:normal}
+.mp-palette a span{flex:1;display:flex;align-items:center;justify-content:space-between;gap:4px 10px;flex-wrap:wrap}
+.mp-palette a small{font-size:12px;color:var(--muted);font-weight:450}
+.mp-rail footer a[target=_blank] span::after{content:"↗";font-size:12px;margin-inline-start:6px;color:var(--muted)}
 .mp-palette nav p{padding:14px}
 #notice,#officeNotice,#copyStatus{
   position:fixed;z-index:100;left:auto;bottom:calc(var(--dock) + 20px);right:20px;

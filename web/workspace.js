@@ -80,6 +80,28 @@
     ['管理', [['officeAgents','宿主连接'],['officeSetup','连接设置'],['officeOperations','运行状态'],['log','操作日志']]],
     ['帮助', [['guide','使用说明']]]
   ];
+  // Search what a page lets people do, even if they do not know its name.
+  // Help URLs use only these fixed chapters, never workspace or account data.
+  const purposes={
+    search:['knowledge','写入经验，用自己的话找回记忆'],
+    library:['scopes','查看原文、编辑、勾选和分配记忆'],
+    graph:['knowledge','查看关联路径与经历'],
+    organize:['curate','跨类型关联、整合去重、迁移分类'],
+    review:['feedback','选择资料、审核草案和发布知识'],
+    auto:['curate','设置聊天提醒和自动检索'],
+    usage:['feedback','按会话查找检索、评价和报告遗漏'],
+    dimensions:['curate','管理知识维度与整理提示词'],
+    officeRooms:['rooms','邀请角色、派发任务和查看消息'],
+    officeCharacters:['roles','批准申请、激活聊天和管理分身'],
+    officeProjects:['rooms','安排多个办公室的共享成员'],
+    officeInsights:['insights','核对交付、记忆复盘和消耗'],
+    work:['curate','按个人、会话或团队记录目标与待办'],
+    officeAgents:['start','接入 Codex、OpenCode 等聊天工具'],
+    officeSetup:['start','设置服务地址、效能记录和连接诊断'],
+    officeOperations:['manage','检查服务、存储和备份'],
+    log:['questions','查询记忆变更记录'],
+    guide:['start','查看当前页面的图解指南']
+  };
   const routes = new Map();
   for (const [section,entries] of groups) for (const [id,title] of entries) {
     const surface = id.startsWith('office')?'office':['graph','guide'].includes(id)?id:'memory';
@@ -95,7 +117,8 @@
   const home=base;
   function link(id, text, rail=false) {
     const {title,href,surface}=routes.get(id);
-    const attr=surface===page && page==='office'?' data-app-route="'+id+'"':surface===page && page==='memory'?' data-view="'+id+'"':'';
+    const attr=id==='guide'&&page!=='guide'?' target="_blank" rel="noopener noreferrer"':
+      surface===page && page==='office'?' data-app-route="'+id+'"':surface===page && page==='memory'?' data-view="'+id+'"':'';
     const badge=page==='memory'&&rail&&id==='review'?'<span class="mp-count" id="reviewNavCount" hidden>0</span>':
       page==='office' && rail && ['officeRooms','officeCharacters'].includes(id)
       ? '<span class="mp-count" id="'+(id==='officeRooms'?'officeNavRoomCount':'officeNavPending')+'"'+(id==='officeRooms'?'':' hidden')+'>0</span>':'';
@@ -112,15 +135,32 @@
   const palette=document.createElement('dialog');
   palette.className='mp-palette';
   palette.setAttribute('aria-label','快速跳转');
-  palette.innerHTML='<div>'+icon('search')+'<input type="search" placeholder="输入要打开的页面…" aria-label="查找页面" autocomplete="off" autofocus><button type="button" aria-label="关闭跳转">Esc</button></div><nav aria-label="跳转结果"></nav>';
+  palette.innerHTML='<div>'+icon('search')+'<input type="search" placeholder="想做什么？如去重" aria-label="按页面或用途查找" autocomplete="off" autofocus><button type="button" aria-label="关闭跳转">Esc</button></div><nav aria-label="跳转结果"></nav>';
   root.append(palette);
   const field=palette.querySelector('input'),matches=palette.querySelector('nav');
   let pageId,highlight=0;
+  function syncHelp(){
+    if(page==='guide')return;
+    let chapter=purposes[pageId]?.[0]||'start';
+    if(page==='memory'&&document.querySelector('#memoryAccess:not([hidden])'))chapter='start';
+    if(pageId==='officeRooms'&&document.querySelector('#officeView:not([hidden])')){
+      const tab=document.querySelector('[data-room-tab][aria-selected=true]')?.dataset.roomTab;
+      chapter=({officeMessagePanel:'messages',officeMaterialPanel:'materials',officeTaskPanel:'tasks',
+        officeGuidedTasks:'tasks',officeTaskDashboard:'tasks',officeTimelinePanel:'replay',officeEvidencePanel:'evidence',
+        'officeResource-discussions':'meetings','officeResource-scripts':'materials'})[tab]||chapter;
+    }
+    for(const a of document.querySelectorAll('a[data-page-id=guide]')){
+      a.href=routes.get('guide').href+'#'+chapter;
+      a.title='查看图解指南（在新标签页打开）';
+      a.setAttribute('aria-label','使用说明，在新标签页打开');
+    }
+  }
   function activate(id) {
     const route=routes.get(id);
     if (!route || route.surface!==page) return;
     let changed=id!==pageId;
     pageId=id;
+    syncHelp();
     root.dataset.page=id;
     document.title='MindPond · '+route.title;
     document.getElementById('navGroup').textContent=route.section;
@@ -182,9 +222,14 @@
     links[highlight].scrollIntoView({block:'nearest'});
   }
   field.oninput=()=>{
-    const q=field.value.toLowerCase().trim();
-    matches.innerHTML=[...routes].filter(([id,r])=>(r.section+r.title+id).toLowerCase().includes(q))
-      .map(([id,r])=>link(id,r.title+'<small>'+r.section+'</small>')).join('')||'<p role="status">没有匹配的页面</p>';
+    const terms=field.value.toLowerCase().trim().split(/\s+/);
+    matches.innerHTML=[...routes].filter(([id,r])=>{
+      const content=(r.section+r.title+id+purposes[id][1]).toLowerCase();
+      return terms.every(term=>content.includes(term));
+    }).map(([id,r])=>link(id,r.title+'<small>'+purposes[id][1]+'</small>')).join('')||
+      '<p role="status">没有匹配的页面。可以试试「去重」「评价」或「任务」。</p>';
+    syncHelp();
+    for(const a of matches.querySelectorAll('a:not([target])'))a.removeAttribute('aria-label');
     highlightLink(0);
   };
   field.onkeydown=e=>{
@@ -277,5 +322,5 @@
     }catch{}
     return {};
   }
-  window.MindPondWorkspace={activate,symbol,routes,announce,authMessage,passMemoryLogin,takeMemoryLogin};
+  window.MindPondWorkspace={activate,syncHelp,symbol,routes,announce,authMessage,passMemoryLogin,takeMemoryLogin};
 })();

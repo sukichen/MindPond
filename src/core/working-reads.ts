@@ -7,7 +7,7 @@ export type WorkingRead = {id:string;updatedAt:number;signal:ReadSignal;receipt?
 type Version = Pick<WorkingRead,'id'|'updatedAt'>;
 type Origin='memory_brief'|'memory_search';
 type Shown=Version & {representation?:string;content?:unknown;truncated?:unknown;contentTruncated?:unknown};
-type Proof={version:number;full:boolean;body?:{tool:Origin;digest:string;at:number}};
+type Proof={version:number;full:boolean;body?:{tool?:Origin;digest:string;at:number}};
 // Match JS text exactly, including any unpaired surrogate code units.
 const fingerprint=(text:string)=>createHash('sha256').update(text,'utf16le').digest('hex');
 type Entry = Version & {at:number;signal:ReadSignal|'summary'|'rejected';prompted?:boolean;receipt?:string};
@@ -35,25 +35,39 @@ export class ReadWindow {
       this.entries.delete(first);
     }
   }
+  private seen(row:Version,body:NonNullable<Proof['body']>){
+    const live=this.entries.get(row.id);
+    if(!live||live.updatedAt!==row.updatedAt||live.signal==='rejected'||live.at<=body.at-lifetime)return false;
+    for(const batch of this.receipts.values()){
+      const proof=batch.get(row.id);
+      if(proof?.version===row.updatedAt&&proof.body&&proof.body.at>body.at-lifetime&&proof.body.digest===body.digest)return true;
+    }
+    return false;
+  }
+  // Compare the whole page before registering it. This can only describe
+  // delivery, never visibility in the host, attribution or usefulness.
   recalled(receipt:string,rows:readonly Shown[],tool?:Origin){
+    let repeated=!!tool&&rows.length>0;
     const full=(row:typeof rows[number])=>!row.representation||row.representation==='full';
     this.receipts.set(receipt,new Map(rows.map(r=>{
       const proof:Proof={version:r.updatedAt,full:full(r)};
-      // A version alone cannot establish the text of a presentation.
-      // Keep a fingerprint only for complete, non-trivial direct replies.
-      if(tool&&proof.full&&!r.truncated&&!r.contentTruncated&&typeof r.content==='string'&&Buffer.byteLength(r.content)>512)
-        proof.body={tool,digest:fingerprint(r.content),at:this.now()};
+      // A short or supplemental text may count as a repeat. It is never
+      // eligible for replacing content with a reference on memory_get.
+      if(proof.full&&!r.truncated&&!r.contentTruncated&&typeof r.content==='string'&&r.content)
+        proof.body={tool:tool&&Buffer.byteLength(r.content)>512?tool:undefined,digest:fingerprint(r.content),at:this.now()};
+      if(repeated&&(!proof.body||!this.seen(r,proof.body)))repeated=false;
       return [r.id,proof];
     })));
     if(this.receipts.size>8)this.receipts.delete(this.receipts.keys().next().value!);
     // Rank order is not a use decision. Partial material is not a full read.
     for(const row of [...rows].reverse())this.note(row,full(row)?'presented':'summary',receipt);
+    return repeated;
   }
   // Only the caller can say whether the earlier body is still visible.
   // Authorization and a fresh lookup are required independently on every get.
   reference(receipt:string,row:Version & {content:string}){
     const proof=this.receipts.get(receipt)?.get(row.id),current=this.entries.get(row.id);
-    if(!proof?.body||proof.version!==row.updatedAt||proof.body.at<=this.now()-lifetime||
+    if(!proof?.body?.tool||proof.version!==row.updatedAt||proof.body.at<=this.now()-lifetime||
        current?.updatedAt!==row.updatedAt||current.signal==='rejected'||proof.body.digest!==fingerprint(row.content))return;
     return {tool:proof.body.tool,recallId:receipt,read:'Omit reuseRecallId to read the original.'};
   }

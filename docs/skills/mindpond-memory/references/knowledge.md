@@ -1,5 +1,9 @@
 ## 决定经验属于哪里
 
+长期分工变更或查询本人的公开职责提案时，直接用 `memory_action` 传 `{"tool":"memory_knowledge","arguments":{"action":"profile"}}`。对照现行简介、上次回复和待审稿，保留有效职责，去掉已移交的工作。需要改动时，同一工具传 `action="propose_profile"`、最新 `base` 和 `profile`。`identity`、`duties`、`boundary` 三项描述身份、职责与交付物、权限边界，合计含两个 ` · ` 分隔符不超过 240 个 UTF-8 字节。另在 `basis` 提供精简可核实的依据。不要从临时代班、留言或记忆推定任命。新稿替换待审稿，只有人批准后才更新简介，不会授予权限。
+
+自己以后要检索的经验用 `memory_save`。给整理人员的未发布材料用 `observe`。正式知识库条目用 `save`，新条目 `expectedRevision=0`，按实际用途选 `rule`、`skill` 或 `knowledge`。共享指引需人批准。只查一个操作的参数可传 `{"tool":"memory_knowledge","describe":true,"arguments":{"forAction":"observe","space":"project:示例"}}`。`space` 用实际授权值，图谱工具的 `officeId` 则使用办公室原始编号。
+
 开始工作时读 `memory_brief.approvedLibrary` 返回的标题和版本。用 `memory_action` 调用 `memory_knowledge` 的 `spaces` 核对授权。指定 `space` 访问 `policy`、`list` 和 `get`，按需补读适用条件和例外。只在任务明确指出项目时选择对应项目，不按相似标题跨公司或项目推断归属。
 
 | 范围 | 应当保留的经验 | 注意事项 |

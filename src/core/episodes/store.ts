@@ -297,6 +297,11 @@ export class EpisodeStore {
     if(!members)stale();
     const rules=a.conditions?conditions(a.conditions):p.conditions;
     if((contextual(members)||p.kind==='rule'||p.kind==='skill')&&rules==='[]')invalid('Set conditions for guidance.');
+    // An operator may have changed the proposed facts. A suggestion for
+    // removed or changed evidence must not follow it to a new condition.
+    if(rules!==p.conditions)await this.db.run(`DELETE FROM episode_fields WHERE episode=? AND version=0
+      AND name NOT IN (SELECT incoming.value->>'key' FROM json_each(?) incoming
+        JOIN json_each(?) prior ON prior.value=incoming.value)`,[p.id,rules,p.conditions]);
     const cues:string[]=a.cues??JSON.parse(p.cues),reason=a.reason??p.reason;
     if(!cues.length)invalid('Add a verified trigger before approval.');
     await this.db.run(`UPDATE memory_episodes SET state='active',cues=?,reason=?,conditions=?,revision=revision+1,

@@ -215,14 +215,16 @@ export function officeWorkbench(
   route('/connection-template',async req=>{
     const i=z.object({
       agentId:z.string().min(1).max(128),identityMode:z.enum(['connection','native']),
-      leanCatalog:z.boolean().optional(),contextPlugin:z.boolean().optional(),approvalProfile:codexApprovalProfile.optional()
+      leanCatalog:z.boolean().optional(),contextPlugin:z.boolean().optional(),approvalProfile:codexApprovalProfile.optional(),
+      compactResume:z.boolean().optional(),openCode2:z.boolean().optional()
     }).strict().parse(req.body);
     const agent=await graph.offices.agent(i.agentId,operator);
     if(!agent)throw new MindPondError('not_found','Connection not found');
     const settings=await graph.offices.settings(operator);
     if(!settings.mcpUrl)throw new MindPondError('invalid_input','Save the public MCP address first');
     return officeConnection({host:agent.host,id:agent.id,url:settings.mcpUrl,identityMode:i.identityMode,
-      accountAccess:agent.accountAccess,leanCatalog:i.leanCatalog,contextPlugin:i.contextPlugin,approvalProfile:i.approvalProfile});
+      accountAccess:agent.accountAccess,leanCatalog:i.leanCatalog,contextPlugin:i.contextPlugin,approvalProfile:i.approvalProfile,
+      compactResume:i.compactResume,openCode2:i.openCode2});
   });
   route('/task-registry/assessment',req=>graph.taskRegistry.assess(req.body,operator));
   route('/insights/membership',req=>graph.membershipInsights.run(req.body,operator));
@@ -262,6 +264,11 @@ export function officeWorkbench(
   route('/role/reorganization/preview',req=>graph.roleReorganization.preview(req.body,operator));
   route('/role/reorganization/apply',req=>graph.roleReorganization.apply(z.object({previewId:z.string().uuid()}).strict().parse(req.body).previewId,operator));
   route('/role/continuity',req=>{const {roleId,...input}=continuityReadSchema.extend({roleId:z.string().uuid()}).parse(req.body);return graph.roleContinuity.resume({roleId,human:true},input);});
+  route('/role/continuity/compact',req=>graph.roleContinuity.reviewCompaction(z.object({roleId:z.string().uuid()}).strict().parse(req.body).roleId));
+  route('/role/continuity/compact-clear',req=>{
+    const {roleId,version}=z.object({roleId:z.string().uuid(),version:z.string().uuid()}).strict().parse(req.body);
+    return graph.roleContinuity.clearCompaction(roleId,version);
+  });
   route('/role/continuity/checkpoint',req=>{const {roleId,...input}=continuityCheckpointSchema.extend({roleId:z.string().uuid()}).parse(req.body);return graph.roleContinuity.checkpoint({roleId,human:true},input);});
   route('/role/continuity/assign',req=>{
     const {roleId,...input}=taskAssignmentSchema.extend({roleId:z.string().uuid()}).parse(req.body);

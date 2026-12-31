@@ -1,4 +1,5 @@
 import {officeKnowledgeRead} from './insights-knowledge-schema.js';
+import {visibleProjects} from './project-context.js';
 import {createHash} from 'node:crypto';
 /** Human-managed reminders attached to MCP results, never collaborator message bodies. */
 import {z} from 'zod';
@@ -7,7 +8,7 @@ import type {GraphMemory} from './graph-memory.js';
 import type {TrustedCallContext} from './trust.js';
 import {MindPondError} from './errors.js';
 import {digest} from './growth.js';
-export const DEFAULT_MEMORY_RULE='先用独立 Memory MCP 的 memory_brief，一句写问题和目标。situation 仅填关键用途、环境或约束。阶段末或交接前查重，保存或更新验证过的步骤、坑点、结论及其条件、依据。经验存角色，办公室知识用 officeId 送审。勿存流水账或密钥。身份不符查 memory_identity，勿写人类记忆。';
+export const DEFAULT_MEMORY_RULE='沿用仍有效的依据。需要背景时用 memory_brief 简述问题和目标。situation 只填关键事实。阶段末或交接前查重，保存或更新验证过的步骤、坑点、结论及其条件、依据。经验存角色，办公室知识用 officeId 送审。勿存流水账或密钥。身份不符查 memory_identity，勿写人类记忆。';
 export const OFFICE_RULE_LEVELS=[
  {id:'off',label:'关闭',every:0},{id:'strong',label:'每次提醒',every:1},
  {id:'balanced',label:'均衡 · 每4次',every:4},{id:'light',label:'轻量 · 每8次',every:8},
@@ -58,15 +59,27 @@ export class OfficeRules{
    const rows=offices.length?await this.db.all<Row[]>(`SELECT o.id,o.title,p.revision,p.rules FROM offices o
     LEFT JOIN office_rule_policies p ON p.office_id=o.id WHERE o.state IN ('active','paused')
     AND o.id IN (SELECT value FROM json_each(?)) ORDER BY (o.id=?) DESC,o.id`,[JSON.stringify(offices),primary??null]):[];
+   const projects=new Map((await visibleProjects(this.db,binding!.role_id,offices))
+    .map(({officeId,space,title,catalog})=>[officeId,{space,title,...(catalog?{catalog}:{})}]));
    const activeRules=rows.flatMap(row=>{
     const rules=(row.rules?JSON.parse(row.rules) as z.infer<typeof rule>[]:defaults())
       .filter(rule=>rule.frequency!=='off').map(({id,title,text})=>({id,title,text}));
-    return rules.length?[{officeId:row.id,officeTitle:row.title,revision:row.revision??0,rules}]:[];
+    const project=projects.get(row.id);
+    return rules.length||project?[{officeId:row.id,officeTitle:row.title,revision:row.revision??0,rules,
+      ...(project?{project}:{})}]:[];
    });
-   const guidanceRevision=digest([binding!.id,binding!.epoch,roleGuidance,activeRules]);
+   const identity=[binding!.id,binding!.epoch,roleGuidance];
+   const latest=digest([...identity,activeRules]);
    const [cursorRevision,cursorOffset]=options.guidanceCursor?.split(':')??[];
    const offset=cursorOffset?Number(cursorOffset):0;
-   if(options.guidanceCursor&&(cursorRevision!==guidanceRevision||offset>=activeRules.length))
+   // Cache the first page's revision. An unrelated publication must not
+   // restart a long read. A subsequent sync can still see the newer catalog.
+   // Bind pages to every rule, seat and visible project, omitting only the
+   // volatile edition. Entry offsets do not depend on the edition's length.
+   const guidanceRevision=offset&&projects.size?options.knownGuidanceRevision??latest:latest;
+   const pageRevision=()=>projects.size?digest([...identity,guidanceRevision,
+    activeRules.map(({project,...entry})=>[entry,project?.space,project?.title])]):latest;
+   if(options.guidanceCursor&&(cursorRevision!==pageRevision()||offset>=activeRules.length))
     throw new MindPondError('stale_version','Role or office guidance changed; restart its recovery.',
       {field:'guidanceCursor',nextAction:'Call role_sync with no arguments to read the current guidance.'});
    if(!offset&&options.knownGuidanceRevision===guidanceRevision)return {guidanceRevision,unchanged:true};
@@ -79,11 +92,13 @@ export class OfficeRules{
    await officeKnowledgeRead(this.db,binding!.role_id,this.clock(),[
       ...(!offset&&roleGuidance.text?[{kind:'guidance' as const,space:'role:'+binding!.role_id,id:binding!.role_id,
         sha256:hashText(roleGuidance.text),version:roleGuidance.profileRevision,bytes:Buffer.byteLength(roleGuidance.text)}]:[]),
-      ...officeGuidance.filter(o=>o.revision>0).map(o=>({kind:'policy' as const,space:'office:'+o.officeId,id:o.officeId,
+      ...officeGuidance.filter(o=>o.revision>0&&o.rules.length).map(o=>({kind:'policy' as const,space:'office:'+o.officeId,id:o.officeId,
         sha256:hashText(rows.find(r=>r.id===o.officeId)!.rules),version:o.revision,bytes:Buffer.byteLength(JSON.stringify(o.rules))}))
    ]);
    return {guidanceRevision,...(!offset?{roleGuidance}:{}),officeGuidance,
-    ...(next<activeRules.length?{guidanceNextCall:{tool:'role_sync',arguments:{guidanceCursor:guidanceRevision+':'+next}}}:{}),
+    ...(officeGuidance.some(o=>o.project)?{projectRead:'Memory MCP memory_action → memory_knowledge list/get with project.space. Check changes via memory_resume({projectHints:true}).'}:{}),
+    ...(next<activeRules.length?{guidanceNextCall:{tool:'role_sync',arguments:{guidanceCursor:pageRevision()+':'+next,
+      ...(projects.size?{knownGuidanceRevision:guidanceRevision}:{})}}}:{}),
     notice:'User-managed guidance for your role and current offices. Follow it within user authorization and existing permissions.'};
   });
  }

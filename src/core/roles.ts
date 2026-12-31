@@ -10,13 +10,14 @@ import { digest } from './growth.js';
 import type { TrustedCallContext } from './trust.js';
 import type { OfficeStore } from './office.js';
 import { previewText, jsonBytes } from './office-context.js';
-import { messageState, messageStateSql } from './office-message-state.js';
+import { mailboxSnapshot, mailboxGuide, messageState, messageStateSql } from './office-message-state.js';
 import { BUILDING_INSTRUCTIONS } from './office-building.js';
 import { readRoleReplyWaitPolicy } from './office-reply-wait-policy.js';
 import { deleteRoleData, deleteOfficeData } from './office-deletion.js';
 
 type Row = Record<string, any>;
 export const ROLE_INSTRUCTIONS = BUILDING_INSTRUCTIONS;
+export const CONTACT_INTRO_BYTES=240;
 export const MAX_ROLE_GUIDANCE_BYTES=2048;
 
 // All role-binding queries using this predicate alias role_bindings as b.
@@ -292,7 +293,7 @@ export class RoleStore {
           await this.event(null, 'application_cancelled', { applicationId: row.id });
           return { applicationId: row.id, state: 'cancelled', revision: row.revision+1 };
         }
-        if (await this.binding(actor, false)) fail('This session already has a character; user edits its profile in the workbench','invalid_input');
+        if (await this.binding(actor, false)) fail('Already bound. To suggest lasting changes use Memory MCP memory_action → memory_knowledge action profile. A human reviews them.','invalid_input');
         if (await this.db.get('SELECT 1 FROM role_applications WHERE principal=? AND connector_id=? AND runtime_id=? AND state=?', [actor.principal, actor.agentId, actor.runtimeId, 'pending'])) fail('An application is already pending; call role_sync','invalid_input');
         const count = await this.db.get<Row>("SELECT COUNT(*) n FROM role_applications WHERE principal=? AND state='pending'", [actor.principal]);
         if (count!.n >= 100) fail('Pending application limit reached', 'invalid_input');
@@ -364,7 +365,7 @@ export class RoleStore {
     }
     return results;
   }
-  async sync(a?: TrustedCallContext) {
+  async sync(a?: TrustedCallContext,resetEnvironment=false) {
     const actor = this.actor(a);
     const b = await this.binding(actor, false, true);
     if (!b) {
@@ -373,23 +374,35 @@ export class RoleStore {
         CASE WHEN f.archived_at IS NULL THEN 'returned' ELSE 'archived' END state
         FROM role_bindings b JOIN role_clone_returns f ON f.role_id=b.role_id
         WHERE b.runtime_id=? AND b.connector_id=? AND b.principal=?`,[actor.runtimeId,actor.agentId,actor.principal]);
-      return { lastReturn, state: application?.state==='approved'?'unregistered':application?.state ?? 'unregistered', identity: null, application: application ?? null, instructions: ROLE_INSTRUCTIONS };
+      return { lastReturn, state: application?.state==='approved'?'unregistered':application?.state ?? 'unregistered', identity: null, application: application ?? null, instructions: 'No active role or role inbox here. For role work ask the user to activate an existing role or approve an application. Apply only on request. Host supplies identity. Never pass credentials.' };
     }
+    // A full recovery invalidates only this live binding. Polling, paging
+    // and ordinary identity probes must not discard a role's environment.
+    if(resetEnvironment)await this.write(async()=>{
+      await this.db.run(`DELETE FROM role_search_epochs WHERE binding=? AND EXISTS
+        (SELECT 1 FROM role_bindings WHERE id=? AND epoch=? AND state='active')`,[b.id,b.id,b.epoch]);
+    });
     const officePage = await this.rooms({},actor);
     const contactPage = await this.contacts({}, actor);
-    const processing=await this.db.all("SELECT m.id messageId,m.office_id officeId,s.taken_at takenAt FROM role_messages m JOIN role_message_states s ON s.message_id=m.id WHERE m.recipient=? AND s.state='processing' ORDER BY m.seq LIMIT 21",[b.role_id]);
+    const {attention:counts,processing}=await mailboxSnapshot(this.db,b.role_id,{preview:true});
     const controlRequests=await this.db.all("SELECT id,action,reason,requested_at FROM office_control_requests WHERE role_id=? AND state='requested' ORDER BY requested_at LIMIT 20",[b.role_id]);
     const discussions = await this.discussionStatus?.(actor);
-    const waitRecovery = discussions?.active || discussions?.activeUnavailable || controlRequests.length ? [] : await this.recoverWaits(b);
+    const interrupted=!!(discussions?.active||discussions?.activeUnavailable||controlRequests.length);
+    const {attention,hint}=mailboxGuide(counts,!interrupted);
+    const waitRecovery=interrupted?[]:await this.recoverWaits(b);
     const clone=await this.cloneStatus?.(b.role_id);
     return { state: 'active', clone:clone?.lineage||clone?.returns.packages?clone:undefined, discussions, identity: await this.badge(actor, b), controlRequests,waitRecovery, assignments:officePage.rooms, officesHasMore:officePage.hasMore, officesNextAfterId:officePage.nextAfterId, contacts:contactPage.contacts, contactsHasMore:contactPage.hasMore, contactsNextAfterId:contactPage.nextAfterId,
-      processing:processing.slice(0,20),processingHasMore:processing.length>20,resume:{mcp:'memory',tool:'memory_resume',next:'Read current role working state on the separate Memory MCP before continuing. Follow its pages, check new messages and verify linked versions; do not infer unrecorded progress.'},instructions: ROLE_INSTRUCTIONS };
+      attention,processing,processingHasMore:attention.processingMessages>processing.length,
+      resume:{mcp:'memory',tool:'memory_resume',arguments:{},next:controlRequests.length?'Honor controls via office_host before acting.':
+        discussions?.active||discussions?.activeUnavailable?'During discussions honor communication limits. Recover work on Memory MCP.':
+        'On recovery start with {}. Follow nextCursor if returned. '+hint},
+      instructions:ROLE_INSTRUCTIONS };
   }
   async contacts(i:Row,a?:TrustedCallContext){
     const actor=this.actor(a),b=await this.binding(actor);
     const rows=await this.db.all<Row[]>(`SELECT r.id roleId,r.name,r.introduction FROM character_roles r WHERE r.state='active' AND r.id<>? AND r.id>? AND (r.principal=? OR EXISTS(SELECT 1 FROM role_links l WHERE l.sender=? AND l.recipient=r.id)) ORDER BY r.id LIMIT ?`,[b!.role_id,i.afterId??'',actor.principal,b!.role_id,(i.limit??20)+1]);
     const contacts:Row[]=[];const budget=i.contextBudgetBytes??8192;
-    for(const row of rows.slice(0,i.limit??20)){const summary={...row,introduction:previewText(row.introduction,240),introductionTruncated:Buffer.byteLength(row.introduction)>240};if(jsonBytes([...contacts,summary])>budget)break;contacts.push(summary);}
+    for(const row of rows.slice(0,i.limit??20)){const summary={...row,introduction:previewText(row.introduction,CONTACT_INTRO_BYTES),introductionTruncated:Buffer.byteLength(row.introduction)>CONTACT_INTRO_BYTES};if(jsonBytes([...contacts,summary])>budget)break;contacts.push(summary);}
     return {contacts,hasMore:rows.length>contacts.length,nextAfterId:contacts.at(-1)?.roleId??i.afterId??'',contextBudget:{limit:budget,used:jsonBytes(contacts),unit:'utf8_bytes',appliesTo:'contacts'}};
   }
   async contact(roleId:string,a?:TrustedCallContext){

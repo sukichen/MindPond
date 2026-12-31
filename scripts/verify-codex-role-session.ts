@@ -30,7 +30,7 @@ async function rpc(method:string,params:any){
   });
 }
 async function start(){
-  child=spawn(binary!,['--no-daemon','app-server','--stdio'],{cwd:dir,env:{PATH:process.env.PATH,HOME:dir,CODEX_HOME:dir,RUST_LOG:'error',MINDPOND_FIXTURE_CODEX_TOKEN:token},stdio:['pipe','pipe','pipe']});
+  child=spawn(binary!,['app-server','--stdio'],{cwd:dir,env:{PATH:process.env.PATH,HOME:dir,CODEX_HOME:dir,RUST_LOG:'error',MINDPOND_FIXTURE_CODEX_TOKEN:token},stdio:['pipe','pipe','pipe']});
   child.stderr.on('data',v=>logs=(logs+v).slice(-6000));
   const lines=createInterface({input:child.stdout});lines.on('line',line=>{
     let r:any;try{r=JSON.parse(line);}catch{return;}
@@ -61,7 +61,14 @@ try{
     const app=await tool(id,'mindpond_office','role_application',{action:'submit',name:'Fictional Codex '+label,introduction:'Installed harness isolation regression',reason:'No model inference',key:'apply'});
     const role=await approveRole(graph, app, admin);roles.push(role.roleId);
     const sync=await tool(id,'mindpond_office','role_sync');assert.equal(sync.identity.roleId,role.roleId);assert.equal(sync.identity.bindingMode,'codex_metadata');
-    for(const endpoint of ['mindpond_memory','mindpond_local']){const identity=await tool(id,endpoint,'memory_identity');assert.equal(identity.owner.id,role.roleId);assert.equal(identity.identity.bindingId,sync.identity.bindingId);assert.equal(identity.identity.protocol,'mindpond.layered-memory.v2');assert.equal(identity.identity.unidentifiedCallsDenied,true);}
+    for(const endpoint of ['mindpond_memory','mindpond_local']){const identity=await tool(id,endpoint,'memory_identity');assert.equal(identity.owner.id,role.roleId);assert.equal(identity.identity.bindingId,sync.identity.bindingId);assert.equal(identity.identity.protocol,'mindpond.layered-memory.v2');assert.equal(identity.identity.unidentifiedCallsDenied,true);
+      const restored=await tool(id,endpoint,'memory_resume');
+      assert.equal(restored.pondId,sync.pondId);
+      assert.equal(restored.identity.protocol,'mindpond.chat-identity.v1');
+      for(const field of ['roleId','bindingId','bindingEpoch'])
+        assert.equal(restored.identity[field],sync.identity[field]);
+      assert.deepEqual(restored.identity.chat,{source:'codex',id});
+    }
   }
   assert.notEqual(threads[0],threads[1]);assert.notEqual(roles[0],roles[1]);
   const saved=await tool(threads[0],'mindpond_local','memory_save',{content:'Fictional Codex A private knowledge',idempotencyKey:'save'});
@@ -72,12 +79,15 @@ try{
   const foreign=await rpc('mcpServer/tool/call',{threadId:threads[1],server:'mindpond_memory',tool:'memory_get',arguments:{nodeId:saved.id}});assert(foreign.isError,'B cannot read A knowledge');
   await rpc('config/mcpServer/reload',{});
   assert.equal((await tool(threads[0],'mindpond_office','role_sync')).identity.roleId,roles[0]);
-  assert.equal((await tool(threads[0],'mindpond_memory','memory_get',{nodeId:saved.id})).content,'Fictional Codex A private knowledge');
+  const read=await tool(threads[0],'mindpond_memory','memory_get',{nodeId:saved.id});
+  assert.equal(read.content,'Fictional Codex A private knowledge');
+  assert(read.recallId);
   const lookup=await tool(threads[0],'mindpond_memory','memory_search',{query:'Fictional Codex A private knowledge'});
   const info:any=await graph.manageUsage({action:'detail',itemId:lookup.recallId},admin);
   assert.equal(info.context.sessionSource,'codex');assert.equal(info.context.sessionId,threads[0]);
   const trace:any=await graph.manageUsage({action:'session',recallId:lookup.recallId},admin);
-  assert.deepEqual(trace.timeline.map((t:any)=>t.recallId),[brief.recallId]);
+  assert.deepEqual(trace.timeline.map((t:any)=>t.recallId),[brief.recallId,read.recallId]);
+  assert(!trace.timeline.some((t:any)=>t.recallId===other.recallId));
   assert.deepEqual(trace.scenes,[]);
   console.log('PASS Codex feedback: same-thread local and HTTP recalls across reload, other chat excluded');
   console.log('PASS installed Codex: two real threads over one configuration, native per-call threadId beats old header, separate Office/Memory and local stdio identities, local-save attribution, private knowledge fencing and real MCP reload; no model inference');

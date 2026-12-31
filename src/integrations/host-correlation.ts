@@ -1,9 +1,11 @@
 /** Authenticated per-call correlation for hosts that multiplex MCP across chats.
  * No secret enters prompts. Bind the proof to the exact tool and arguments. */
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import {modelLabel} from '../core/run-environment.js';
 import {reminderHooks} from './opencode-reminders.js';
-import {compactMemoryTurn} from './opencode-context.js';
+import {openCodeContextSource} from './opencode-context.js';
+import {compactEndpoint,compactTransportSource,type CompactHost} from './compact-host.js';
+import {openCodeCompaction,subscribeCompactions} from './opencode-compaction.js';
 import { MindPondError } from '../core/errors.js';
 /** Host-supplied per-call metadata. Codex emits threadId (not sessionId):
  * forked chats can share a session tree but must have separate role bindings.
@@ -26,10 +28,10 @@ export function hostChatIdentity(meta?: Record<string, unknown>) {
     return identity;
 }
 export function canonical(value: any): string { return JSON.stringify(value === null || typeof value !== 'object' ? value : Array.isArray(value) ? value.map(v => JSON.parse(canonical(v))) : Object.fromEntries(Object.keys(value).sort().filter(k => value[k] !== undefined).map(k => [k, JSON.parse(canonical(value[k]))]))); }
-export function signHostSession(sessionId: string, tool: string, args: any, token: string, now = Date.now(), model?:unknown) {
+export function signHostSession(sessionId: string, tool: string, args: any, token: string, now = Date.now(), model?:unknown,workspace?:string) {
     const copy = { ...args };
     delete copy.hostContext;
-    const payload = Buffer.from(JSON.stringify({ v: 1, sessionId, tool, model, digest: createHash('sha256').update(canonical(copy)).digest('hex'), at: now })).toString('base64url');
+    const payload = Buffer.from(JSON.stringify({ v: 1, sessionId, tool, model, workspace, digest: createHash('sha256').update(canonical(copy)).digest('hex'), at: now })).toString('base64url');
     return payload + '.' + createHmac('sha256', token).update(payload).digest('base64url');
 }
 export function verifiedHostCall(proof: unknown, tool: string, args: any, token: string, now = Date.now()) {
@@ -53,7 +55,35 @@ export function verifiedHostCall(proof: unknown, tool: string, args: any, token:
     delete copy.hostContext;
     if (p.v !== 1 || typeof p.sessionId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(p.sessionId) || p.tool !== tool || !Number.isFinite(p.at) || p.at > now + 60000 || p.at < now - 300000 || p.digest !== createHash('sha256').update(canonical(copy)).digest('hex'))
         throw bad();
-    return {sessionId:p.sessionId as string,model:p.model as unknown};
+    const workspace=workspaceMark(p.workspace);
+    return {sessionId:p.sessionId as string,model:p.model as unknown,...(workspace?{workspace}:{})};
+}
+export function workspaceMark(raw:unknown){
+    return typeof raw==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(raw)?raw:undefined;
+}
+
+// This function also ships in the standalone plugin. Only an opaque,
+// per-chat random marker leaves this process. It can veto a stale hint,
+// never supply conditions, identify an actor or establish permissions.
+export function searchWorkspaces(host?:{directory?:string;worktree?:string;project?:{id?:string}}){
+    const active=new Map<string,{location:string;mark:string}>();
+    return (id:string,tool:string,args:any,context?:{directory?:string;worktree?:string})=>{
+        if(tool==='memory_action'){if(args?.describe)return;tool=args?.tool;args=args?.arguments;}
+        if(tool!=='memory_brief'&&tool!=='memory_search'&&tool!=='memory_expand')return;
+        // Some OpenCode releases expose the current working directory on
+        // execution. Use only host context, never the tool's arguments.
+        const directory=context?.directory??host?.directory;
+        const worktree=context?.worktree??host?.worktree;
+        if(!id||typeof directory!=='string'||!directory){active.delete(id);return;}
+        const prior=active.get(id);
+        if(!prior&&(tool==='memory_expand'||args?.env!=='remember'))return;
+        const location=JSON.stringify([directory,worktree,host?.project?.id]);
+        if(prior?.location===location)return prior.mark;
+        if(!prior&&active.size>=128)active.delete(active.keys().next().value!);
+        const mark=randomUUID();
+        active.set(id,{mark,location});
+        return mark;
+    };
 }
 export function verifyHostSession(proof:unknown,tool:string,args:any,token:string,now=Date.now()){
     return verifiedHostCall(proof,tool,args,token,now).sessionId;
@@ -125,20 +155,26 @@ export function renderOpenCodeSessionPlugin(options: {
     tokenEnv?: string;
     prefixes?: string[];
     compactContext?: boolean;
+    compactResume?:CompactHost;
 } = {}) {
+    if(options.compactResume)compactEndpoint(options.compactResume);
     if (options.tokenEnv && !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(options.tokenEnv) || options.prefixes?.some(p => !/^[A-Za-z0-9_.-]+_$/.test(p)))
         throw Error('Invalid host plugin configuration');
-    return `import {createHash,createHmac} from 'node:crypto';
+    const context=openCodeContextSource();
+    return `import {createHash,createHmac,randomUUID} from 'node:crypto';
 ${canonical.toString()}
 ${signHostSession.toString()}
-${[openCodeModels,compactMemoryTurn].some(fn=>fn.toString().includes('__name('))?'const __name=fn=>fn;':''}
+${options.compactResume||openCodeModels.toString().includes('__name(')||context.includes('__name(')?'const __name=fn=>fn;':''}
 ${modelLabel.toString()}
 ${openCodeModels.toString()}
+${searchWorkspaces.toString()}
 ${usageHook.toString()}
-${compactMemoryTurn.toString()}
+${context}
+${options.compactResume?compactTransportSource()+'\n'+openCodeCompaction.toString():''}
 export default async function(host){
- const models=openCodeModels(),usage=usageHook(config);
+ const models=openCodeModels(),usage=usageHook(config),workspace=searchWorkspaces(host);
  const configured=${JSON.stringify(options)};let cached,last=0;
+ ${options.compactResume?"const compact=openCodeCompaction(host,compactSender(configured.compactResume,'opencode',signHostSession));":''}
  async function config(){if(!cached||Date.now()-last>2000){const response=await host.client.config.get();if(response.error)throw Error('Cannot read host MCP configuration');cached=response.data;last=Date.now();}return cached;}
  return {
  "chat.message":async input=>models.clear(input.sessionID),
@@ -152,7 +188,8 @@ export default async function(host){
    }catch{/* Keep unrecognized host output intact. */}
  },
  "chat.params":async input=>models.select(input),
- "event":async({event})=>{if(event.type==='session.idle')models.clear(event.properties.sessionID);await usage(event);},
+ ${options.compactResume?'"experimental.session.compacting":compact.start,':''}
+ "event":async({event})=>{if(event.type==='session.idle')models.clear(event.properties.sessionID);${options.compactResume?'await Promise.all([compact.event(event).catch(()=>{}),usage(event)]);':'await usage(event);'}},
  "tool.execute.before":async(input,output)=>{
   let prefix=(configured.prefixes||[]).find(p=>input.tool.startsWith(p));
   let token=configured.tokenEnv&&process.env[configured.tokenEnv];
@@ -166,9 +203,26 @@ export default async function(host){
    token=authorization.slice(7).replace(/\{env:([^}]+)\}/g,(_m,name)=>process.env[name]||'');
   }
   if(!token)throw Error('MindPond host credential is missing; configure it outside chat');
-  output.args.hostContext=signHostSession(input.sessionID,input.tool.slice(prefix.length),output.args,token,Date.now(),models.get(input.sessionID));
+  const tool=input.tool.slice(prefix.length);
+  output.args.hostContext=signHostSession(input.sessionID,tool,output.args,token,Date.now(),models.get(input.sessionID),workspace(input.sessionID,tool,output.args,input));
  }};
 }
+`;
+}
+
+/** Version 2 supplies the native session ID on MCP calls. Only the event
+ * subscription is needed. This plugin does not replace its summary prompt. */
+export function renderOpenCode2Compaction(config:CompactHost){
+  compactEndpoint(config);
+  return `import {createHash,createHmac} from 'node:crypto';
+const __name=fn=>fn;
+${canonical.toString()}
+${signHostSession.toString()}
+${compactTransportSource()}
+${subscribeCompactions.toString()}
+export default {id:'mindpond-compact-${createHash('sha256').update(config.url+config.tokenEnv).digest('hex').slice(0,12)}',
+  setup(ctx){return subscribeCompactions(ctx,compactSender(${JSON.stringify(config)},'opencode',signHostSession));}
+};
 `;
 }
 

@@ -8,12 +8,18 @@ import {denied,invalid,scopeOf,stale} from './knowledge-policy.js';
 
 export type Access=ReturnType<typeof memoryAccess>;
 export type Chat={access:Access,guard:()=>Promise<void>};
-export type Operation='publication'|'office_save'|'office_update'|'office_link'|'collection';
+export type Operation='publication'|'office_save'|'office_update'|'office_link'|'collection'|'profile';
 export type Review={
   id:string,space:string,author:string,op:Operation,request:string,fence:string,signature:string,
   state:'pending'|'approved'|'rejected',title:string,created:number,decision:string|null,decided:number|null,receipt:string|null
 };
 export type Authority={assignments?:string[],stamp:string};
+
+// The legacy table has a three-state CHECK. Automatic closure is a
+// non-publication with an explicit cause, never a human rejection signal.
+const expire=(role:string)=>`UPDATE knowledge_reviews SET state='rejected',
+  receipt='{"closedAs":"expired"}',decided=CAST(unixepoch('subsec')*1000 AS INTEGER)
+  WHERE op='profile' AND state='pending' AND space='role:'||${role};`;
 
 export async function initReview(db:Database){
   await db.exec(`
@@ -27,6 +33,25 @@ export async function initReview(db:Database){
       state TEXT NOT NULL CHECK(state IN ('pending','approved','rejected')),decision TEXT,decided INTEGER,receipt TEXT);
     CREATE INDEX IF NOT EXISTS reviews_by_status ON knowledge_reviews(state,space,created);
     CREATE UNIQUE INDEX IF NOT EXISTS review_open ON knowledge_reviews(signature) WHERE state='pending';
+    CREATE TABLE IF NOT EXISTS knowledge_review_aliases(
+      token TEXT PRIMARY KEY,signature TEXT NOT NULL,review_id TEXT NOT NULL REFERENCES knowledge_reviews(id) ON DELETE CASCADE);
+    CREATE INDEX IF NOT EXISTS review_alias_owner ON knowledge_review_aliases(review_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS one_open_profile ON knowledge_reviews(space)
+      WHERE op='profile' AND state='pending';
+    CREATE INDEX IF NOT EXISTS profile_history ON knowledge_reviews(space) WHERE op='profile';
+    CREATE TRIGGER IF NOT EXISTS profile_role_changed AFTER UPDATE OF revision,state,introduction,name ON character_roles
+      WHEN OLD.revision<>NEW.revision OR OLD.state<>NEW.state OR OLD.introduction<>NEW.introduction OR OLD.name<>NEW.name
+      BEGIN ${expire('OLD.id')} END;
+    CREATE TRIGGER IF NOT EXISTS profile_binding_changed AFTER UPDATE OF role_id,state,epoch ON role_bindings
+      WHEN OLD.state='active' AND (NEW.role_id<>OLD.role_id OR NEW.state<>'active' OR NEW.epoch<>OLD.epoch)
+      BEGIN ${expire('OLD.role_id')} END;
+    CREATE TRIGGER IF NOT EXISTS profile_binding_removed AFTER DELETE ON role_bindings WHEN OLD.state='active'
+      BEGIN ${expire('OLD.role_id')} END;
+    CREATE TRIGGER IF NOT EXISTS profile_host_changed AFTER UPDATE OF revision,state ON office_agents
+      WHEN NEW.revision<>OLD.revision OR NEW.state<>OLD.state
+      BEGIN UPDATE knowledge_reviews SET state='rejected',receipt='{"closedAs":"expired"}',
+        decided=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE op='profile' AND state='pending'
+        AND author IN (SELECT role_id FROM role_bindings WHERE connector_id=OLD.id AND state='active'); END;
     CREATE TABLE IF NOT EXISTS knowledge_endorsements(
       asset TEXT PRIMARY KEY REFERENCES knowledge_assets(id) ON DELETE CASCADE,revision INTEGER NOT NULL,
       review_id TEXT REFERENCES knowledge_reviews(id),at INTEGER NOT NULL);
@@ -53,7 +78,7 @@ export async function initReview(db:Database){
   `);
   // Space owners live in three different tables. Match the hard-delete
   // lifecycle of knowledge_assets without erasing another space's history.
-  for(const [kind,table] of [['role','character_roles'],['office','offices'],['project','office_projects']]){
+  for(const [kind,table] of [['role','character_roles'],['office','offices'],['project','office_projects'],['shared','knowledge_shared']]){
     await db.exec(`
       CREATE TRIGGER IF NOT EXISTS review_${kind}_remove AFTER DELETE ON ${table} BEGIN
         DELETE FROM knowledge_field_jobs WHERE space='${kind}:'||OLD.id;
@@ -91,9 +116,32 @@ export async function authority(db:Database,graph:GraphMemory,space:string,acces
   return {assignments,stamp:digest({owner,binding,acl,seats})};
 }
 
+// A shared library has its own ACL. It has no office seats, field jobs
+// or implicit access from an office/project with the same name.
+export async function publicationAuthority(db:Database,graph:GraphMemory,space:string,access:Access){
+  if(!space.startsWith('shared:'))return authority(db,graph,space,access);
+  const role=access.owner;
+  if(role.kind!=='agent')denied();
+  const actor=await graph.memoryOwners.role(role.id);
+  const binding=await graph.memoryOwners.roleBinding(role.id);
+  if(!binding)denied();
+  const grant=await db.get(`SELECT s.id,a.level,a.revision,h.revision hostRevision
+    FROM knowledge_shared s JOIN knowledge_acl a ON a.space='shared:'||s.id
+    JOIN office_agents h ON h.id=? AND h.principal=? AND h.state='active'
+    WHERE a.space=? AND a.role_id=? AND a.level IN ('contribute','maintain')`,
+    [binding.connector_id,actor.principal,space,role.id]);
+  if(!grant)denied();
+  return {assignments:access.assignmentIds(),stamp:digest({binding,grant})};
+}
+
+export function reviewState(row:Pick<Review,'op'|'state'|'receipt'>){
+  return row.op==='profile'&&row.state==='rejected'&&row.receipt?JSON.parse(row.receipt).closedAs??row.state:row.state;
+}
+export function reviewToken(space:string,author:string,op:Operation,key:string){return digest({space,author,op,key});}
 export function reviewReceipt(row:Review){
-  return {reviewId:row.id,space:row.space,state:row.state,pendingReview:row.state==='pending',
-    published:row.state==='approved',...(row.receipt?JSON.parse(row.receipt):{}),
+  const {withdrawBase:_base,closedAs:_closure,...receipt}=row.receipt?JSON.parse(row.receipt):{};
+  return {reviewId:row.id,space:row.space,state:reviewState(row),pendingReview:row.state==='pending',
+    published:row.state==='approved',...receipt,
     ...(row.state==='pending'?{nextAction:'Wait for human review in 记忆审核. Do not treat this draft as published.'}:{})};
 }
 export async function enqueue(db:Database,now:number,space:string,author:string,op:Operation,
@@ -101,11 +149,31 @@ export async function enqueue(db:Database,now:number,space:string,author:string,
   const request=stableJSON(body),fence=stableJSON(auth);
   if(Buffer.byteLength(request)>512*1024)invalid('Split the proposal into smaller, independently reviewable changes.');
   const signature=digest({space,author,op,request,fence});
-  const token=key?digest({space,author,op,key}):null;
-  const prior=await db.get<Review>("SELECT * FROM knowledge_reviews WHERE token=? OR (state='pending' AND signature=?)",[token,signature]);
-  if(prior){
-    if(prior.signature!==signature)throw new MindPondError('idempotency_conflict','This review key already identifies a different proposal or grant.');
-    return reviewReceipt(prior);
+  const token=key?reviewToken(space,author,op,key):null;
+  if(token){
+    const prior=await db.get<Review&{submitted:string}>(`SELECT *,signature submitted FROM knowledge_reviews WHERE token=?
+      UNION ALL SELECT r.*,k.signature submitted FROM knowledge_review_aliases k JOIN knowledge_reviews r ON r.id=k.review_id
+      WHERE k.token=?`,[token,token]);
+    if(prior){
+      if(prior.submitted!==signature)throw new MindPondError('idempotency_conflict','This review key already identifies a different proposal or grant.');
+      return reviewReceipt(prior);
+    }
+  }
+  const same=await db.get<Review>("SELECT * FROM knowledge_reviews WHERE state='pending' AND signature=?",[signature]);
+  if(same)return reviewReceipt(same);
+  // A new retry key is not a new publication. Match only open, identical
+  // changes by this author with the same grant and revision. Preserve each
+  // caller's retry contract even after the operator decides. Never merge
+  // observations, linked graph operations or similar-looking text.
+  if(op==='publication'){
+    const equivalent=await db.get<Review>(`SELECT * FROM knowledge_reviews
+      WHERE state='pending' AND op='publication' AND space=? AND author=? AND title=? AND fence=?
+        AND json_remove(request,'$.key')=json_remove(?,'$.key') ORDER BY rowid ASC LIMIT 1`,
+      [space,author,title.slice(0,160),fence,request]);
+    if(equivalent){
+      if(token)await db.run('INSERT INTO knowledge_review_aliases VALUES(?,?,?)',[token,signature,equivalent.id]);
+      return reviewReceipt(equivalent);
+    }
   }
   // A lost-response retry may arrive after approval advanced the version.
   // The original authority and payload still have to match exactly.
@@ -116,10 +184,10 @@ export async function enqueue(db:Database,now:number,space:string,author:string,
   return reviewReceipt((await db.get<Review>('SELECT * FROM knowledge_reviews WHERE id=?',[id]))!);
 }
 
-export async function decide(db:Database,row:Review,now:number,note:string,receipt?:object){
+export async function decide(db:Database,row:Review,now:number,note:string,receipt?:object,reply?:string){
   const state=receipt?'approved':'rejected';
   const result=await db.run(`UPDATE knowledge_reviews SET state=?,decision=?,decided=?,receipt=?
-     WHERE id=? AND state='pending' AND signature=?`,[state,note,now,receipt?stableJSON(receipt):null,row.id,row.signature]);
+     WHERE id=? AND state='pending' AND signature=?`,[state,note,now,receipt?stableJSON(receipt):reply?stableJSON({reply}):null,row.id,row.signature]);
   if(result.changes!==1)stale();
   return {reviewId:row.id,state,...receipt};
 }

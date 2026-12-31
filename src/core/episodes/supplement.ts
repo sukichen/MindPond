@@ -8,11 +8,14 @@ import type {CueQuery} from './cue-index.js';
 import type {RecallHistory} from '../graph-recall-history.js';
 import {type Grants,EpisodeLedger,type Tail,type ReadPin} from './ledger.js';
 import {denied,entrances,invalid,relevance,stale,tokens,type Delivery,type SupplementMode,type ReadMethod} from './model.js';
-import {episodeRank,routes,supported,units,warning,type Request} from './retrieve.js';
+import {episodeRank,interpretations,routes,sharedOccurrence,supported,units,warning,type Request} from './retrieve.js';
 import {usable} from './store.js';
+import {assumptions,searchState} from './environment.js';
+import {distinguishingField,fieldStamp,vocabulary} from './fields.js';
 
 export type SupplementInput={recallId:string;supplement:SupplementMode;contextBudgetBytes?:number;maxGroups?:number};
-type Sent={representation?:string;content?:unknown;evidence?:string[];offsets?:number[]};
+type OriginalFields=Pick<MemoryNode,'sourceRefs'|'profiles'>;
+type Sent=OriginalFields & {representation?:string;content?:unknown;evidence?:string[];offsets?:number[]};
 export type Metadata=(hit:SearchResult)=>Promise<ReturnType<typeof conciseEntry>>;
 type Entry=Omit<ReturnType<typeof conciseEntry>,'content'>&{
   representation:'full'|'excerpts';content?:string;evidence?:string[];
@@ -35,7 +38,7 @@ function choose(options:Packet[][],automatic:boolean,vectors:Set<string>[],seen:
   return options.shift();
 }
 const bytes=(results:Entry[])=>Buffer.byteLength(JSON.stringify({results}));
-const key=(n:MemoryNode)=>n.id+'/'+n.updatedAt;
+const key=(n:Pick<MemoryNode,'id'|'updatedAt'>)=>n.id+'/'+n.updatedAt;
 
 function packet(hit:SearchResult,method:ReadMethod,vectors:Set<string>[],budget:number,previous:[number,number][],
   metadata:ReturnType<typeof conciseEntry>,continueSource:boolean){
@@ -163,7 +166,7 @@ export class Supplements {
       }
       const options:Packet[][]=[];
       let requiredBytes:number|undefined;
-      const consider=async(hit:SearchResult,method:ReadMethod)=>{
+      const consider=async(hit:SearchResult,method:ReadMethod,target=options)=>{
         if(full.has(key(hit.node)))return false;
         const metadata=present?await present(hit):conciseEntry(hit);
         const result=packet(hit,method,vectors,budget,shown.get(key(hit.node))??[],metadata,mode==='source');
@@ -177,13 +180,32 @@ export class Supplements {
           const novel=[...terms].filter(t=>!priorTerms.has(t)).length;
           if(terms.size)result.utility*=.5+.5*novel/terms.size;
         }
-        options.push([result]);
+        target.push([result]);
         return true;
       };
       if(mode==='source'||mode==='auto')for(const hit of openings.values())await consider(hit,'source');
+      const tail:Tail[]=mode==='next'||mode==='auto'?JSON.parse(row.tail):[];
+      const grouped=new Map<string,{group:number;method:ReadMethod}>();
+      let index=0;
+      const queueNext=async(target:Packet[][])=>{
+        while(index<tail.length){
+          const t=tail[index++];
+          if(read.has(t.id)||grouped.has(t.id))continue;
+          const hit=await this.original(q,t,t.score);
+          if(hit&&await consider(hit,'next',target))break;
+        }
+      };
+      // Check the actual next candidate, not the size of a historical queue.
+      // An exhausted, stale or over-budget tail provides no current evidence.
+      // Append it in the original position so existing ties resolve as before.
+      const pending:Packet[][]=[];
+      await queueNext(pending);
       if(mode==='episode'||mode==='auto'){
         const starts=[...full].map(k=>k.slice(0,k.lastIndexOf('/')));
-        const related=await this.ledger.ranking.search(q,cfg,starts,prepared);
+        // A speculative link must not compete with a source or ordinary
+        // continuation. The caller can still explicitly request episodes.
+        const canTry=mode==='episode'||(!options.length&&!pending.length);
+        const related=await this.ledger.ranking.search(q,cfg,starts,prepared,canTry);
         for(const hit of related.slice(0,24)){
           const group=units.get(hit);
           if(!group){await consider(hit,'episode');continue;}
@@ -204,17 +226,11 @@ export class Supplements {
       }
       // Rank only once. A group read in this response cannot seed more
       // hops or authorize a new traversal during the same call.
-      const tail:Tail[]=mode==='next'||mode==='auto'?JSON.parse(row.tail):[];
+      options.push(...pending);
       const selected:Packet[]=[];
-      const grouped=new Map<string,{group:number;method:ReadMethod}>();
-      let index=0,count=0,used=bytes([]);
+      let count=0,used=bytes([]);
       while(count<maxGroups&&selected.length<24){
-        if(!options.some(group=>group[0].method==='next'))while(index<tail.length){
-          const t=tail[index++];
-          if(read.has(t.id)||grouped.has(t.id))continue;
-          const hit=await this.original(q,t,t.score);
-          if(hit&&await consider(hit,'next'))break;
-        }
+        if(!options.some(group=>group[0].method==='next'))await queueNext(options);
         const group=choose(options,mode==='auto'&&!count,vectors,priorTerms);
         if(!group)break;
         // Leave overlapping or too-large occurrences intact for a future read.
@@ -232,17 +248,42 @@ export class Supplements {
       const results=selected.map(p=>p.entry);
       const contextBudget={limit:budget,used:bytes(results),unit:'utf8_bytes' as const,appliesTo:'JSON.stringify({results})'};
       // Silence is not a negative vote and does not create a fake read.
-      if(!selected.length)return {results,contextBudget,...(requiredBytes?{requiredBytes}:{})};
+      if(!selected.length){
+        // Only on a deliberate request for links. A normal hit stays quiet.
+        // Use current reviewed alternatives in the original authorized scope.
+        // No guessed value, hidden body, new receipt or implicit feedback.
+        let verifyEnvironment:string[]|undefined;
+        if(mode==='episode'&&!requiredBytes&&row.mayCheckField){
+          const book=await vocabulary(this.s,q);
+          if(fieldStamp(book,q.situation)===row.fieldStamp){
+            const question=await distinguishingField(this.s,q,book);
+            if(question)verifyEnvironment=[question.key];
+          }
+          await guard?.();
+        }
+        // Source mode reads remaining original text, not the external
+        // document or its metadata. Never call stale or partial text complete.
+        const originals:Delivery[]=mode==='source'?JSON.parse(row.result_ids):[];
+        const complete=originals.length>0&&!openings.size&&originals.every(d=>full.has(key(d)));
+        return {recallId:undefined,results,contextBudget,...(requiredBytes?{requiredBytes}:{}),
+          ...(complete?{textStatus:'Full text already returned. For sourceRefs use memory_get.'}:{}),
+          ...(verifyEnvironment?{verifyEnvironment}:{})};
+      }
       const recallId=await this.history.recordRecall(q,selected.map(p=>p.hit),guard,selected.map(p=>p.shown),'api',{},
         {parent:row.id,...(count>1?{method:'batch',grouped}:{method:selected[0].method})});
       await guard?.();
-      return {recallId,results,contextBudget};
+      const delivered=selected.map(p=>p.hit);
+      // Describe why this group surfaced without serializing the route.
+      // No claim for a mixed batch, a directed hop, or a cue-only match.
+      const shared=count===1&&delivered.every(hit=>sharedOccurrence.has(hit));
+      return {recallId,...assumptions(delivered,q[searchState]),...interpretations(delivered),
+        ...(shared?{via:'same episode as a prior original'}:{}),results,contextBudget};
     });
   }
 
   /** Explicit expand reads become citable by the same mechanism as recall.
    * A related-only listing is not evidence of opening either original. */
-  async track(entries:Array<{id:string;updatedAt:number;representation:string;content?:string;evidence?:string[]}>,
+  async track(entries:Array<OriginalFields & {id:string;updatedAt:number;representation:string;content?:string;evidence?:string[]}>,
     current:Grants,hostId?:string,parent?:string,guard?:()=>Promise<void>,implicit=false){
     if(!entries.length||process.env.MINDPOND_USAGE_CONTEXT==='off'||!(await this.s.settings()).enabled)return;
     return this.s.u.write(async()=>{
@@ -289,7 +330,9 @@ export class Supplements {
         const hit:SearchResult={node,depth:0,path:[e.id],score:1};
         if(e.representation==='full'){
           if(e.content!==node.content)stale();
-          selected.set(e.id,{hit,shown:{representation:'full'}});
+          // Only direct opens carry source references and profiles. Body-only
+          // expansions must not acquire them from the record in storage.
+          selected.set(e.id,{hit,shown:{representation:'full',sourceRefs:e.sourceRefs,profiles:e.profiles}});
         }else if(e.evidence?.length&&old?.shown.representation!=='full'){
           if(e.evidence.some(t=>!node.content.includes(t)))stale();
           selected.set(e.id,{hit,shown:{representation:'excerpts',evidence:[...old?.shown.evidence??[],...e.evidence]}});

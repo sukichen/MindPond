@@ -12,6 +12,22 @@ export async function initKnowledge(db:Database){
       id TEXT PRIMARY KEY,space TEXT NOT NULL,kind TEXT NOT NULL,creator TEXT NOT NULL,
       revision INTEGER NOT NULL,active INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS knowledge_inventory ON knowledge_assets(space,active,id);
+    -- Opaque change marker, not a document revision or a grant. Existing
+    -- projects need no backfill. Ignore historical orphan assets and deletes
+    -- triggered by project removal. Never make an asset depend on this index.
+    CREATE TABLE IF NOT EXISTS knowledge_project_catalog(
+      project TEXT PRIMARY KEY REFERENCES office_projects(id) ON DELETE CASCADE,edition TEXT NOT NULL);
+    ${[
+      ['publish','INSERT','NEW','NEW.active=1'],
+      ['change','UPDATE OF revision,active','NEW','OLD.active<>NEW.active OR NEW.active=1 AND NEW.revision<>OLD.revision'],
+      ['remove','DELETE','OLD','OLD.active=1']
+    ].map(([name,action,row,changed])=>`
+    CREATE TRIGGER IF NOT EXISTS knowledge_catalog_${name} AFTER ${action} ON knowledge_assets
+      WHEN ${row}.space GLOB 'project:*' AND (${changed}) BEGIN
+        INSERT INTO knowledge_project_catalog SELECT id,lower(hex(randomblob(8)))
+          FROM office_projects WHERE id=substr(${row}.space,9)
+          ON CONFLICT(project) DO UPDATE SET edition=excluded.edition;
+      END;`).join('\n')}
     CREATE TABLE IF NOT EXISTS knowledge_versions(
       asset TEXT REFERENCES knowledge_assets(id) ON DELETE CASCADE,revision INTEGER NOT NULL,
       title TEXT NOT NULL,body TEXT NOT NULL,sha256 TEXT NOT NULL,author TEXT NOT NULL,
@@ -47,14 +63,21 @@ export async function initKnowledge(db:Database){
       source TEXT NOT NULL,receipt TEXT NOT NULL,bytes INTEGER,created_at INTEGER NOT NULL,
       PRIMARY KEY(run_id,space,kind,asset,stage,receipt));
     CREATE INDEX IF NOT EXISTS knowledge_effect ON knowledge_events(space,kind,asset,revision,created_at);
-    CREATE TRIGGER IF NOT EXISTS knowledge_experience AFTER INSERT ON memory_recall_feedback
+    CREATE INDEX IF NOT EXISTS knowledge_receipt ON knowledge_events(receipt,asset,stage);
+    -- Retire the previous unrestricted trigger in the same transaction.
+    -- IF NOT EXISTS alone would silently keep its previous receipt rules.
+    DROP TRIGGER IF EXISTS knowledge_experience;
+    ${['recalled','expanded'].map(stage=>`
+    CREATE TRIGGER IF NOT EXISTS ${stage==='recalled'?'knowledge_recall_experience':'knowledge_expansion_experience'}
+      AFTER INSERT ON memory_recall_feedback
       WHEN NEW.disposition IN ('used','rejected','unassessed') BEGIN
         INSERT OR IGNORE INTO knowledge_events
           SELECT e.run_id,e.space,e.kind,e.asset,e.revision,e.fingerprint,NEW.disposition,'role_report',e.receipt,NULL,NEW.created_at
           FROM knowledge_events e JOIN task_runs t ON t.id=e.run_id JOIN task_recording_policy p ON p.revision=t.policy_revision
-          WHERE e.stage='recalled' AND e.asset=NEW.memory_id AND e.receipt=NEW.recall_id
+          WHERE e.stage='${stage}' AND e.asset=NEW.memory_id AND e.receipt=NEW.recall_id
+            AND e.kind='native' AND e.source='memory'
             AND NEW.host_id='agent:'||t.role_id AND p.mode='deep';
-      END;
+      END;`).join('\n')}
     CREATE TABLE IF NOT EXISTS knowledge_script_versions(
       script TEXT NOT NULL,revision INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(script,revision));
     CREATE TRIGGER IF NOT EXISTS knowledge_script_archive BEFORE UPDATE ON office_scripts

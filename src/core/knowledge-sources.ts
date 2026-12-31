@@ -115,6 +115,9 @@ const roleSignals=(scope:'all'|'space'|'pins')=>`
     SELECT space,source,version,hash,
       count(DISTINCT task) FILTER(WHERE used) used,
       count(DISTINCT task) FILTER(WHERE positive AND assessment IN ('reported','delivered')) positive,
+      ${scope==='space'?`count(DISTINCT task) FILTER(WHERE task LIKE 'task:%' AND positive
+        AND assessment IN ('reported','delivered')) identified,
+      count(DISTINCT task) FILTER(WHERE positive AND assessment='delivered') delivered,`:''}
       count(DISTINCT CASE WHEN task LIKE 'task:%' THEN task ELSE 'receipt:'||recall END) FILTER(WHERE contrary OR assessment='returned') contrary
     FROM reports GROUP BY space,source,version,hash
     UNION ALL
@@ -122,6 +125,7 @@ const roleSignals=(scope:'all'|'space'|'pins')=>`
       count(DISTINCT uid) FILTER(WHERE stage='used'),
       count(DISTINCT uid) FILTER(WHERE stage='used' AND status='done' AND current_delivery
         AND (verdict='accept' OR (verdict IS NULL AND acceptance IS NULL))),
+      ${scope==='space'?'NULL,NULL,':''}
       count(DISTINCT uid) FILTER(WHERE stage='rejected' OR verdict IN ('reject','revise'))
     FROM formal_reports GROUP BY space,asset,revision
   ),
@@ -163,7 +167,8 @@ export async function markPractice(db:Database,space:string,source:FieldSource,a
     [space,source.id,source.revision,tier,reviewId??null,at]);
 }
 
-type Row={source:string,type:string,assetKind?:string,title:string,text:string,revision:string|number,hash?:string,used?:number,positive?:number,contrary?:number,due?:number};
+type Row={source:string,type:string,assetKind?:string,title:string,text:string,revision:string|number,hash?:string,
+  used?:number,positive?:number,contrary?:number,due?:number,identified?:number|null,delivered?:number|null};
 function present(space:string,r:Row):FieldSource{
   const {type,title,text}=r;
   const signal=r.used!=null&&(!r.hash||r.hash===digest(text))?{
@@ -181,7 +186,7 @@ export async function fieldSources(db:Database,space:string,offset=0,pins?:Field
   const rows=await db.all<Row[]>(`WITH `+(role?roleSignals(pins?'pins':'space'):'')+`items AS (`+inventory(kind)+`)
     SELECT i.*,CASE WHEN i.type='publication' THEN (
       SELECT kind FROM knowledge_assets WHERE id=substr(i.source,7) AND space=$space
-    ) END assetKind`+(role?',s.hash,s.used,s.positive,s.contrary,s.due':'')+
+    ) END assetKind`+(role?',s.hash,s.used,s.positive,s.contrary,s.due':'')+(role&&!pins?',s.identified,s.delivered':'')+
     ' FROM items i '+(role?'LEFT JOIN attention s ON s.source=i.source AND s.version=i.revision ':'')+
     (pins?'WHERE i.source IN (SELECT value FROM json_each($ids)) ':
       'ORDER BY (i.source=$first) DESC, '+(role?'coalesce(s.due,0) DESC,coalesce(s.used,0) DESC,coalesce(s.contrary,0) DESC,':'')+
@@ -205,7 +210,18 @@ export async function fieldSources(db:Database,space:string,offset=0,pins?:Field
     }
     return {sources:selected,nextOffset:null};
   }
-  return {sources:sources.slice(0,20),nextOffset:rows.length>20?offset+20:null};
+  // The live breakdown belongs to the human picker only. Keep selected
+  // sources, their fingerprints, eligibility and sharing grants unchanged.
+  const page=sources.slice(0,20);
+  const positiveBasis:Record<string,{delivered:number;reported:number;labels:number}>={};
+  page.forEach((s,n)=>{
+    if(!s.signal?.positive)return;
+    const {positive}=s.signal;
+    // Formal publication credit already requires a current delivery.
+    const identified=rows[n].identified??positive,delivered=rows[n].delivered??positive;
+    positiveBasis[s.id]={delivered,reported:identified-delivered,labels:positive-identified};
+  });
+  return {sources:page,nextOffset:rows.length>20?offset+20:null,...(Object.keys(positiveBasis).length?{positiveBasis}:{})};
 }
 
 // Only management sees jump targets. Workers receive the chosen text alone.
@@ -233,6 +249,8 @@ export async function sampleReports(db:Database,space:string,source:FieldSource,
   )
   SELECT p.payload->>'outcome' outcome,json_extract(p.payload,'$.observations['||s.slot||'].disposition') disposition,
     json_extract(p.payload,'$.observations['||s.slot||'].issue') issue,
+    json_extract(p.payload,'$.observations['||s.slot||'].fit') fit,
+    json_extract(p.payload,'$.observations['||s.slot||'].checkedAction') checkedAction,
     json_extract(p.payload,'$.observations['||s.slot||'].reason') reason,
     CASE WHEN x.seq IS NOT NULL THEN c.recall_id END recallId,
     CASE WHEN x.seq IS NOT NULL THEN json_extract(p.payload,'$.observations['||s.slot||'].context') END context,
@@ -248,7 +266,9 @@ export async function sampleReports(db:Database,space:string,source:FieldSource,
   const lines=rows.map(r=>{
     // Keep the previous character limit and plain grant stable on safe text.
     const reason=Array.from(localText(r.reason,Number.MAX_SAFE_INTEGER)??'未说明原因');
-    return [r.outcome,r.disposition,r.issue].filter(Boolean).map(k=>labels[k]??k).join(' · ')+'\n'+
+    const fit=new Map([['applies','本次适用'],['excluded','条件不符'],['unknown','条件未明']]).get(r.fit);
+    return [...[r.outcome,r.disposition,r.issue].filter(Boolean).map(k=>labels[k]??k),fit].filter(Boolean).join(' · ')+'\n'+
+      (r.checkedAction?'核对操作 · '+localText(r.checkedAction,96)+'\n':'')+
       reason.slice(0,360).join('')+(reason.length>360?'…':'');
   });
   const names=new Map([['purpose','目标'],['constraint','约束'],['environment','环境'],['problem','问题']]);
@@ -298,6 +318,8 @@ export async function sampleReports(db:Database,space:string,source:FieldSource,
     )
     SELECT r.recallId,r.task,r.taskTitle,r.focused,r.disposition,p.payload->>'outcome' outcome,l.scope->'situation' situation,
       json_extract(p.payload,'$.observations['||r.slot||'].issue') issue,
+      json_extract(p.payload,'$.observations['||r.slot||'].fit') fit,
+      json_extract(p.payload,'$.observations['||r.slot||'].checkedAction') checkedAction,
       json_extract(p.payload,'$.observations['||r.slot||'].reason') reason,
       json_extract(p.payload,'$.observations['||r.slot||'].context') context
       FROM recent r JOIN memory_use_reports p ON p.id=r.report LEFT JOIN episode_reads l ON l.id=r.recallId

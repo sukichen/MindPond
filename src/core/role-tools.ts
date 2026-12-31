@@ -18,7 +18,7 @@ export function officeTool(name:string, description:string, schema:z.ZodObject<a
 }
 
 export const roleOperations = [
-  officeTool('role_application', `Apply only on user request. submit needs name,introduction,reason,key. Check status once and await human approval. cancel needs applicationId,key. The host supplies chat identity. Never read or pass tokens.`, z.object({ action: z.enum(['submit', 'status', 'cancel']), name: text(120).optional(), introduction: text(4000).optional(), reason: text(2000).optional(), key: text(256).optional(), applicationId: id.optional() }), async (graph, i, a) => {
+  officeTool('role_application', `New roles on request only. submit needs name,introduction,reason,key. Check status once, await human approval. cancel needs applicationId,key. Host supplies identity. Never read or pass tokens. For existing duties or drafts use memory_action → memory_knowledge profile.`, z.object({ action: z.enum(['submit', 'status', 'cancel']), name: text(120).optional(), introduction: text(4000).optional(), reason: text(2000).optional(), key: text(256).optional(), applicationId: id.optional() }), async (graph, i, a) => {
     const required = i.action === 'submit' ? ['name', 'introduction', 'reason', 'key'] : i.action === 'cancel' ? ['applicationId', 'key'] : [];
     if (required.some(k => i[k] === undefined)) throw new MindPondError('invalid_input', 'Missing application fields: ' + required.join(', '));
     return graph.roles.application(i, a);
@@ -27,5 +27,5 @@ export const roleOperations = [
     afterTaskChange:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
     includeGuidance:z.boolean().optional(),knownGuidanceRevision:z.string().regex(/^[a-f0-9]{64}$/).optional(),
     guidanceCursor:z.string().regex(/^[a-f0-9]{64}:[1-9][0-9]{0,8}$/).optional()
-  }), (graph, _, a) => graph.roles.sync(a)),
+  }), (graph, i, a) => graph.roles.sync(a,i.includeGuidance!==false&&i.afterTaskChange===undefined&&!i.guidanceCursor&&!i.knownGuidanceRevision&&!i.diagnosticId)),
 ];

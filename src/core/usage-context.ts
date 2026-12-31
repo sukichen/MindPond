@@ -10,6 +10,10 @@ type Origin={
   fence:string;
   subject?:string;
   binding?:{roleId:string;bindingId:string;bindingEpoch:number;officeIds:string[]};
+  workspace?:string;
+  // Request-local callback only. Never serialize a caller or derive an
+  // observer from a tool argument, a parent receipt or a user-supplied run ID.
+  onDelivery?:(receipt:string,rows:readonly {id:string;updatedAt:number}[],receiptRun?:string)=>Promise<void>;
 };
 export type RecallIntent={task?:string;guidedTaskId?:string};
 
@@ -17,6 +21,14 @@ export type RecallIntent={task?:string;guidedTaskId?:string};
 // access domains, usage scope or pagination. Multiplexed calls stay isolated.
 const origin=new AsyncLocalStorage<Origin>();
 export function withRecallOrigin<T>(value:Origin,run:()=>T){return origin.run(value,run);}
+export function roleDelivery(hostId?:string){
+  const current=origin.getStore();
+  if(current?.binding&&hostId==='agent:'+current.binding.roleId)return current.onDelivery;
+}
+export function searchBinding(){
+  const source=origin.getStore();
+  return source?.binding?{...source.binding,workspace:source.workspace}:undefined;
+}
 
 // A role can learn from earlier tasks, but cannot borrow a different
 // principal's decisions just because both can read the same documents.
@@ -43,7 +55,7 @@ export const usageContextSchema=`
   CREATE TABLE IF NOT EXISTS memory_usage_context(
     seq INTEGER PRIMARY KEY REFERENCES memory_usage_items(seq) ON DELETE CASCADE,
     input TEXT NOT NULL, session_source TEXT, session_id TEXT, session_domain TEXT,
-    partition_key TEXT, focus TEXT, scenes TEXT
+    partition_key TEXT, focus TEXT, scenes TEXT, evidence_fields TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_usage_context_session ON memory_usage_context(partition_key,seq);
   CREATE INDEX IF NOT EXISTS idx_usage_context_domain ON memory_usage_context(session_domain);
@@ -88,7 +100,21 @@ async function focusAtDelivery(db:Database,b:NonNullable<Origin['binding']>,guid
   return {id:row.id,uid:row.uid,title:localText(row.title,200),runId:row.runId??undefined,source:guided?'guided':'active'};
 }
 
-export async function captureUsageContext(db:Database,seq:number,query:MemoryQuery&{hostId?:string},intent:RecallIntent){
+// Only record the presence of known structured fields in the presented rows.
+// No values, source locators, new body hashes or copies of the result IDs.
+// Keep this separate from the search input used for replay and repair.
+export const evidenceFields=['sourceRefs','dates','sourceWindows','profiles','unknowns',
+  'freshness','episodeUse','check','lead'] as const;
+function fieldNames(rows:readonly object[]){
+  return JSON.stringify(rows.map(item=>evidenceFields.filter(k=>{
+    const value=(item as Record<string,unknown>)[k];
+    if(Array.isArray(value))return value.length>0;
+    return !!value&&(typeof value!=='object'||Object.keys(value).length>0);
+  })));
+}
+
+export async function captureUsageContext(db:Database,seq:number,query:MemoryQuery&{hostId?:string},intent:RecallIntent,
+    presented?:readonly object[]){
   if(process.env.MINDPOND_USAGE_CONTEXT==='off')return;
   const source=origin.getStore();
   const focus=source?.binding?await focusAtDelivery(db,source.binding,intent.guidedTaskId):undefined;
@@ -116,9 +142,13 @@ export async function captureUsageContext(db:Database,seq:number,query:MemoryQue
   const scenes=logical?await db.all(`SELECT id,updated_at version FROM nodes
     WHERE domain_kind='session' AND domain_id=? AND layer='L0' AND superseded_by IS NULL
     ORDER BY created_at DESC,rowid DESC LIMIT 4`,[logical]):[];
-  await db.run(`INSERT INTO memory_usage_context(seq,input,session_source,session_id,session_domain,partition_key,focus,scenes)
-    VALUES(?,?,?,?,?,?,?,?)`,[seq,JSON.stringify(input),chat?.source??null,chat?.id??null,logical??null,
-    partition,focus?JSON.stringify(focus):null,scenes.length?JSON.stringify(scenes):null]);
+  await db.run(`INSERT INTO memory_usage_context(seq,input,session_source,session_id,session_domain,partition_key,focus,scenes,evidence_fields)
+    VALUES(?,?,?,?,?,?,?,?,?)`,[seq,JSON.stringify(input),chat?.source??null,chat?.id??null,logical??null,
+    partition,focus?JSON.stringify(focus):null,scenes.length?JSON.stringify(scenes):null,
+    partition&&presented?.length?fieldNames(presented):null]);
+  // A guided prefetch may name an offered task with no matching active run.
+  // An ambiguous, redacted or disabled context cannot establish attribution.
+  return focus?.runId;
 }
 
 // Only the local management endpoint can search these columns. A closed

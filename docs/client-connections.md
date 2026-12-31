@@ -26,6 +26,8 @@ Agent 使用两个独立 MCP，但身份一致：Office 管角色和通信，Mem
 3. 在宿主连接卡片展开接入配置，复制配置模板。OpenCode 同时点击“下载 OpenCode 会话插件”。网页生成的环境变量名和服务名可能与下列示例不同，以同一份模板为准。
 4. 两个入口必须连接同一 MindPond 实例/数据库：Office 为 `/mcp`，Memory 为 `/memory/mcp`。例如 Office 为 `https://host/mindpond/mcp`，Memory 就是 `https://host/mindpond/memory/mcp`。
 
+需要跨聊天保留宿主压缩摘要时，选 **逐聊天身份 → 压缩后自动接续**。按[当前版本的安装指引](role-cli.md#可选的自动接续)生成钩子或插件。下方常规配置默认关闭这项功能。
+
 ### Codex：两个 MCP，无需额外会话插件
 
 默认用户配置文件是 `~/.codex/config.toml`。将以下两个表合并进去，保留现有模型和其它 MCP 设置；已经存在同名表时修改该表，不能重复追加。项目级配置可放在项目 `.codex/config.toml`，项目必须受到客户端信任才会加载。自定义 `CODEX_HOME` 时使用该目录内的配置文件。

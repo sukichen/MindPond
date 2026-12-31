@@ -7,16 +7,19 @@ import {MindPondError} from './errors.js';
 import {contextJoin,localText} from './usage-context.js';
 import {memoryAccess} from './memory-access.js';
 import {initKnowledge} from './insights-knowledge-schema.js';
+import {visibleProjects} from './project-context.js';
 import {cloneChanges} from './insights-knowledge-clones.js';
 import {fieldObservation,policyFor,repeatThreshold} from './knowledge-policy.js';
 import {endorse} from './knowledge-review-store.js';
+import {selfProfile,profileShape} from './role-profile-review.js';
 import {currentImpact,impactOptions} from './usage-impact.js';
 
 const words=new Intl.Segmenter('und',{granularity:'word'});
 const id=z.string().trim().min(1).max(180),rev=z.number().int().nonnegative();
 const assetKind=z.enum(['memory','skill','knowledge','rule','prompt','case']);
 export const knowledgeShape={
-  action:z.enum(['spaces','list','get','save','withdraw','link','unlink','feedback','observe','policy','review_status']),
+  action:z.enum(['spaces','list','get','save','withdraw','link','unlink','feedback','observe','policy','review_status','profile','propose_profile','withdraw_profile']),
+  ...profileShape,
   observation:fieldObservation.optional(),general:z.boolean().optional(),
   space:id.optional(),id:id.optional(),kind:assetKind.optional(),version:rev.optional(),expectedRevision:rev.optional(),
   title:z.string().trim().min(1).max(160).optional(),body:z.string().max(131072).optional(),
@@ -35,7 +38,7 @@ type Access=ReturnType<typeof memoryAccess>;
 type Chat={access:Access;guard:()=>Promise<void>};
 type Asset={id:string;version:number;space:string;kind:string;sha256:string};
 export type KnowledgeSignal=Chat & {stage:'recalled'|'expanded'|'delivered'|'feedback'|'selected';
-  ids:string[];key:string;bytes?:number;
+  ids:string[];key:string;bytes?:number;receiptRun?:string;
   versions?:Map<string,number>;binding?:string;hints?:{id:string;memoryId:string;hint:string}[]};
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
 function bad(message:string):never{throw new MindPondError('invalid_input',message);}
@@ -45,7 +48,7 @@ function stale():never{throw new MindPondError('stale_version','Reload this publ
 
 export class KnowledgeInsights {
   constructor(private db:Database,private graph:GraphMemory,private write:<T>(fn:()=>Promise<T>)=>Promise<T>,private clock=Date.now){}
-  async init(){await initKnowledge(this.db);}
+  async init(){await this.write(()=>initKnowledge(this.db));}
 
   private async offices(access:Access){
     if(access.owner.kind!=='agent')denied();
@@ -65,13 +68,11 @@ export class KnowledgeInsights {
       const role=await this.graph.memoryOwners.role(access.owner.id);
       add('role:'+role.id,role.name);
       for(const o of offices)add('office:'+o.id,o.title,o.state==='active'?'contribute':'read');
-      const rows=await this.db.all(`SELECT a.space,a.level,coalesce(s.title,p.title) title FROM knowledge_acl a
-        LEFT JOIN knowledge_shared s ON a.space='shared:'||s.id
-        LEFT JOIN office_projects p ON a.space='project:'||p.id AND p.enabled=1
-        WHERE a.role_id=? AND a.level<>'none' AND (s.id IS NOT NULL OR p.id IN
-          (SELECT project_id FROM office_project_links WHERE office_id IN (SELECT value FROM json_each(?))))`,
-        [role.id,JSON.stringify(offices.map(o=>o.id))]);
-      for(const r of rows)add(r.space,r.title,r.level);
+      const shared=await this.db.all(`SELECT a.space,a.level,s.title FROM knowledge_acl a
+        JOIN knowledge_shared s ON a.space='shared:'||s.id
+        WHERE a.role_id=? AND a.level<>'none'`,[role.id]);
+      const projects=await visibleProjects(this.db,role.id,offices.map(o=>o.id));
+      for(const r of [...projects,...shared])add(r.space,r.title,r.level);
     }
     return result;
   }
@@ -82,9 +83,10 @@ export class KnowledgeInsights {
       WHERE r.state='active' AND r.role_id=? LIMIT 2`,[roleId]);
     return rows.length===1?rows[0]:null;
   }
-  private async event(run:string,asset:Asset,stage:string,source:string,key:string,bytes?:number){
+  private async event(run:string,asset:Asset,stage:string,source:string,key:string,bytes?:number,expandedReceipt=false){
+    const receipt=stage==='recalled'||expandedReceipt;
     await this.db.run('INSERT OR IGNORE INTO knowledge_events VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-      [run,asset.space,asset.kind,asset.id,asset.version,asset.sha256,stage,source,stage==='recalled'?key:hash(key),bytes??null,this.clock()]);
+      [run,asset.space,asset.kind,asset.id,asset.version,asset.sha256,stage,source,receipt?key:hash(key),bytes??null,this.clock()]);
   }
 
   /** Internal observations never accept client-selected actors, run IDs or domains. */
@@ -97,6 +99,7 @@ export class KnowledgeInsights {
       await signal.guard();
       const run=await this.active(roleId);
       if(!run||run.id!==observed.id||signal.binding&&run.fence!==signal.binding)return false;
+      if(signal.receiptRun&&signal.receiptRun!==run.id)return false;
       const offices=await this.offices(signal.access);
       const rows=await this.db.all(`SELECT n.id,n.updated_at version,n.content,
           CASE WHEN r.role_id IS NOT NULL THEN 'role:'||r.role_id ELSE 'office:'||o.office_id END space
@@ -118,7 +121,7 @@ export class KnowledgeInsights {
         if(signal.stage==='delivered'&&!await this.db.get(`SELECT 1 FROM knowledge_events WHERE run_id=? AND asset=?
           AND stage='selected' AND receipt=? AND revision=? AND fingerprint=?`,[run.id,asset.id,hash(signal.key),r.version,asset.sha256]))continue;
         await this.event(run.id,asset,signal.stage,signal.stage==='delivered'?'host_report':'memory',signal.key,
-          hint?Buffer.byteLength(hint.hint):signal.bytes);
+          hint?Buffer.byteLength(hint.hint):signal.bytes,signal.stage==='expanded'&&signal.receiptRun===run.id);
         count++;
       }
       return count>0;
@@ -163,6 +166,11 @@ export class KnowledgeInsights {
       if(ctx&&!human)denied();
       if(chat){await chat.guard();z.object(knowledgeShape).strict().parse(value);}
       else if(!ctx?.operator||!(ctx.expiresAt>this.clock()))denied();
+      if(['profile','propose_profile','withdraw_profile'].includes(i.action)){
+        if(!chat||human)denied();
+        return selfProfile(this.db,this.graph,chat,i,this.clock());
+      }
+      if(i.base!==undefined||i.profile!==undefined)bad('Profile fields belong to a self-profile request.');
       const spaces=await this.spaces(chat?.access);
       const actor=chat?.access.owner.id??'human';
       if(i.action==='spaces'){
@@ -198,7 +206,7 @@ export class KnowledgeInsights {
       }
       if(i.action==='review_status'){
         if(!chat||!i.id)denied();
-        return this.graph.knowledgeReview.status(space,actor,i.id);
+        return this.graph.knowledgeReview.status(space,i.id,chat);
       }
       if(!chat&&i.action==='grant'){
         if(!/^(shared|project):/.test(space)||!i.roleId||!i.level||!spaces.has('role:'+i.roleId))
@@ -226,12 +234,22 @@ export class KnowledgeInsights {
           JOIN character_roles parent ON parent.id=c.parent_id AND parent.state='active'
           WHERE p.role_id=? AND (? IS NULL OR a.kind=?) AND instr(lower(v.title||char(10)||v.body),lower(?))>0
           ORDER BY a.id LIMIT 100`,[actor,i.kind??null,i.kind??null,i.query??'']):[];
-        return {space,assets:rows.slice(0,20),nextAfterId:rows.length>20?rows[19].id:null,...(pins.length?{readOnlyPins:pins}:{})};
+        // Only an unfiltered first page can establish an empty library.
+        // Do not infer that graph memory, drafts or other spaces are empty.
+        const empty=chat&&!rows.length&&!pins.length&&!i.afterId&&!i.query&&!i.kind&&!i.general;
+        const result={space,assets:rows.slice(0,20),nextAfterId:rows.length>20?rows[19].id:null,...(pins.length?{readOnlyPins:pins}:{})};
+        if(!empty)return result;
+        let coverage='No published items of any kind in this space. Graph memory, duties and drafts are separate.';
+        if(scope.level!=='read'){
+          coverage+=' For a requested publication use save with kind, title, body, expectedRevision=0.';
+          if(!space.startsWith('shared:'))coverage+=' Use observe for unpublished notes.';
+        }
+        return {...result,coverage};
       }
       const current=i.id?await this.db.get('SELECT * FROM knowledge_assets WHERE id=? AND space=? AND active=1',[i.id,space]):null;
-      const governed=!!chat&&(space.startsWith('office:')||space.startsWith('project:')||
-        space.startsWith('role:')&&(i.general||['rule','prompt'].includes(i.kind??current?.kind)||
-          (current&&await this.requiresReview(space,current.id,current.revision))));
+      // Authority follows the stored asset, including for withdraw/unlink.
+      // A caller cannot downgrade an existing rule by naming a different kind.
+      const governed=!!chat&&(i.general||await this.governed(space,current?.kind??i.kind,current));
       if(i.action==='save'){
         if(scope.level==='read'||current&&scope.level!=='maintain'&&current.creator!==actor)denied();
         if(i.id&&!current)missing();
@@ -261,7 +279,9 @@ export class KnowledgeInsights {
         if(!current&&!pin||pin&&i.version!==undefined&&i.version!==pin.revision)missing();
         if(i.offset&&!i.version)bad('Pin the version before reading another page.');
         const version=i.version??(current??pin).revision;
-        const row=await this.db.get('SELECT * FROM knowledge_versions WHERE asset=? AND revision=?',[i.id,version]);
+        const row=await this.db.get(`SELECT v.*,e.at reviewedAt FROM knowledge_versions v
+          LEFT JOIN knowledge_endorsements e ON e.asset=v.asset AND e.revision=v.revision
+          WHERE v.asset=? AND v.revision=?`,[i.id,version]);
         if(!row)missing();
         const asset={space,id:row.asset,kind:(current??pin).kind,sha256:row.sha256,version:row.revision};
         const run=chat?await this.active(actor):null;
@@ -277,24 +297,28 @@ export class KnowledgeInsights {
         const body=row.body.slice(offset,end);
         if(run&&!offset)await this.event(run.id,asset,'expanded','library',randomUUID(),Buffer.byteLength(body));
         return {...asset,title:row.title,body,nextOffset:end<row.body.length?end:null,
+          ...(row.reviewedAt!=null?{reviewedAt:row.reviewedAt}:{}),
           ...(pin?{readOnly:true}:{links:await this.links(row.asset,spaces)})};
       }
       if(!current)missing();
       if(scope.level!=='maintain'||governed)denied();
       if(i.expectedRevision!==current.revision)stale();
       if(i.action==='withdraw'){
+        // Withdrawal also removes incident links. Protect their other ends.
+        if(chat){
+          const peers=await this.db.all(`SELECT a.id,a.space,a.kind,a.revision FROM knowledge_links l JOIN knowledge_assets a
+            ON a.id=CASE WHEN l.a=? THEN l.b ELSE l.a END WHERE l.a=? OR l.b=?`,[i.id,i.id,i.id]);
+          for(const peer of peers)if(await this.governed(peer.space,peer.kind,peer))denied();
+        }
         await this.db.run('UPDATE knowledge_assets SET active=0 WHERE id=?',[i.id]);
         await this.db.run('DELETE FROM knowledge_links WHERE a=? OR b=?',[i.id,i.id]);
         return {withdrawn:true};
       }
       if(!i.otherId||i.id===i.otherId)bad('Select two different publications.');
-      const target=await this.db.get('SELECT space FROM knowledge_assets WHERE id=? AND active=1',[i.otherId]);
+      const target=await this.db.get('SELECT id,space,kind,revision FROM knowledge_assets WHERE id=? AND active=1',[i.otherId]);
       if(!target||spaces.get(target.space)?.level!=='maintain')missing();
       if(chat&&space!==target.space)denied();
-      if(chat&&space.startsWith('role:')){
-        const other=await this.db.get('SELECT kind,revision FROM knowledge_assets WHERE id=?',[i.otherId]);
-        if(['rule','prompt'].includes(other.kind)||await this.requiresReview(space,i.otherId,other.revision))denied();
-      }
+      if(chat&&await this.governed(target.space,target.kind,target))denied();
       const [a,b]=[i.id!,i.otherId].sort();
       if(i.action==='unlink')await this.db.run('DELETE FROM knowledge_links WHERE a=? AND b=?',[a,b]);
       else if(i.action==='link'){
@@ -306,6 +330,12 @@ export class KnowledgeInsights {
       }else bad('Unsupported knowledge action.');
       return {links:await this.links(i.id!,spaces)};
     });
+  }
+
+  private async governed(space:string,kind:string|undefined,current?:{id:string;revision:number}){
+    if(space.startsWith('office:')||space.startsWith('project:'))return true;
+    if(kind==='rule'||kind==='prompt'||space.startsWith('shared:')&&(kind==='skill'||kind==='knowledge'))return true;
+    return !!current&&this.requiresReview(space,current.id,current.revision);
   }
 
   private async requiresReview(space:string,id:string,version:number){

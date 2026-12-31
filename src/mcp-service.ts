@@ -216,8 +216,14 @@ function tool(name: string, description: string, shape: any, handler: (args: any
           agentId:trusted.agentId??null,workSessionId:trusted.workSessionId??null,sessionId: trusted.sessionId || null, domains: TRUST_DOMAINS,
           maintenance: toolProfile === 'work' ? 'Bulk requests, worker draining, legacy and destructive administration need a separate full-profile connection (MINDPOND_TOOL_PROFILE=full). The work profile supports scoped saves, edits, small organization jobs and collaboration tasks.' : 'All tools are exposed.' };
       }
+      // Avoid advertising a follow-up page after the end of a read-only list.
+      // Refresh cursors remain available. Keep full and take receipts intact.
+      if(compactOffice&&name==='office_receive'&&args.action==='list'&&data.hasMore===false)
+        data.nextPage=null;
+      const readCorrespondence=name==='office_receive'&&args.action==='list'||name==='office_message'&&args.action==='get';
+      const control=roleIdentity&&readCorrespondence?await graphMemory.officeCollaboration.readControl(roleIdentity):undefined;
       const result={
-        content:[textContent(data)],
+        content:[textContent(control?{...control,...data}:data)],
         ...(structuredContent?{structuredContent}:{}),
       };
       if(roleIdentity&&name!=='role_sync'){
@@ -255,7 +261,7 @@ function tool(name: string, description: string, shape: any, handler: (args: any
       if(name==='office_discussion'||name==='office_script'||name==='office_artifact'||name==='office_clone')return result; // Own bounded pages; never persist ephemeral posts or downloadable source in generic response caches.
       if(name==='office_context'&&args.action==='page')return fitOfficePage(result,data,args.responseBudgetBytes??16384,args.characters);
       if(name.startsWith('office_')||name==='role_sync')return graphMemory.officeCollaboration.boundResponse(
-        result,args.responseBudgetBytes??16384,current,name==='role_sync'?data:undefined);
+        result,args.responseBudgetBytes??16384,current,name==='role_sync'?data:undefined,control?.pendingControl);
       return result;
       });
     } catch (err) {

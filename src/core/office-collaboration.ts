@@ -20,6 +20,7 @@ import { open } from 'sqlite';
 import sqlite3 from 'sqlite3';
 import { auditDatabase } from './database-maintenance.js';
 type Row = Record<string, any>;
+type PendingControl = {id:string;action:'pause'|'stop'|'resume'};
 const fail = (message: string,code:'scope_denied'|'invalid_input'|'not_found'): never => { throw new MindPondError(code, message); };
 const hash = (value: unknown) => createHash('sha256').update(stableJSON(value)).digest('hex');
 async function fileHash(filename: string) { const digest = createHash('sha256'); for await (const chunk of createReadStream(filename))
@@ -43,6 +44,7 @@ export class OfficeCollaboration {
     CREATE TABLE IF NOT EXISTS office_host_reports(role_id TEXT PRIMARY KEY,binding_id TEXT NOT NULL,payload TEXT NOT NULL,observed_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS office_probe_leases(id TEXT PRIMARY KEY,binding_id TEXT NOT NULL UNIQUE,expires_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS office_control_requests(id TEXT PRIMARY KEY,role_id TEXT NOT NULL,action TEXT NOT NULL,reason TEXT NOT NULL,state TEXT NOT NULL,requested_at INTEGER NOT NULL,acknowledged_at INTEGER,evidence TEXT);
+    CREATE INDEX IF NOT EXISTS office_pending_controls ON office_control_requests(role_id,requested_at) WHERE state='requested';
     CREATE TABLE IF NOT EXISTS office_response_pages(id TEXT PRIMARY KEY,actor TEXT NOT NULL,payload TEXT NOT NULL,expires_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS office_backup_records(id TEXT PRIMARY KEY,filename TEXT NOT NULL,created_at INTEGER NOT NULL,sha256 TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS office_layout_snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT,office_id TEXT NOT NULL REFERENCES offices(id) ON DELETE CASCADE,revision INTEGER NOT NULL,payload TEXT NOT NULL,created_at INTEGER NOT NULL,UNIQUE(office_id,revision));
@@ -200,12 +202,35 @@ export class OfficeCollaboration {
         }
         return { records: result, hasMore: rows.length > (i.limit ?? 20), nextAfterId: rows[Math.min(rows.length, i.limit ?? 20) - 1]?.id ?? i.afterId ?? '' };
     }
+    // A title can help decide whether to read a large document. Keep it behind
+    // a fresh Office access check and never log a manifest lookup as a read.
+    async materials(i: Row, a?: TrustedCallContext) {
+        await this.room(i.officeId, a);
+        if (i.id && i.afterId) fail('Choose a material id or a list cursor', 'invalid_input');
+        const limit = i.id ? 1 : i.limit ?? 20;
+        const rows = await this.db.all<Row[]>(`SELECT id,label,version,sha256,bytes FROM office_materials
+            WHERE office_id=? AND state='published' AND id ${i.id ? '=' : '>'} ? ORDER BY id LIMIT ?`,
+            [i.officeId, i.id ?? i.afterId ?? '', limit + 1]);
+        if (i.id) {
+            if (!rows.length) fail('Material not found in this office', 'not_found');
+            // One material chunk can already be 16000 bytes before wrapping.
+            // Reserve framing space only on a deliberate read of a long item.
+            return { manifest:rows[0], readIfNeeded:{ tool:'office_material',
+                arguments:{ action:'get',officeId:i.officeId,materialId:i.id,
+                    ...(rows[0].bytes >= 15000 ? {responseBudgetBytes:32768} : {}) } } };
+        }
+        const materials = rows.slice(0,limit);
+        const next = rows.length > limit ? { materialsNext:{ tool:'office_context',
+            arguments:{ action:'materials',officeId:i.officeId,afterId:materials.at(-1)!.id,
+                ...(i.limit ? {limit} : {}) } } } : {};
+        return { materials,...next };
+    }
     async handoffContext(i: Row, a?: TrustedCallContext) {
         await this.room(i.officeId, a);
         const b = a?.operator ? null : await this.identity(a);
         const messages = await this.db.all<Row[]>(`SELECT m.id,m.sender_name,m.recipient_name,s.state,substr(m.body,1,240) preview FROM role_messages m JOIN role_message_states s ON s.message_id=m.id WHERE m.office_id=? ${b ? 'AND (m.sender=? OR m.recipient=?)' : ''} ORDER BY m.seq DESC LIMIT 10`, b ? [i.officeId, b.role_id, b.role_id] : [i.officeId]);
-        const materials = await this.db.all('SELECT id,label,version,sha256,bytes FROM office_materials WHERE office_id=? ORDER BY id LIMIT 20', [i.officeId]);
-        return { officeId: i.officeId, messages, materials, records: await this.records({ ...i, kind: 'handoff' }, a), notice: 'Source-linked previews. Verify the repository commit and any private-memory grants before continuing.' };
+        const shelf = await this.materials({officeId:i.officeId},a);
+        return { officeId: i.officeId, messages, ...shelf, records: await this.records({ ...i, kind: 'handoff' }, a), notice: 'Source-linked previews. Verify the repository commit and any private-memory grants before continuing.' };
     }
     async relations(i: Row, a?: TrustedCallContext) {
         await this.room(i.officeId, a);
@@ -265,6 +290,21 @@ export class OfficeCollaboration {
             await this.write(async()=>{await this.db.run('DELETE FROM office_probe_leases WHERE id=?', [lease]);});
         }
     }
+    /** A caller may read evidence before synchronizing. Only the active
+     * binding can see this pointer. Reasons and acknowledgements stay on
+     * their existing paths. Never infer permission from an absent pointer. */
+    async readControl(binding:{roleId:string;bindingId:string;bindingEpoch:number}) {
+        const pendingControl=await this.db.get<PendingControl>(`SELECT c.id,c.action
+            FROM office_control_requests c JOIN role_bindings b ON b.role_id=c.role_id
+            WHERE c.role_id=? AND c.state='requested' AND b.id=? AND b.epoch=? AND b.state='active'
+            ORDER BY c.requested_at LIMIT 1`,[binding.roleId,binding.bindingId,binding.bindingEpoch]).catch(error=>{
+            // This extra observation must not discard an already completed read.
+            if(error?.code!=='SQLITE_BUSY'&&error?.code!=='SQLITE_LOCKED')throw error;
+            return undefined;
+        });
+        if(pendingControl)return {pendingControl,controlDetails:
+            'Pending host control. Check role_sync now. Honor all controls via office_host before further work.'};
+    }
     async controls(roleId: string, a?: TrustedCallContext) {
         if (!a?.operator) {
             const b = await this.identity(a);
@@ -305,7 +345,7 @@ export class OfficeCollaboration {
             end--;
         return { id: i.id, text: text.slice(offset, end), offset, nextOffset: end < text.length ? end : null, nextPage: end < text.length ? {action:'page',id:i.id,offset:end,characters:i.characters??1024} : null, totalCharacters: text.length, encoding: 'JSON text; concatenate all pages before parsing' };
     }
-    async boundResponse(result: CallToolResult, budget: number, a: TrustedCallContext, sync?:Row) {
+    async boundResponse(result: CallToolResult, budget: number, a: TrustedCallContext, sync?:Row, pending?:PendingControl) {
         // A structured-only client must be able to obey controls and recover
         // guidance without consulting the text channel. Keep the original
         // receipt so Office and Memory still identify exactly the same chat.
@@ -320,10 +360,12 @@ export class OfficeCollaboration {
         const payload = JSON.stringify(result), bytes = Buffer.byteLength(payload);
         if ((!sync||!result.structuredContent) && bytes <= budget)
             return result;
-        const first=sync?.controlRequests?.[0];
+        const first=sync?.controlRequests?.[0]??pending;
         const control=first?{pendingControl:{id:first.id,action:first.action}}:{};
         const noSpace=(reason:string):CallToolResult=>{
-            if(!sync)throw new MindPondError('temporarily_unavailable',reason);
+            if(!sync)throw new MindPondError('temporarily_unavailable',reason,pending?{
+                nextAction:'Check role_sync for pending controls before continuing.',details:control
+            }:undefined);
             // A second projection must not crowd out an inline role sync.
             // Never imply that a receipt alone authorizes continued work.
             const nextAction='Pause work. Read the full text or retry role_sync with a larger responseBudgetBytes (max 65536) or later.';
@@ -355,7 +397,8 @@ export class OfficeCollaboration {
             }
             const characters=Math.min(budget,MAX_OFFICE_PAGE_CHARACTERS);
             const nextCall={tool:'office_context',arguments:{action:'page',id,offset:0,characters,responseBudgetBytes:budget}};
-            const notice=first?'Pending control. Pause work and read all pages before acting. Snapshot expires within an hour.':
+            const notice=pending?'Check role_sync for pending controls before continuing. Read all pages. Snapshot expires within an hour.':
+                first?'Pending control. Pause work and read all pages before acting. Snapshot expires within an hour.':
                 'Snapshot expires within an hour. Read pages before repeating a mutation. Recheck role_sync before new work.';
             const response:CallToolResult={ ...(result.isError ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify({
                 paged:true,id,tool:nextCall.tool,action:'page',offset:0,characters,nextCall,totalBytes:bytes,...control,notice,

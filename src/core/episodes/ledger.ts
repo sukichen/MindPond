@@ -1,12 +1,13 @@
 import {randomUUID} from 'node:crypto';
 import {domainKey,resolveReadDomains,type DomainReadContext} from '../domain.js';
 import {digest,stableJSON} from '../growth.js';
-import {contextJoin,localText,recallFence,recallSubject} from '../usage-context.js';
+import {contextJoin,localText,recallFence,recallSubject,searchBinding} from '../usage-context.js';
 import type {MemoryUseReportInput,SearchResult,MemoryWriteHooks} from '../graph-types.js';
 import {readMemberships} from '../graph-records.js';
 import {conditions,denied,invalid,stale,type Command,type Delivery,type ReadMethod,type ReceiptRow,type Route} from './model.js';
 import {EpisodeStore,type Pin,usable} from './store.js';
 import {allowed,EpisodeRetrieval,routes,scenario,type Request} from './retrieve.js';
+import {commitSearch,resumeSearch,searchState} from './environment.js';
 
 type Group={group:number;method:ReadMethod};
 export type ReadPlan={parent?:string;method?:ReadMethod;tail?:SearchResult[];grouped?:Map<string,Group>};
@@ -24,6 +25,12 @@ export class EpisodeLedger {
   constructor(readonly s:EpisodeStore,readonly ranking:EpisodeRetrieval){}
   // Called in the same transaction as the durable, post-budget result set.
   async stamp(id:string,q:Request,hits:SearchResult[],plan:ReadPlan={}){
+    await this.record(id,q,hits,plan);
+    // Even an omitted trail must invalidate an unsafe prior. A delivery
+    // that fails validation or rolls back must leave it untouched.
+    if(q[searchState])await commitSearch(this.s,q,id,this.s.u.now(),hits.some(h=>h.assumed));
+  }
+  private async record(id:string,q:Request,hits:SearchResult[],plan:ReadPlan){
     if(!allowed(q))return;
     const cfg=await this.s.settings();
     const log:RouteLog=Object.create(null);
@@ -36,7 +43,15 @@ export class EpisodeLedger {
     if(!cfg.enabled||process.env.MINDPOND_USAGE_CONTEXT==='off')return;
     const {domains,sessionId,operatorAll,sourceContext,dimension,layer,spaceId,memoryType,tags,asOf,minScore,maxDepth}=q;
     const {parent,method='direct'}=plan;
+    const state=q[searchState];
+    // A role that chose a one-off, historical or literal-only read did not
+    // opt in to a later field suggestion. Don't infer that from missing keys.
+    const mayCheckField=!parent&&hits.length&&state&&!state.update&&!state.status&&
+      !state.asked&&!state.question&&!state.probe&&!state.borrow;
     const scope={domains,sessionId,operatorAll,sourceContext,retrievalProfile:q.retrievalProfile,dimension,layer,spaceId,memoryType,tags,asOf,minScore,maxDepth,
+      ...(mayCheckField?{mayCheckField:true}:{}),
+      ...(q[searchState]?.borrow?{envRef:q[searchState]?.basis}:{}),
+      ...(q[searchState]?.fieldStamp?{fieldStamp:q[searchState]?.fieldStamp}:{}),
       situation:JSON.parse(conditions(q.situation))};
     const fence=recallFence();
     // A redacted parent can still have an in-memory SDK continuation.
@@ -72,10 +87,16 @@ export class EpisodeLedger {
       [id,parent??null,fence,root?.task_key??task,root?.scenario??scenario(q),stableJSON(scope),stableJSON(pins),
         stableJSON(tail),method,stableJSON(log),this.s.u.now()]);
   }
-  findReceipt(id:string){
-    return this.s.db.get<ReceiptRow>(`SELECT e.*,r.result_ids,r.host_id,r.run_id,x.input FROM episode_reads e
+  async findReceipt(id:string){
+    const row=await this.s.db.get<ReceiptRow>(`SELECT e.*,r.result_ids,r.host_id,r.run_id,x.input FROM episode_reads e
       JOIN memory_recalls r ON r.id=e.id JOIN memory_usage_items c ON c.recall_id=e.id
       ${contextJoin} WHERE e.id=? AND x.seq IS NOT NULL`,[id]);
+    if(!row)return;
+    // Continuation identity is not task evidence. In particular a new
+    // confirmation must not fragment otherwise identical replay groups.
+    const {envRef,fieldStamp,envQuestion,envAsk,projectStamp,mayCheckField,...scope}=JSON.parse(row.scope);
+    return envRef||fieldStamp||envQuestion||envAsk||projectStamp||mayCheckField?
+      {...row,envRef,fieldStamp,mayCheckField,scope:stableJSON(scope)}:row;
   }
   async receipt(id:string){
     const row=await this.findReceipt(id);
@@ -87,6 +108,7 @@ export class EpisodeLedger {
     if(process.env.MINDPOND_USAGE_CONTEXT==='off'||row.fence!==recallFence()||current.hostId!==undefined&&row.host_id!==current.hostId)denied();
     const query=this.query(row);
     grants(query,current);
+    if(row.envRef||row.fieldStamp)await resumeSearch(this.s,query,row.envRef,row.fieldStamp);
     if(query.sessionId&&!await this.s.db.get(`SELECT 1 WHERE NOT EXISTS
       (SELECT 1 FROM session_tombstones WHERE session_id=?) AND NOT EXISTS
       (SELECT 1 FROM memory_domains WHERE kind='session' AND id=? AND status='closed')`,
@@ -116,15 +138,33 @@ export class EpisodeLedger {
     }
   }
 
+  // Report replay is handled before this point. Rejecting an item, a failed
+  // task or a generic issue says nothing about the working environment.
+  async mismatch(input:MemoryUseReportInput){
+    const actor=searchBinding();
+    if(!actor||process.env.MINDPOND_USAGE_CONTEXT==='off')return false;
+    const r=await this.findReceipt(input.recallId);
+    if(!r||r.fence!==recallFence())return false;
+    const {envRef}=r;
+    const paths=JSON.parse(r.routes) as RouteLog;
+    if(!envRef||!input.observations.some(o=>paths[o.memoryId]?.assumed))return false;
+    const result=await this.s.db.run(`DELETE FROM role_search_environments WHERE basis=? AND held=0
+      AND generation IN (SELECT generation FROM role_search_epochs WHERE binding=?)`,[envRef,actor.bindingId]);
+    return !!result.changes;
+  }
+
   // An assessment is a private suggestion only. Nothing becomes searchable
   // until the operator sees the context and approves its exact participants.
   async capture(input:MemoryUseReportInput){
     const r=await this.findReceipt(input.recallId);
     if(!r?.input||r.fence!==recallFence())return;
+    // A provisional match is not training evidence or a new work cue.
+    const paths=JSON.parse(r.routes) as RouteLog;
     const task=localText(input.task,1000);
     if(!task||task!==input.task.trim())return;
     const proof=new Map<string,Delivery>((JSON.parse(r.result_ids) as Delivery[]).filter(d=>d.representation==='full').map(d=>[d.id,d]));
-    const used=input.observations.filter(o=>o.disposition==='used'&&!o.issue&&proof.has(o.memoryId));
+    const used=input.observations.filter(o=>o.disposition==='used'&&!o.issue&&proof.has(o.memoryId)&&
+      !paths[o.memoryId]?.assumed&&!paths[o.memoryId]?.interpreted);
     if(!used.length)return;
     const rows=await readMemberships(this.s.db,used.map(t=>t.memoryId),true);
     const q=this.query(r);
@@ -190,6 +230,8 @@ export class EpisodeLedger {
       if(!ref.receipt||!other||other.updatedAt!==ref.updatedAt||!usable(other)||domainKey(other.domain)!==domainKey(n.domain))continue;
       const row=await this.findReceipt(ref.receipt);
       if(!row?.input||row.fence!==recallFence()||taskKey&&taskKey!==row.task_key)continue;
+      const route=(JSON.parse(row.routes) as RouteLog)[ref.id];
+      if(route?.assumed||route?.interpreted)continue;
       const delivered=(JSON.parse(row.result_ids) as Delivery[]).find(d=>d.id===ref.id&&d.representation==='full');
       if(!delivered||delivered.updatedAt!==ref.updatedAt||digest(other.content)!==delivered.contentHash)continue;
       const pos=(JSON.parse(row.pins) as ReadPin[]).find(p=>p.id===ref.id);
@@ -219,6 +261,7 @@ export class EpisodeLedger {
     const route:Route|undefined=JSON.parse(r.routes)[a.nodeId];
     const delivered=(JSON.parse(r.result_ids) as Delivery[]).find(x=>x.id===a.nodeId);
     const link=route?.links?.at(-1);
+    if(route?.assumed||route?.interpreted)invalid('Repeat with confirmed conditions before rating a link.');
     if(!delivered||delivered.representation!=='full'||!route||!link)
       invalid('Only a fully opened original reached through a directed link can receive a vote.');
     const cfg=await this.s.settings();

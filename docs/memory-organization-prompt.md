@@ -34,6 +34,12 @@ Keep incompatible revisions separate. Omit suggestions with no new evidence.
 Use short cues for the problem. Keep only necessary, evidenced conditions
 (e.g. purpose, stage, constraint). Reuse reviewed keys and values literally
 when applicable. Incidental details would block future recalls.
+For an evidenced environment difference that changes the action, use a short
+env.<subject>.<property> key. Separate the host, target and project. Optional
+fields (up to 4) propose {key,subject,label,aliases,minutes,sourceContext?}
+for those conditions. Only cite equivalent env.* names, or use []. Minutes
+limits reuse of a later observation (0 = explicit only, max 1440). Justify
+the difference in reason. Never guess a current value or collect secrets.
 Only a human can activate a suggestion or create a directed connection.
 
 When planRefs are issued, use the short ref instead of copying a long ID

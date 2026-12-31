@@ -286,8 +286,8 @@ try {
         const receipt=search.recallId;
         const logged=await call(memory,'memory_use_report',{reportId:'same-call-evidence',recallId:receipt,
           task:'Inspect a spare',outcome:'completed',observations:[
-            {memoryId:otherRole.data.id,disposition:'used',reason:'Verified spare type',context:'Before the swap'},
-            {memoryId:sibling.data.id,disposition:'rejected',reason:'No cool unit available'}
+            {memoryId:otherRole.data.id,disposition:'used',actionCheck:{action:'Select a spare',prerequisites:'unknown'},reason:'Verified spare type',context:'Before the swap'},
+            {memoryId:sibling.data.id,disposition:'rejected',actionCheck:{action:'Install a cool spare',prerequisites:'met'},reason:'No cool unit available'}
           ]},'chat-b');
         assert(!logged.r.isError,JSON.stringify(logged.data));
         const target={...curatorGrant,earlier:[]};
@@ -297,6 +297,11 @@ try {
         assert.equal(material.packet.entries.length,2);
         assert(!JSON.stringify(material.packet).includes('disposition'));
         assert(!JSON.stringify(material.packet).includes('outcome'));
+        assert(!JSON.stringify(material.packet).includes('"fit"'));
+        assert(!JSON.stringify(material.packet).includes('prerequisites'));
+        assert(material.packet.entries.some((e:any)=>e.checkedAction==='Install a cool spare'));
+        const priority=async()=> (await manage({action:'list',filter:'focus'})).rows.find((r:any)=>r.recallId===receipt);
+        assert.equal(await priority(),undefined);
         const sendCheck={action:'shareReview',recallId:receipt,confirmed:true,fingerprint:material.fingerprint,
           target:{...target,expires:material.expires}};
         await assert.rejects(manage(sendCheck),{code:'stale_version'});
@@ -329,15 +334,35 @@ try {
         assert.equal(after.review.checks.find((e:any)=>e.position===excluded.position).key,'rack');
         assert(after.review.checks.find((e:any)=>e.position===used.position).whole);
         assert(after.review.checks.every((e:any)=>e.alignment==='consistent'));
+        const opposite=after.review.checks.find((e:any)=>e.position===excluded.position);
+        assert.equal(opposite.reportedFit,'applies');
+        assert.equal(opposite.checkedAction,'Install a cool spare');
+        assert.deepEqual((await priority()).focusReasons,[{position:excluded.position,issue:'disagreement',receipts:1}]);
         assert.equal(after.state,'new');assert.equal(after.events.length,0);
         const storage=await db.get('SELECT * FROM memory_usage_review_checks WHERE review_id=?',[sent.reviewId]);
         assert(storage&&!/cool spare|warm backup|Before the swap|validation/.test(JSON.stringify(storage)));
+        // A changed private judgment cannot be compared with an earlier
+        // independent review, even when every public excerpt is identical.
+        const assessed=await db.get('SELECT id,payload FROM memory_use_reports WHERE recall_id=?',[receipt]);
+        const retargeted=JSON.parse(assessed.payload);
+        retargeted.observations.find((o:any)=>o.memoryId===sibling.data.id).checkedAction='Select another spare';
+        await db.run('UPDATE memory_use_reports SET payload=? WHERE id=?',[JSON.stringify(retargeted),assessed.id]);
+        assert((await poll()).review.checksUnavailable);
+        assert.equal(await priority(),undefined);
+        const altered=JSON.parse(assessed.payload);
+        altered.observations.find((o:any)=>o.memoryId===sibling.data.id).fit='unknown';
+        await db.run('UPDATE memory_use_reports SET payload=? WHERE id=?',[JSON.stringify(altered),assessed.id]);
+        assert((await poll()).review.checksUnavailable);
+        assert.equal(await priority(),undefined);
+        await db.run('UPDATE memory_use_reports SET payload=? WHERE id=?',[assessed.payload,assessed.id]);
+        assert((await priority()).focusReasons);
         const original=search.results.find((e:any)=>e.id===sibling.data.id);
         const edit=await call(memory,'memory_update',{nodeId:original.id,expectedUpdatedAt:original.updatedAt,
           reason:'Superseded requirements',content:'Check the revised switch procedure.'},'chat-b');
         assert(!edit.r.isError,JSON.stringify(edit.data));
         assert((await poll()).review.checksUnavailable);
         assert(!(await poll()).review.checks);
+        assert.equal(await priority(),undefined);
         console.log('PASS MCP checked advice requires exact consent, original and observation, is idempotent, remains advisory and withholds stale citations');
       }
       // Changing the library grant cannot inherit or revive this assignment.
@@ -705,6 +730,19 @@ try {
     const codexSaved=(await codexCall(memory,'memory_save',{content:'Codex A private fixture',idempotencyKey:'save'},'chat-a')).data;
     assert((await codexCall(memory,'memory_get',{nodeId:codexSaved.id},'chat-b')).r.isError);
     const codexReconnect=await connect('/memory/mcp');assert.equal((await codexCall(codexReconnect,'memory_identity')).data.owner.id,codexRoles[0]);
+    const codexContext={query:'verify-current-conditions',situation:[{key:'environment',value:'console'}]};
+    const changedContext={...codexContext,situation:[{key:'environment',value:'runner'}]};
+    assert.equal((await codexCall(memory,'memory_search',{...codexContext,env:'remember'})).data.environment,'remembered');
+    const fakeMark='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const spoofed=await memory.callTool({name:'memory_search',arguments:{query:codexContext.query},
+        _meta:{threadId:'chat-a','mindpond/verifiedWorkspace':fakeMark,'mindpond/localWorkspace':fakeMark}});
+    assert.equal(toolJson(spoofed,'ok').environment,undefined,'unsigned client metadata cannot signal a workspace switch');
+    assert.equal((await codexCall(memory,'memory_search',changedContext,'chat-b')).data.environment,undefined);
+    assert.equal((await codexCall(codexReconnect,'memory_search',changedContext)).data.environment,'conflict');
+    assert.equal((await codexCall(memory,'memory_search',{...codexContext,env:'remember'})).data.environment,'remembered');
+    await codexCall(office,'role_sync');
+    assert.equal((await codexCall(memory,'memory_search',changedContext)).data.environment,undefined);
+    console.log('PASS Codex role assumptions — isolated threads, reconnect, observed conflict and full sync');
     const codexCredential=await graph.memoryOwners.issue(codexRoles[0]),codexPinned=await connect('/memory/mcp',codexCredential.token);
     assert.equal((await codexCall(codexPinned,'memory_identity')).data.owner.id,codexRoles[0]);
     await assert.rejects(()=>codexCall(codexPinned,'memory_identity',{},'chat-b'),(e:any)=>e.code===403);
@@ -721,7 +759,8 @@ try {
     const pluginFile = path.join(dir, 'session-plugin.mjs');
     await fs.writeFile(pluginFile, renderOpenCodeSessionPlugin({ tokenEnv: 'MINDPOND_FIXTURE_SESSION_TOKEN', prefixes: ['mindpond_office_', 'mindpond_memory_'] }));
     process.env.MINDPOND_FIXTURE_SESSION_TOKEN = hostToken;
-    const hooks = await (await import(pathToFileURL(pluginFile).href)).default();
+    const pluginHost={directory:'isolated-fixture',worktree:'local-only'};
+    const hooks = await (await import(pathToFileURL(pluginFile).href)).default(pluginHost);
     async function signed(name: string, args: any, session: string) { const output = { args: { ...args } }; await hooks['tool.execute.before']({ tool: 'mindpond_' + (name.startsWith('memory_') ? 'memory' : 'office') + '_' + name, sessionID: session }, output); return output.args; }
     const selected=async(session:string)=>{
         const args=await signed('memory_identity',{},session);
@@ -742,6 +781,23 @@ try {
     const pluginRole = await approveRole(graph, signedResult.data, admin);
     const proof = await signed('memory_identity', {}, 'plugin-chat');
     assert.equal((await call(memory, 'memory_identity', proof)).data.owner.id, pluginRole.roleId);
+    const workspaceCall=async(args:object)=>{
+        const a=await signed('memory_search',args,'plugin-chat');
+        const payload=Buffer.from(a.hostContext.split('.')[0],'base64url').toString();
+        assert(!payload.includes('isolated-fixture')&&!payload.includes('local-only'));
+        return {marker:verifiedHostCall(a.hostContext,'memory_search',a,hostToken).workspace,
+          env:(await call(memory,'memory_search',a)).data.environment};
+    };
+    const lookup={query:'host-environment-test'};
+    assert.equal((await workspaceCall(lookup)).marker,undefined);
+    const learned=await workspaceCall({...lookup,env:'remember',situation:[{key:'environment',value:'test'}]});
+    assert(learned.marker);assert.equal(learned.env,'remembered');
+    assert.deepEqual(await workspaceCall(lookup),{marker:learned.marker,env:undefined});
+    pluginHost.worktree='local-only-shift';
+    const moved=await workspaceCall(lookup);
+    assert.notEqual(moved.marker,learned.marker);
+    assert.equal(moved.env,'workspace_changed');
+    console.log('PASS signed OpenCode workspace signal rotates without exposing host paths');
     await assert.rejects(() => call(memory, 'memory_get', { ...proof, nodeId: human.id }), (e: any) => e.code === 403, 'proof cannot authorize a different tool or arguments');
     const spoof: any = await memory.callTool({ name: 'memory_identity', arguments: {}, _meta: { 'mindpond/verifiedSessionID': 'chat-a' } });
     assert(spoof.isError, 'server discards unverified internal metadata');

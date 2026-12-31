@@ -69,6 +69,32 @@
         box.append(actions);
       }return box;
     }
+    function compactCard(info){
+      const status={pending:'正在等待压缩完成',expired:'等待已超时',cancelled:'压缩已取消',saved:'已保存',
+        explicit:'已有正式交接，优先使用正式交接',unavailable:'本次没有可读摘要',filtered:'疑似包含凭据，已跳过',
+        changed:'任务或身份已变化，已跳过',ambiguous:'有多个任务，未自动选择',paused:'有运行控制，已跳过',
+        disabled:'任务记录已关闭',restricted:'当前工作范围不可用'};
+      const host=source=>source==='opencode'?'OpenCode':'Codex';
+      const card=node('article');card.className='office-continuity-card office-compact-card';
+      card.append(node('h4','自动接续 · '+(status[info.status]||'未更新')),
+        node('p',host(info.lastSource)+' · '+stamp(info.lastEvent)));
+      if(info.text){
+        const detail=node('details');
+        detail.append(node('summary','查看最近可用的摘要'+(info.excerpt?'（节选）':'')+' · '+host(info.source)+' · '+stamp(info.recordedAt)),
+          node('p','由客户端压缩生成，未经核实。仅在工作范围仍匹配、没有正式交接时供角色参考。'),
+          node('pre',info.text));
+        card.append(detail);
+      }
+      card.append(act('清除自动接续',async()=>{
+        if(!await confirmAction('清除这个角色的自动摘要和待接收记录？正式交接和任务将保留。之后的压缩仍会自动记录。'))return;
+        if(!current()||select.value!=='resume')return;
+        await api('role/continuity/compact-clear',{roleId:role.id,version:info.version});
+        if(!current())return;
+        notice('已清除自动接续记录');
+        if(select.value==='resume')await load();
+      }));
+      return card;
+    }
     async function load(more=false){
       const version=++generation,view=select.value;feedback.textContent='正在读取…';moreButton.hidden=true;if(!more){results.replaceChildren();next=null;}
       let result;try{result=await request(view==='resume'?'':view==='history'?'/history':'/tasks',view==='resume'?{cursor:more?next:undefined}:view==='history'?{beforeSeq:more?next:undefined}:{state:view,cursor:more?next:undefined});}catch(error){if(version===generation&&current()){moreButton.hidden=!next;throw error;}return;}
@@ -77,7 +103,17 @@
       const records=view==='resume'?[...result.checkpoints,...result.tasks]:result.records;
       if(view==='resume'&&!more){feedback.textContent='已记录 '+result.recordedCheckpoints+' 份摘要 · '+result.activeTasks+' 个未完成任务 · 待处理消息 '+result.attention.pendingMessages+' · 处理中 '+result.attention.processingMessages;
         if(result.attention.controlRequests.length)feedback.textContent+=' · 有用户运行控制请求，请先核对';}
-      if(!more&&!records.length)results.append(node('p',view==='resume'?'尚无接续记录。可以先记录目标和下一步；缺失的历史进度需要核对消息与材料。':'此范围暂无记录。'));
+      if(view==='resume'&&!more){
+        let info=result.hostSummary;
+        if(info?.more||(!info&&next)){
+          // A full page of tasks can leave too little budget for the summary.
+          try{info=(await api('role/continuity/compact',{roleId:role.id})).hostSummary;}
+          catch{if(version===generation&&current())feedback.textContent+=' · 自动接续读取失败';}
+          if(version!==generation||!current())return;
+        }
+        if(info)results.append(compactCard(info));
+      }
+      if(!more&&!records.length&&!result.hostSummary)results.append(node('p',view==='resume'?'尚无接续记录。可以先记录目标和下一步；缺失的历史进度需要核对消息与材料。':'此范围暂无记录。'));
       for(const record of records){if(view==='history'){const card=node('details');card.append(node('summary',stamp(record.recordedAt)+' · '+record.reason),body(record.payload,true));results.append(card);}else results.append(body(record));}
       moreButton.hidden=!next;
     }

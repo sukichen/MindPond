@@ -1,11 +1,12 @@
 import {z} from 'zod';
+import {APPLICABILITY} from './graph-types.js';
 import {MindPondError} from './errors.js';
 import {digest} from './growth.js';
 import {localText} from './usage-context.js';
 
 // No model-supplied choice, assessment, memory ID or action. The disposition
 // comes from the issued entry. Only the applicability judgment is subjective.
-const fit=z.enum(['applies','excluded','unknown']);
+const fit=z.enum(APPLICABILITY);
 const via=z.enum(['reason','context','situation']);
 const quote=z.string().trim().min(1).max(280);
 export const feedbackChecks=z.array(z.object({
@@ -13,7 +14,7 @@ export const feedbackChecks=z.array(z.object({
 }).strict()).min(1).max(12);
 type Claim=z.infer<typeof feedbackChecks>[number];
 type Entry={position:number;disposition:string|null;representation:string;preview?:string;
-  reason?:string;context?:string;unavailable?:boolean;withheld?:boolean;changed?:boolean};
+  reason?:string;context?:string;checkedAction?:string;unavailable?:boolean;withheld?:boolean;changed?:boolean};
 export type CheckSource={entries:Entry[];input:{situation?:{key:string;value:string}[]}|null;
   binding?:string};
 type Span={start:number;length:number};
@@ -123,7 +124,8 @@ export function checkHint(s:CheckSource){
     return start+'No complete evidence pairs. Use '+JSON.stringify({checks:rows.map(({position})=>({position,fit:'unknown'}))})+'.';
   }
   return start+'Only check '+pointers.join(', ')+' (position=allowed via). '+
-    'Compare preview requirements with observed conditions. Ignore actual choice and outcome. '+
+    (rows.some(e=>e.checkedAction)?'Assess checkedAction where given. It is a question, not evidence. ':'')+
+    'Compare only the stated requirements with observed conditions. A helpful warning may still rule out the action. Ignore choice and outcome. '+
     'Send {position,fit,via}. fit is "excluded" for an unmet requirement, "applies" for a supported use, '+
     'or "unknown" if unclear. via is "reason", "context" or "situation" (also supply key). '+
     'Omit via for unknown. Never copy text. Reports are not verification.';

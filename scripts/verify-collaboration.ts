@@ -37,6 +37,11 @@ try{
   const privateMemory=await call(reporter,'memory_save',{content:'A fixture private user note, never published.',domain:{kind:'personal',id:'suki001'},dimensions:['work'],idempotencyKey:'private'});
   await denied(developer,'memory_get',{nodeId:privateMemory.id});
   assert.equal((await call(developer,'work_inbox')).items.length,1);assert.equal((await call(stranger,'work_inbox')).items.length,0);
+  const accountUpdates=async()=> (await call(developer,'memory_brief',{task:'Check the assigned handoff'})).collaboration;
+  const pendingUpdates=await accountUpdates();
+  assert.deepEqual(pendingUpdates.updates.map((r:any)=>r.seq),[published.seq]);
+  assert.match(pendingUpdates.nextAction,/work_thread_get/);
+  assert.equal((await call(developer,'work_inbox',{unreadOnly:true})).items.length,1,'brief cannot acknowledge a handoff');
   await denied(stranger,'work_thread_get',{taskId:published.taskId});
   let thread=await call(developer,'work_thread_get',{taskId:published.taskId});assert.equal(thread.creator,'suki001');assert.deepEqual(thread.report,report);assert.equal(thread.receipts.length,0);
   const contextId=thread.task.context_id;
@@ -47,6 +52,10 @@ try{
   await denied(helper,'work_ack',{taskId:published.taskId,throughSeq:published.seq,kind:'accepted',eventId:'fake'});
   const read={taskId:published.taskId,throughSeq:thread.throughSeq,kind:'read',eventId:'read-1'};await call(developer,'work_ack',read);
   assert.equal((await call(developer,'work_inbox',{unreadOnly:true})).items.length,0);
+  const current=await accountUpdates();
+  assert.deepEqual(current.updates,[]);
+  assert.match(current.nextAction,/No unread/);
+  assert.equal((await call(developer,'work_inbox')).items.length,1,'history remains available');
   await call(developer,'work_ack',{...read,kind:'accepted',eventId:'accept-1'});
   assert((await call(reporter,'work_inbox')).items.some((v:any)=>v.kind==='accepted'),'sender receives actual acceptance, not just publication');
   thread=await call(developer,'work_thread_get',{taskId:published.taskId});

@@ -16,13 +16,27 @@ mindpond-connect office-run --directory /absolute/mindpond-client
 
 目录必须是新的绝对路径。准备命令只记录环境变量名字；启动时由用户或秘密管理工具注入变量值。OpenCode 把 `--client codex` 改为 `--client opencode`，配置包同时生成会话插件。
 
-Codex 配置原生 HTTP MCP 和 `$mindpond-inbox` Skill。OpenCode 配置原生远程 MCP、会话插件和 `/mindpond_office_get_message` 命令。配置包不调用模型、不打开中心数据库、不读取聊天库，也不能唤醒停止的聊天。
+Codex 配置原生 HTTP MCP 和 `$mindpond-inbox` Skill。OpenCode 1.x 配置原生远程 MCP、会话插件和 `/mindpond_office_get_message` 命令。默认配置不读取聊天库。客户端都不能通过接续唤醒已停止的聊天。
+
+### 可选的自动接续
+
+给上面的 `office-prepare` 命令增加 `--compact-resume`，使用新的配置目录。该选项只用于愿意把压缩摘要交给同一 MindPond 服务的可信项目。服务和 `mindpond-connect` 都需要支持这个选项。客户端进程要能通过模板中的环境变量取得宿主凭据，即使原先使用了含凭据的完整配置也要设置。插件和钩子不会读取配置文件里的密钥。
+
+| 客户端 | 安装与检查 |
+| --- | --- |
+| Codex CLI | 让 `mindpond-connect` 在客户端的 `PATH` 中可用。在可信项目的 `.codex/hooks.json` 合并生成的 `PreCompact` 和 `PostCompact` 命令。在 `/hooks` 中核对两个命令、服务地址和凭据变量名，确认后启用。保留现有钩子。 |
+| OpenCode 1.x | 安装生成的会话插件，替换同名旧版本。使用这一份即可完成聊天签名、正文去重和压缩接续。 |
+| OpenCode 2.x | 同时传 `--client opencode --compact-resume --opencode2`。合并这份 `opencode.json` 的 `mcp.servers` 和对应的 `.opencode/plugins/…/index.ts`。2.x 使用原生聊天标识，这份模板只附加压缩观察插件，不加载 1.x 的插件和快捷命令。 |
+
+Codex 的命令钩子本身只给出事件。压缩前会在 `CODEX_HOME/mindpond-compact` 写一个短期有效的配对标记，内容只有随机票据、校验值、时间与文件位置数字。压缩后核对同一线程和文件，只取其 `sessions` 目录下新增的单条 `compacted.message`。没有配对事件、临时会话、无法读取的历史文件和仅有加密状态的压缩都不能产生新摘要。不会把整份文件发到服务器。客户端没有发出完成事件时，服务端等待最多 30 分钟。
+
+安装后用一次非敏感样例验证。确认 `role_sync` 和 `memory_identity` 指向同一角色，压缩后前往角色的 **接续工作** 查看状态。切到新聊天、激活同一角色并调用 `memory_resume`。详见[自动接续的内容、优先级和清除方式](role-continuity.md#用最近一次压缩自动接续)。
 
 ## 申请与使用
 
 在聊天中说：“去 MindPond 申请一个角色，名字自己取，介绍由你自己写。”聊天调用 `role_application`，用户在网页“角色与申请”批准。回到该聊天调用 `role_sync` 同步；等待审批时不要循环调用模型。
 
-取信命令先同步身份、恢复处理中消息，再调用 `office_receive` 携带稳定 key 领取待处理消息。处理后用 `office_message finish` 反馈并归档。纯查看使用 `action=list`，查看或超时都不代表处理完成。
+取信时先同步身份并核对控制要求。只问数量可看 `attention`。需要刷新或查正文时，`office_receive({"action":"list"})` 一次列出待领取和处理中两类，按需翻页。`state:"all"` 还会带上归档信。经授权领取待处理消息时使用稳定 key，处理后用 `office_message finish` 反馈并归档。查看或超时都不代表处理完成。
 
 ## 同一宿主的多个聊天
 

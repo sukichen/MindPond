@@ -5,7 +5,8 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
   const send=input=>api('./api/memory/knowledge-review',input);
   const rows=$('reviewRows'),detail=$('reviewDetail'),scope=$('reviewScope'),hint=$('reviewHint'),pager=$('reviewPager');
   const modes={pending:$('reviewPending'),sources:$('reviewMaterials'),history:$('reviewHistory')};
-  const labels={office:'办公室',project:'项目',role:'角色',knowledge:'原理与知识',skill:'操作技能',rule:'通用规则',
+  const labels={office:'办公室',project:'项目',role:'角色',shared:'共享空间',profile:'身份与职责',
+    replaced:'已被新稿替代',withdrawn:'角色已撤回',knowledge:'知识与背景',skill:'操作技能',rule:'通用规则',
     prompt:'提示词',memory:'记忆',case:'案例',publication:'知识条目',collection:'整理草案',office_update:'修改记忆',
     office_save:'新增记忆',office_link:'建立关联',observation:'工作观察',script:'脚本说明',guidance:'工作指引',
     convention:'办公室规范',pending:'待审核',approved:'已发布',rejected:'已退回',assigned:'待整理',proposed:'已提交',
@@ -31,7 +32,7 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
     withContext.clear();
     return removed;
   }
-  let targetSource=null;
+  let targetSource=null,priorityOnly=false;
   let view='pending',offset=0,seq=0,readSeq=0,names=new Map(),picked=new Map(),session=0;
   const title=space=>(labels[space.split(':')[0]]||'范围')+' · '+(names.get(space)||space.slice(space.indexOf(':')+1));
   const author=id=>id==='human'?'未绑定角色的会话':names.get('role:'+id)||id;
@@ -52,7 +53,7 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
   }
   function close(){readSeq++;detail.hidden=true;detail.replaceChildren();}
   function clear(){
-    session++;seq++;targetSource=null;close();count(0);resetPacket();names.clear();notes.clear();noteHints.clear();activeSpace='';
+    session++;seq++;targetSource=null;priorityOnly=false;close();count(0);resetPacket();names.clear();notes.clear();noteHints.clear();activeSpace='';
     scope.replaceChildren(new Option('全部范围',''));rows.replaceChildren();hint.replaceChildren();pager.replaceChildren();
     view='pending';offset=0;
   }
@@ -66,6 +67,7 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
   }
   async function mode(next,space=scope.value){
     if(!await switchSpace(space))return;
+    if(next!==view||space!==activeSpace)priorityOnly=false;
     scope.value=space;targetSource=null;view=next;offset=0;await load();
   }
   function addReason(field,message){
@@ -77,13 +79,21 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
     }
     field.focus();
   }
-  function signals(s){
+  function signals(s,basis){
     const el=node('row');
     if(s.signal){
       const {used,positive,contrary,eligible}=s.signal;
       if(s.reviewDue)el.append(pill(contrary?'需核对原因':'高频 · 待核对'));
       el.append(pill('采用 '+used),pill('通过初筛 '+positive),pill('未采用或有问题 '+contrary));
       if(eligible)el.append(pill('可核查通用性'));
+      if(basis){
+        const {delivered,reported,labels}=basis;
+        const lines=[];
+        if(delivered)lines.push(delivered+' 个任务有对应交付');
+        if(reported)lines.push(reported+' 个已登记任务仅有自报');
+        if(labels)lines.push(labels+' 个自报标题，任务数未核实');
+        if(lines.length)el.append(note('初筛通过的记录中，'+lines.join('，')+'。'));
+      }
     }
     if(s.partial)el.append(pill('仅节选 · 请核对缺失条件'));
     return el;
@@ -112,6 +122,9 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
     const choice=(key,label)=>key===pair.focus?label+' · 你打开的检索':label;
     grid.append(row('本次使用',choice('used','采用'),choice('rejected','未采用'),'head'));
     if(pair.titles.used||pair.titles.rejected)grid.append(row('登记任务',pair.titles.used,pair.titles.rejected));
+    const applicability={applies:'适用',excluded:'条件不符',unknown:'条件未明'};
+    if(pair.used.checkedAction||pair.rejected.checkedAction)grid.append(row('核对操作',pair.used.checkedAction,pair.rejected.checkedAction));
+    if(pair.used.fit||pair.rejected.fit)grid.append(row('自报适用性',applicability[pair.used.fit],applicability[pair.rejected.fit]));
     grid.append(row('报告理由',pair.used.reason,pair.rejected.reason));
     if(pair.used.context||pair.rejected.context)grid.append(row('报告情境',pair.used.context,pair.rejected.context));
     grid.append(row('自报结果',result[pair.used.outcome],result[pair.rejected.outcome]));
@@ -138,7 +151,7 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
   const fact=(key,value,kind='')=>node('review-fact '+kind,text('span',key),text('div',value));
   const scopeNotes={
     office:'请核对本办公室的环境和工作规范。',project:'请核对所属工程和适用版本。',
-    role:'请确认可跨任务复用，去掉特定项目和个人信息。'
+    shared:'请核对授权读者范围，去掉私人信息。',role:'请确认可跨任务复用，去掉特定项目和个人信息。'
   };
   const supportLabels={condition:'适用条件',content:'正文',limits:'限制与例外',check:'验证方法',benefit:'预期收益'};
   function unchecked(doc){
@@ -250,23 +263,51 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
       box.append(note('这份提交没有独立的使用证据。请核对适用条件和依据，必要时退回补充。'));
     return box;
   }
+  const profileFields={identity:'身份',duties:'职责与产出',boundary:'职责边界',basis:'依据'};
+  const changedProfileFields=res=>Object.keys(profileFields).filter(k=>res.priorReturn.profile[k]!==res.request.profile[k]);
+  function profileChange(res){
+    const {before,profile,introduction}=res.request;
+    const compare=node('review-profile');
+    compare.append(node('review-version',text('h3','原简介 · v'+before.revision),text('p',before.introduction)),
+      node('review-version proposed',text('h3',res.state==='approved'?'获准的简介':'提议的简介'),text('p',introduction)));
+    const previous=res.priorReturn;
+    const history=[];
+    if(previous){
+      const changed=changedProfileFields(res);
+      const summary=!changed.length?'原样重提 · 简介和依据都没有改动':
+        changed.length===1&&changed[0]==='basis'?'只更新了依据 · 对外简介没有改动':
+        '与上次退回稿相比，文字变动在'+changed.map(k=>profileFields[k]).join('、');
+      const box=node('review-content',text('strong',summary),note('上次退回 · '+when(previous.at)));
+      if(!changed.length)box.classList.add('review-warning');
+      if(previous.reply)box.append(fact('上次给角色的回复',previous.reply));
+      if(previous.note&&previous.note!==previous.reply)box.append(fact('上次内部备注',previous.note));
+      if(changed.length)box.append(fold('对照上次退回的字段',node('review-content',
+        ...changed.map(k=>fact('原'+profileFields[k],previous.profile[k])))));
+      history.push(box);
+    }
+    return node('review-content',compare,...history,fact('身份',profile.identity),fact('职责与产出',profile.duties),
+      fact('职责边界',profile.boundary,'limit'),fact('角色提供的依据',profile.basis,'main'),
+      note('请对照长期分工核实依据，留意遗漏、临时任务和越权表述。联系人只能看到简介，看不到提议依据与回复。'));
+  }
   async function read(id,start){
     close();
     const at=readSeq,res=await send({action:'detail',id});
     if(at!==readSeq||state.view!=='review')return;
-    const {request:r,space}=res;
+    const {request:r,space}=res,isProfile=res.op==='profile';
     const resume=document.activeElement;
     detail.append(node('between',text('h2',res.title),button('关闭',()=>{close();resume?.focus();})),
-      node('row',pill(labels[res.state]),text('strong',title(space)),note(author(res.author)+' · '+when(res.created))));
+      node('row',pill(labels[res.state]),text('strong',isProfile?'角色本人提议':title(space)),note((isProfile?'':author(res.author)+' · ')+when(res.created))));
     if(res.blocked)detail.append(text('p','无法批准 · '+res.reason+' 请退回后按新版本重新提交。','review-warning'));
     if(res.state==='pending'){
       const linked=r.drafts&&new Set(r.drafts.map(d=>d.topic)).size<r.drafts.length;
       const effect={collection:(r.drafts?.length===1?(r.drafts[0].targetId?'修订当前条目。':'新增一篇'+labels[r.drafts[0].kind]+'。'):'本批 '+r.drafts?.length+' 项一起发布。')+(linked?'同主题条目将互相关联。':''),publication:r.id?'替换当前知识版本。':'新增一条知识。',
         office_save:'新增办公室记忆。',office_update:'修改现有记忆。',office_link:'两条记忆今后可互相触发。'};
-      detail.append(node('review-consequence',text('b','批准后'),text('span',effect[res.op]+scopeNotes[space.split(':')[0]])));
+      detail.append(node('review-consequence',text('b','批准后'),text('span',isProfile?
+        '替换联系人可见的角色简介。名字、常用提示、工位和权限都保持原样。':effect[res.op]+scopeNotes[space.split(':')[0]])));
     }
     let focus=detail;
-    if(res.op==='collection'){
+    if(isProfile)detail.append(profileChange(res));
+    else if(res.op==='collection'){
       const sources=res.sources||[];
       const docs=res.documents||r.drafts,blocks=docs.map((doc,i)=>draft(doc,sources,i,res.state==='pending'));
       if(docs.length>1){
@@ -282,7 +323,10 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
       if(other.length)detail.append(fold('本批另有 '+other.length+' 项未引用资料',node('review-content',...other.map(s=>material(s)))));
     }else if(res.op==='publication'){
       const box=node('review-content',text('h3',labels[r.kind]||r.kind));
-      if(res.before)box.append(fact('当前标题',res.before.title),fact('当前正文',res.before.body));
+      if(res.before){
+        box.append(fact('当前标题',res.before.title),fact('当前正文',res.before.body));
+        if(res.before.reviewedAt)box.append(note('v'+res.before.revision+' · 上次确认 '+when(res.before.reviewedAt)));
+      }
       box.append(fact(res.before?'拟改为':'发布正文',r.body,'main'),note('这是直接提交的知识。请从正文核对适用条件和依据，缺失时可退回补充。'));
       detail.append(box);
     }else detail.append(officeChange(res));
@@ -293,7 +337,7 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
       const saved=notes.get(id);
       if(saved&&saved.signature===res.signature&&saved.space===space)noteBox.value=saved.value;
       else notes.delete(id);
-      const label=text('label','审核备注 · 退回时请写明原因');label.append(noteBox);
+      const label=text('label',isProfile?'给角色的回复 · 退回时请写明待修正之处，勿填写隐私':'审核备注 · 退回时请写明原因');label.append(noteBox);
       const retained=note('尚未提交 · 仅在当前页面连接期间保留，重载页面或断开连接将清除。');
       retained.hidden=!noteBox.value;
       noteBox.oninput=()=>{
@@ -305,12 +349,13 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
         if(flag)flag.hidden=retained.hidden;
       };
       const reasons=node('row',note('快速填写'));
+      if(isProfile&&res.priorReturn?.reply)reasons.append(button('沿用上次回复',()=>addReason(noteBox,res.priorReturn.reply)));
       const missing=[...new Set((r.drafts||[]).flatMap(unchecked))];
       if(missing.length)reasons.append(button('请补齐未标明的依据',()=>{
         const ask='请分别标明'+missing.join('、')+'的来源。若没有依据，请缩小适用范围或删去相应推断。';
         addReason(noteBox,ask);
       }));
-      for(const reason of ['请补充适用条件','请说明例外和风险','请补充可验证的来源']){
+      for(const reason of isProfile?['现行职责准确，维持原样，无需重提','请写清稳定职责与交付物','请区分临时任务与长期分工','请补充可核对的依据']:['请补充适用条件','请说明例外和风险','请补充可验证的来源']){
         reasons.append(button(reason,()=>addReason(noteBox,reason+'。')));
       }
       detail.append(reasons,label,retained);
@@ -319,20 +364,27 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
         const approve=decision==='approve',value=noteBox.value.trim();
         if(!approve&&!value){noteBox.focus();throw Error('请说明退回原因。');}
         const batch=r.drafts?.length>1?'本次将一起'+(approve?'发布':'退回')+'全部 '+r.drafts.length+' 篇草案。':'';
-        const question=batch+(approve?'发布到「'+title(space)+'」后，授权成员可以查阅。请确认内容适用于这里，且不包含敏感信息。':'草案将保留在处理记录中，当前生效的内容保持不变。');
-        const ok=await confirm(question,{title:approve?'确认发布这份草案？':'退回这份草案？',accept:approve?'确认发布':'确认退回'});
+        const question=approve&&isProfile?'将更新「'+r.before.name+'」的公开简介。请确认内容准确、完整，适合联系人阅读。':
+          batch+(approve?'发布到「'+title(space)+'」后，授权成员可以查阅。请确认内容适用于这里，且不包含敏感信息。':'草案将保留在处理记录中，当前生效的内容保持不变。');
+        const repeat=approve&&isProfile&&res.priorReturn&&!changedProfileFields(res).length;
+        const warning=repeat?'这份稿件与上次退回稿完全相同，请先确认退回原因已解决。':'';
+        const ok=await confirm(warning+question+(isProfile&&value?' 角色可读取你的回复。':''),{
+          title:approve?(isProfile?'确认更新身份与职责？':'确认发布这份草案？'):'退回这份草案？',
+          accept:approve?(isProfile?'确认更新':'确认发布'):'确认退回'});
         if(!ok||at!==readSeq||state.view!=='review'||value!==noteBox.value.trim())return;
-        await send({action:'decide',id,signature:res.signature,decision,note:value});
+        await send({action:'decide',id,signature:res.signature,decision,...(isProfile?{reply:value||undefined}:{note:value})});
         notes.delete(id);
         if(at!==readSeq)return;
-        close();notice(approve?'已发布到'+title(space):'已退回，原内容保持不变');offset=0;await load();
+        close();notice(approve?(isProfile?'已更新角色简介':'已发布到'+title(space)):'已退回，原内容保持不变');offset=0;await load();
       };
-      const approve=button('批准发布',()=>choose('approve'),'primary');
+      const approve=button(isProfile?'批准更新简介':'批准发布',()=>choose('approve'),'primary');
       approve.disabled=!!res.blocked;approve.id='reviewApprove';
       detail.append(node('row',approve,button('退回草案',()=>choose('reject'))));
     }else{
-      detail.append(note(when(res.decided)+' · '+(res.decision||'无备注')));
-      if(res.receipt)detail.append(fold('发布记录',plain(JSON.stringify(res.receipt,null,2))));
+      detail.append(note(when(res.decided)+' · '+(res.decision||labels[res.state])));
+      if(isProfile&&res.receipt?.reply)detail.append(fact('给角色的回复',res.receipt.reply));
+      if(isProfile&&res.state==='expired')detail.append(note('角色资料或连接发生变化。原稿已失效，未更改简介。'));
+      if(res.receipt&&res.state==='approved')detail.append(fold('发布记录',plain(JSON.stringify(res.receipt,null,2))));
     }
     detail.hidden=false;toBlock(focus);
   }
@@ -341,17 +393,50 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
     if(offset)pager.append(button('上一页',()=>page(Math.max(0,offset-20))));
     if(next!=null)pager.append(button('下一页',()=>page(next)));
   }
+  function noReviewSpaces(){
+    const start=empty('还没有可提交审核的范围','要发布协作知识，先创建办公室或接入角色。准备好资料后，回来点「刷新」。');
+    const office=text('a','打开办公室','text-btn');
+    office.href='./collaboration#officeRooms';office.target='_blank';office.rel='noopener';
+    start.append(node('row',office,button('整理已有记忆',()=>show('organize'))));
+    return start;
+  }
   function listing(result){
     const history=view==='history';
-    if(!history&&result.practices?.length){
+    if(!history){
+      const counts=result.counts.filter(c=>!scope.value||scope.value===c.space);
+      const total=counts.reduce((n,c)=>n+c.count,0),important=counts.reduce((n,c)=>n+c.priority,0);
+      if(total||priorityOnly){
+        const filter=button(priorityOnly?'查看全部待审 · '+total:'只看重点 · '+important,()=>{
+          priorityOnly=!priorityOnly;offset=0;return load();
+        });
+        filter.id='reviewPriority';filter.setAttribute('aria-pressed',String(priorityOnly));
+        filter.disabled=!priorityOnly&&(!important||important===total);
+        const summary=node('review-content',text('strong',important+' 项重点'+(total>important?'，另有 '+(total-important)+' 项待审核':'')),
+          note('其他共享变更也需人工确认。搁置期间保持原样。'));
+        const area=node('between review-priority',summary);
+        if(!filter.disabled)area.append(filter);
+        hint.append(area);
+      }
+    }
+    if(!history&&!priorityOnly&&result.practices?.length){
       const links=node('row');
       for(const p of result.practices)links.append(button(title(p.space)+' · '+p.count+' 项',()=>mode('sources',p.space)));
-      hint.append(node('review-content',text('strong','需要核对的角色经验'),
-        note('核对反复采用的做法和未采用或返工的原因。确认收益与适用范围后再决定是否提炼或修订。'),links));
+      hint.append(fold('可选 · 查看高频经验和不同条件下的选择',node('review-content',
+        note('核对采用、未采用或返工的原因。确认收益与适用范围后再决定是否提炼或修订。'),links)));
     }
     if(!result.reviews.length){
-      rows.append(empty(history?'暂无处理记录':'没有待审核的草案',history?'已发布和退回的内容会出现在这里。':'可以从现有资料中选择一组，交给指定的整理角色。'));
-      if(!history)rows.append(node('review-start',button('选择整理资料',()=>mode('sources'))));
+      if(priorityOnly&&!history)rows.append(empty('当前范围没有重点待审项','可切回全部待审查看其他变更。'));
+      else if(history)rows.append(empty('暂无处理记录','已发布、退回和失效的内容会出现在这里。'));
+      else if(!names.size)rows.append(noReviewSpaces());
+      else{
+        const waiting=result.jobs.some(job=>job.state==='assigned'&&(!scope.value||job.space===scope.value));
+        const start=empty(waiting?'正在等待整理角色提交草案':'没有待审核的草案',
+          waiting?'可在「整理资料」中查看任务和接收方。角色提交后，回到这里核对。':
+            '想发布协作知识，可以选择资料交给整理角色。想关联、去重或清理分类，请去「整理记忆」。');
+        start.append(node('row',button(waiting?'查看整理任务':'选择整理资料',()=>mode('sources',scope.value),'primary'),
+          button('整理已有记忆',()=>show('organize'),'text-btn')));
+        rows.append(start);
+      }
     }
     for(const row of result.reviews){
       const label=row.kind?labels[row.kind]||row.kind:labels[row.op];
@@ -376,15 +461,16 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
         if(row.limits)info.append(text('p','第 1 篇例外 · '+row.limits,'review-limit'));
       }
       if(history&&row.decision)info.append(note('审核备注 · '+row.decision));
-      const stats=row.drafts?row.drafts+' 项草案，'+row.sources+' 份依据':labels[row.op];
-      info.append(note([title(row.space),stats,author(row.author),when(row.decided||row.created)].join(' · ')));
-      rows.append(node('review-row',info,node('row',pill(labels[row.state]),button(history?'查看':'核对草案',()=>read(row.id)))));
+      const stats=row.op==='profile'?'仅更新公开简介':row.drafts?row.drafts+' 项草案，'+row.sources+' 份依据':labels[row.op];
+      info.append(note([...(row.op==='profile'?[stats]:[title(row.space),stats,author(row.author)]),when(row.decided||row.created)].join(' · ')));
+      const badge=!history&&row.priority?text('span','重点','review-key'):pill(labels[row.state]);
+      rows.append(node('review-row',info,node('row',badge,button(history?'查看':row.op==='profile'?'核对职责':'核对草案',()=>read(row.id)))));
     }
     paging(result.nextOffset);
   }
   async function materials(data,at){
     const space=scope.value,{curator,jobs}=data;
-    if(!space){rows.append(empty('尚无可选范围','请先创建办公室、项目或角色。'));return;}
+    if(!space){rows.append(noReviewSpaces());return;}
     const list=await send({action:'sources',space,offset,first:targetSource?.id});
     if(at!==seq||state.view!=='review')return;
     const active=jobs.find(j=>j.state==='assigned');
@@ -408,7 +494,7 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
     };
     const summary=node('review-content',text('strong','选择相关资料 → 核对分享内容 → 指定聊天提交草案'),
       note(list.policy.focus),note('整理角色能看到所选资料的内容和使用次数。使用说明与情境需另外勾选，会话记录、任务编号和你的评价不随本批发送。'));
-    if(space.startsWith('role:'))summary.append(fold('什么经验可以提炼成规则？',note('同一版本至少要有 '+list.policy.repeatThreshold+' 个任务报告采用且通过初筛，并且没有拒用或问题记录，才可提议通用规则。已登记的任务按任务编号去重，要求验收时须对应版本通过。未登记的按报告标题去重。用户指出问题的检索不加分。合理拒用也会提醒你检查适用边界，不能据此判定记忆有误。')));
+    if(space.startsWith('role:'))summary.append(fold('什么经验可以提炼成规则？',note('同一版本至少有 '+list.policy.repeatThreshold+' 条采用记录通过初筛，且没有拒用或问题记录，才可提议通用规则。已登记的按任务编号去重，要求验收时须对应版本通过。仅按标题去重的自报可能重复或合并任务。核对不同任务中哪些条件带来了收益。交付成功不证明记忆有用，合理拒用也不代表记忆有误。')));
     const contact=c=>c?c.name+' · '+c.host+' · '+c.chat:'尚未指定整理聊天';
     const recipientNote=note('');recipientNote.hidden=true;
     const picker=text('select');picker.id='reviewCurator';picker.setAttribute('aria-label','本批整理聊天');
@@ -595,20 +681,35 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
         await send({action:'retain',space,pin:{id:s.id,fingerprint:s.fingerprint}});
         picked.delete(s.id);pickedTitles.delete(s.id);withContext.delete(s.id);await load();
       })));
-      rows.append(node('review-source',input,node('review-content',node('row',pill(sourceLabel(s)),signals(s)),article,extra)));
+      rows.append(node('review-source',input,node('review-content',node('row',pill(sourceLabel(s)),signals(s,list.positiveBasis?.[s.id])),article,extra)));
     }
     update();
-    if(!list.sources.length)rows.append(empty('没有可整理的资料','工作时可通过 memory_knowledge 的 observe 记录新发现。'));
+    if(!list.sources.length){
+      const none=empty('这个范围还没有可整理的资料','请角色在工作时记录一条有依据的发现，再回到这里刷新。也可以换一个归属。');
+      const guide=text('a','查看如何积累和发布资料','text-btn');
+      guide.href='./collaboration/guide#feedback';guide.target='_blank';guide.rel='noopener noreferrer';
+      none.append(guide);
+      rows.append(none);
+    }
     paging(list.nextOffset);
     if(openCurrent)await openCurrent();
   }
   async function load(){
     const at=++seq,filter=targetSource?.space||scope.value;
+    if(view!=='pending')priorityOnly=false;
     close();noteHints.clear();hint.replaceChildren();rows.replaceChildren();pager.replaceChildren();
     for(const [key,el] of Object.entries(modes))el.setAttribute('aria-pressed',String(view===key));
-    const data=await send({action:'list',space:filter||undefined,history:view==='history',offset});
+    const failed=error=>{
+      if(at!==seq||state.view!=='review')return;
+      const issue=empty('审核资料暂时无法读取',error.message);
+      issue.append(button('重新读取',load));
+      rows.replaceChildren(issue);
+    };
+    let data;
+    try{data=await send({action:'list',space:filter||undefined,history:view==='history',priority:priorityOnly||undefined,offset});}
+    catch(error){failed(error);return;}
     if(at!==seq||state.view!=='review')return;
-    names=new Map(data.spaces.map(s=>[s.space,s.title]));
+    names=new Map(data.spaces.filter(s=>view!=='sources'||!s.space.startsWith('shared:')).map(s=>[s.space,s.title]));
     const totals=new Map(data.counts.map(s=>[s.space,s.count]));
     count(data.counts.reduce((n,s)=>n+s.count,0));
     scope.replaceChildren();
@@ -617,6 +718,7 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
       if(view==='sources'&&!names.has(key))continue;
       scope.append(new Option(title(key)+(totals.has(key)?' · '+totals.get(key)+' 待审':''),key));
     }
+    scope.hidden=!names.size&&!totals.size;
     const recommended=data.jobs.find(j=>j.state==='assigned')?.space||data.practices?.[0]?.space;
     if(view==='sources'&&!filter&&recommended&&names.has(recommended))scope.value=recommended;
     if(filter&&[...scope.options].some(opt=>opt.value===filter))scope.value=filter;
@@ -627,7 +729,7 @@ window.MindPondReview=function({$,api,run,show,empty,text,button,state,notice,wh
     if(targetSource&&filter!==scope.value){
       rows.append(empty('原资料的归属已不可用','请刷新或切换到其他归属。'));targetSource=null;return;
     }
-    if(view==='sources')await materials(data,at);
+    if(view==='sources')await materials(data,at).catch(failed);
     else listing(data);
   }
   for(const [key,el] of Object.entries(modes))el.onclick=()=>run(()=>key===view?load():mode(key),el);

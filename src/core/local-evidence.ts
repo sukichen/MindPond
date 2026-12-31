@@ -1,3 +1,5 @@
+import {sourceLocator,topicMentions} from './conversation-memory.js';
+
 export type RecallCard={
   summary:string; basis:string;
   details?:{ref:string;topic:string;basis:string;turn?:number;similarity?:number}[];
@@ -59,7 +61,7 @@ export function localEvidence(content:string,card:RecallCard,query:string){
   }
   const weights=frequencies.map(n=>1+Math.log((sentences+1)/(n+1)));
   const score=(hits:number[])=>hits.reduce((s,i)=>s+weights[i],0);
-  const topics=[];
+  const topics:{ref:string;topic:string;signal:number}[]=[];
   for(const {ref,topic,basis,similarity} of card.details??[]){
     const labels=matches(topic),hits=matches(basis);
     const signal=score(labels)+(similarity??0);
@@ -81,7 +83,34 @@ export function localEvidence(content:string,card:RecallCard,query:string){
     if(evidence.length===2)break;
   }
   const details=topics.sort((a,b)=>b.signal-a.signal).slice(0,1).map(({ref,topic})=>({ref,topic}));
-  return {evidence,details};
+  // A matched heading can point straight back to the visible summary.
+  // Select a more useful reference only after quote budgeting. Keep the
+  // original available as a fallback and never change the evidence itself.
+  function unreadDetail(included:readonly string[]){
+    const first=details[0],entries=card.details;
+    if(!first||!entries)return;
+    const head=entries.find(d=>d.ref===first.ref);
+    const visible=(basis:string)=>card.summary===basis||included.includes(basis);
+    if(!head||head.turn!==undefined||!visible(head.basis))return;
+    // A quote pinned to a speaker has additional evidence even when the
+    // words are identical. A title alone cannot stand in for attribution.
+    const locate=sourceLocator(content);
+    const origin=locate(head.basis);
+    if(!origin||origin.role)return;
+    // Nested references use the same parent.slot contract as expandBatch.
+    const children=new Map(entries.filter(d=>d.ref.startsWith(first.ref+'.')&&!visible(d.basis)).map(d=>[d.ref,d]));
+    if(!children.size)return;
+    const rankedChildren=topics.filter(t=>children.has(t.ref));
+    if(rankedChildren.length>1&&rankedChildren[0].signal===rankedChildren[1].signal)return;
+    // Being the only child is not evidence of relevance. Without a
+    // query match, only follow a unique label already in the heading
+    // that would be displayed. Never introduce a new topic by default.
+    const mentions=rankedChildren.length?undefined:topicMentions(head.topic);
+    const named=mentions?[...children.values()].filter(d=>mentions(d.topic)):[];
+    const other=rankedChildren.length?children.get(rankedChildren[0].ref):named.length===1?named[0]:undefined;
+    if(other&&locate(other.basis,other.turn))return [{ref:other.ref,topic:other.topic}];
+  }
+  return {evidence,details,unreadDetail};
 }
 
 /** Extract exact, bounded passages when a caller explicitly requests them.

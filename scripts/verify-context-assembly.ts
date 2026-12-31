@@ -5,7 +5,7 @@ import path from 'node:path';
 import {localEvidence} from '../src/core/local-evidence.js';
 import { expandBatch } from '../src/core/memory-expansion.js';
 import { GraphMemory } from '../src/core/graph-memory.js';
-import { assembleRecall, recallEntry } from '../src/core/context-assembly.js';
+import { assemblePresentedRecall, assembleRecall, recallEntry } from '../src/core/context-assembly.js';
 const temp=await fs.mkdtemp(path.join(os.tmpdir(),'mindpond-context-budget-'));
 process.env.EMBEDDING_ZH_ENABLED='false';
 const g=new GraphMemory('.',{dbPath:path.join(temp,'memory.db')});
@@ -64,6 +64,55 @@ try {
   const indexedNode=await g.getNodeById(indexed.id,{trackAccess:false});
   assert.equal(indexedNode?.anchors?.[0].details?.length,32);
   await g.deleteNode(indexed.id,'Remove test details');
+  // An optional detail pointer may advance only within its own anchor.
+  // Preserve the parent when a speaker, an ambiguous quote or a tight byte
+  // budget makes the replacement unreliable. No quote is removed to fit it.
+  {
+    const head={ref:'head',topic:'winding',basis:'Check winding.'};
+    const child={ref:'head.0',topic:'Extra winding instructions',basis:'Seat the cog. '+'Align the lock, then check the spring. '.repeat(8).trim()};
+    const other={ref:'head.1',topic:'Timing',basis:'Turn the key.'};
+    const card={summary:head.basis,basis:head.basis,details:[head,child]};
+    const text=[head.basis,child.basis,other.basis,'More info. '.repeat(80)].join('\n');
+    const detail=(entries:(typeof head&{similarity?:number})[],body=text,q='winding')=>localEvidence(body,{...card,details:entries},q);
+    const wanted=[{ref:child.ref,topic:child.topic}];
+    assert.deepEqual(detail(card.details).unreadDetail([]),wanted);
+    assert(!detail(card.details).unreadDetail([child.basis]));
+    assert(!detail([head,other]).unreadDetail([]),'one unrelated topic still stays hidden');
+    const named={...head,topic:'Timing and winding'};
+    assert.deepEqual(detail([named,other]).unreadDetail([]),[{ref:other.ref,topic:other.topic}]);
+    const mentioned=(topic:string,label:string)=>detail([{...head,topic},{...other,topic:label}]).unreadDetail([]);
+    assert(!mentioned('winding location','cat'),'a fragment of a word cannot redirect the pointer');
+    assert(!mentioned('winding AB034','AB03'),'a prefix cannot select another identifier');
+    assert(!mentioned('winding cafe\u0301','cafe'),'a combining mark belongs to its word');
+    assert.deepEqual(mentioned('winding transport, port','port'),[{ref:other.ref,topic:'port'}]);
+    assert.deepEqual(mentioned('winding · 证件期限','证件期限'),[{ref:other.ref,topic:'证件期限'}]);
+    assert(!detail([named,other,{...child,topic:'and'}]).unreadDetail([]),'two named topics remain ambiguous');
+    assert(!detail([head,child,{...other,topic:'winding advice'}]).unreadDetail([]),'tied query matches stay ambiguous');
+    assert(!detail([head,{...child,ref:'head2.0'}]).unreadDetail([]));
+    assert(!detail(card.details,text+child.basis).unreadDetail([]),'ambiguous detail');
+    assert(!detail(card.details,'Session date: 2026-03-02\nuser: '+head.basis+'\nassistant: '+child.basis).unreadDetail([]));
+    assert(!localEvidence(text,{...card,details:[{...head,turn:0},child]},'winding').unreadDetail([]));
+    const picked=detail([{...head,similarity:10},child,other],text,'winding timing');
+    assert.deepEqual(picked.unreadDetail([]),[{ref:other.ref,topic:other.topic}]);
+    assert.deepEqual(picked.unreadDetail([other.basis]),wanted,'use only quotes actually delivered');
+    assert(!detail([head,other,{...child,topic:'Parts'}]).unreadDetail([]),'unmatched siblings stay hidden');
+    const hit={...raw[0],node:{...raw[0].node,content:text}};
+    const make=(limit:number,concise:boolean)=>assemblePresentedRecall([hit],limit,1,async()=>({content:text}),
+      {scope:'details',concise,cards:new Map([[hit.node.id,card]]),query:'winding'});
+    const already=await make(3000,true);
+    assert(already.results[0].evidence?.includes(child.basis));
+    assert.equal(already.results[0].details?.[0].ref,head.ref,'the child was already quoted');
+    const room=await make(256,true);
+    assert(!room.results[0].evidence,'the long quote does not fit');
+    assert.deepEqual(room.results[0].details,wanted);
+    const base=[{ref:head.ref,topic:head.topic}];
+    const budget=room.contextBudget!.used-Buffer.byteLength(JSON.stringify(wanted))+Buffer.byteLength(JSON.stringify(base));
+    const tight=await make(budget,true);
+    assert.deepEqual(tight.results[0].details,base);
+    assert.equal(tight.contextBudget!.used,budget);
+    assert.deepEqual((await make(3000,false)).results[0].details,base);
+    console.log('PASS one in-scope reference after budgeting, ambiguity, speaker and fallback');
+  }
   const noTopics={summary:'Summary.',basis:'Summary.'};
   assert.deepEqual(localEvidence('An unrelated timer.',noTopics,'time').evidence,[]);
   assert(localEvidence('启用MCP后检查网络设置。',noTopics,'MCP网络设置').evidence.length);

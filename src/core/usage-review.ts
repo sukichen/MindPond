@@ -64,11 +64,14 @@ function packetEntries(entries:Awaited<ReturnType<typeof deliveryEntries>>,inclu
     input:context.input,hasRaw:chosen.some(e=>e.raw),
     // Binding stays local. Keep the previously authorized packet unchanged.
     binding:digest([recallId,context.sessionId,context.focus,context.tasks,delivery??null,
-      chosen.map(({position,id,version})=>[position,id,version])]),
+      // Bind the operator-only fit as well. Keep historical hashes identical
+      // when no such judgment was given.
+      chosen.map(({position,id,version,fit})=>[position,id,version,...(fit?[fit]:[])])]),
     // Do not pass raw memory IDs as implicit access to other owners.
-    entries:chosen.map(({id,position,representation,raw,preview,reason,context,disposition,changed})=>({
+    entries:chosen.map(({id,position,representation,raw,preview,reason,context,disposition,changed,checkedAction})=>({
       position,representation,disposition,
-      ...(raw&&!includeScenes?{withheld:true}:{preview,reason:localText(reason,240),context:localText(context,240)}),
+      ...(raw&&!includeScenes?{withheld:true}:{preview,reason:localText(reason,240),context:localText(context,240),
+        ...(checkedAction?{checkedAction}:{})}),
       ...(!id?{unavailable:true}:changed?{changed:true}:{})})),
   };
 }
@@ -110,7 +113,7 @@ async function preview(db:Database,recallId:string,revision:number,includeScenes
   const withdrawn=await db.get<{last_review_id:string}>(
     'SELECT last_review_id FROM memory_usage_review_withdrawals WHERE recall_id=?',[recallId]);
   return {packet,checked,...(scope?{priorOptions:options??[]}:{}),
-    fingerprint:digest([revision,includeScenes,packet,...(onlyConditions?[checked.binding,checked.entries]:[]),...(withdrawn?[withdrawn.last_review_id]:[]),...(scope?[selected]:[])]),
+    fingerprint:digest([revision,includeScenes,packet,...(onlyConditions?[checked.binding,checked.entries]:entries.some(e=>e.fit)?[checked.binding]:[]),...(withdrawn?[withdrawn.last_review_id]:[]),...(scope?[selected]:[])]),
     canIncludeScenes:!!history?.scenes.length||checked.hasRaw,canIncludeDelivery:!!delivery,canCheckConditions:!!neutral.length};
 }
 type Person={name:string;roleId:string;host:string;chat:string};
@@ -167,7 +170,14 @@ async function resolvedChecks(db:Database,row:Review){
   if(!context)return;
   const entries=await deliveryEntries(db,row.recall_id);
   const delivery=(await reviewMode(db,row.id))==='delivery'?await receiptDelivery(db,row.recall_id):undefined;
-  return readReferences(packetEntries(entries,!!row.include_scenes,context,row.recall_id,delivery),record.refs,record.signature);
+  // The worker never sees the reporting agent's fit judgment. Only after
+  // resolving the exact evidence can management compare the two opinions.
+  const result=readReferences(packetEntries(entries,!!row.include_scenes,context,row.recall_id,delivery),record.refs,record.signature);
+  return result?.map(check=>{
+    const entry=entries.find(e=>e.position===check.position);
+    if(!entry?.fit||entry.raw&&!row.include_scenes)return check;
+    return {...check,reportedFit:entry.fit,...(entry.checkedAction?{checkedAction:entry.checkedAction}:{})};
+  });
 }
 export async function reviewStatus(db:Database,recallId:string,grant:()=>Promise<Grant>,now=Date.now()){
   const row=await db.get<Review>('SELECT * FROM memory_usage_reviews WHERE recall_id=?',[recallId]);

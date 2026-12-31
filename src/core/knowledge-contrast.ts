@@ -6,7 +6,7 @@ import {digest} from './growth.js';
 // semantically or treat a missing key as the opposite of a known condition.
 type Choice='used'|'rejected';
 type Observation={disposition:Choice;task:string|null;recallId:string;taskTitle?:string;focused?:number;
-  reason:string;context?:string;outcome:string;issue?:string;situation:string|null};
+  reason:string;context?:string;outcome:string;issue?:string;fit?:string;checkedAction?:string;situation:string|null};
 type Row=Omit<Observation,'situation'>&{facts:Situation};
 function fields(a:Row,b:Row){
   const left=new Map(a.facts.map(c=>[c.key,c.value]));
@@ -41,7 +41,8 @@ function prepare(row:Observation):Row{
   return {...rest,facts:facts.success?facts.data:[]};
 }
 function visible(row:Row){
-  return {outcome:row.outcome,reason:localText(row.reason,200),issue:row.issue||undefined,context:localText(row.context,120)};
+  return {outcome:row.outcome,reason:localText(row.reason,200),issue:row.issue||undefined,fit:row.fit||undefined,
+    ...(row.checkedAction?{checkedAction:localText(row.checkedAction,96)}:{}),context:localText(row.context,120)};
 }
 const names={same:'同一登记任务',distinct:'不同登记任务',unverified:'任务独立性未确认'};
 const labels:Record<string,string>={different:'不同',same:'相同',missing:'仅一侧记录'};

@@ -28,7 +28,7 @@
   status.setAttribute('role','status');
   fields.append(toggleLabel,label,save,reload);
   form.append(
-   el('h3','发信后等待反馈'),
+   el('h2','发信后等待反馈'),
    el('p','关闭并保存后，角色发完消息就返回，正在等待的发信也会结束等待。'),
    fields,
    el('p','开启后，角色可以随发信请求等待。收到收件角色对该消息的关联回复即返回。最短等待窗口设为 0 表示不设下限，上限见输入框。'),

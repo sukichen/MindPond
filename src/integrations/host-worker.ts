@@ -25,7 +25,21 @@ const close=async()=>{
 process.once('SIGTERM',()=>{void close().finally(()=>process.exit());});
 async function execute(request:any,signal:AbortSignal){
   try{
-    const response=await client.callTool({name:request.tool,arguments:request.args??{},_meta:{'ai.opencode/sessionID':request.sessionId,'mindpond/localModel':request.model}},undefined,{signal});
+    // Reserved local frames never go through the model-facing dispatcher.
+    if(request.tool==='@host/compact'){
+      if(!/^[A-Za-z0-9_.:-]{1,128}$/.test(request.sessionId)||request.args?.source!=='opencode')
+        throw new MindPondError('invalid_input','Invalid native event');
+      const binding=await graph.memoryOwners.nativeBinding('opencode',request.sessionId);
+      const result=binding&&!signal.aborted?await graph.roleContinuity.hostCompaction({
+        v:1,principal:binding.principal,agentId:binding.connector_id,transport:'http-mcp',
+        runtimeId:binding.runtime_id,runtimeMode:'opencode_metadata',nativeChatId:request.sessionId,
+        issuedAt:Date.now(),expiresAt:Date.now()+30000
+      },request.args):{status:'unbound'};
+      process.stdout.write(JSON.stringify({id:request.id,result})+'\n');
+      return;
+    }
+    const response=await client.callTool({name:request.tool,arguments:request.args??{},_meta:{
+      'ai.opencode/sessionID':request.sessionId,'mindpond/localModel':request.model,'mindpond/localWorkspace':request.workspace}},undefined,{signal});
     const text=(response.content as Array<{type:string;text:string}>).find(c=>c.type==='text')!.text;
     let payload;try{payload=JSON.parse(text);}catch{throw new MindPondError(response.isError?'invalid_input':'internal',response.isError?text:'Invalid Memory response');}
     if(response.isError){process.stdout.write(JSON.stringify({id:request.id,error:payload.error??payload})+'\n');return;}

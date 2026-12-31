@@ -85,8 +85,8 @@ export function usageScope(query: MemoryQuery) {
   });
 }
 
-export async function stampRecall(db: Database, recallId: string, query: MemoryQuery, channel: RecallChannel, hasLinks: boolean,intent:RecallIntent) {
+export async function stampRecall(db: Database, recallId: string, query: MemoryQuery, channel: RecallChannel, hasLinks: boolean,intent:RecallIntent,presented?:readonly object[]) {
   const item=await db.run(`INSERT INTO memory_usage_items(id,recall_id,scope_hash,channel,continuation,build_id,has_links)
     VALUES(?,?,?,?,?,?,?)`, [recallId, recallId, usageScope(query), channel, query.cursor ? 1 : 0, releaseInfo().buildId, Number(hasLinks)]);
-  await captureUsageContext(db,item.lastID!,query,intent);
+  return captureUsageContext(db,item.lastID!,query,intent,presented);
 }

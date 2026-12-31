@@ -15,7 +15,7 @@ import { MindPondError } from './errors.js';
 
 /** Semver of the host protocol. A major bump marks incompatible rule changes:
  * clients must reject or negotiate a downgrade, never apply stale rules. */
-export const PROTOCOL_VERSION = '1.8.0';
+export const PROTOCOL_VERSION = '1.8.1';
 
 export interface ProtocolSection { id: string; title: string; rules: number[]; digest: string; text: string }
 
@@ -36,9 +36,17 @@ const SECTION_RULES: ReadonlyArray<{ id: string; title: string; rules: number[] 
 
 function splitNumberedRules(profile: CollaborationProfile): Map<number, string> {
   const map = new Map<number, string>();
+  let current: number | undefined;
   for (const line of hostPolicy(profile).split('\n')) {
     const m = line.match(/^(\d+)\.\s+(.*)$/);
-    if (m) map.set(Number(m[1]), m[2]);
+    if (m) {
+      current = Number(m[1]);
+      map.set(current, m[2]);
+    } else if (current !== undefined) {
+      // The Office rule spans multiple lines. Its digest and delta must
+      // cover the same instructions as a client receiving the full policy.
+      map.set(current, map.get(current) + '\n' + line);
+    }
   }
   return map;
 }

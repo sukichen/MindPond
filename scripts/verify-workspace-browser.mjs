@@ -6,6 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import {verifyOrganizationWorkspace} from './helpers/verify-organization-workspace.mjs';
+import {verifyOrganizationGuide} from './helpers/verify-organization-guide.mjs';
 import {verifyKnowledgeWorkspace} from './helpers/verify-knowledge-workspace.mjs';
 import {verifyFeedbackWorkspace} from './helpers/verify-feedback-workspace.mjs';
 import {spawn} from 'node:child_process';
@@ -78,6 +79,19 @@ async function makeClient(width,height,touch){
     await click('.mp-rail '+dest);
     await visible('body[data-page="'+id+'"]');
   };
+  async function guide(chapter){
+    const selector='.mp-rail [data-page-id=guide]',original=page.url();
+    if(!await el(selector).isVisible())await click('.mp-dock button');
+    const [help]=await Promise.all([context.waitForEvent('page',{timeout:9000}),click(selector)]);
+    try{
+      await help.locator('#'+chapter+' h1').waitFor({timeout:9000});
+      const url=help.url();
+      assert.equal(url,base+'collaboration/guide#'+chapter,'help preserves the installation prefix and carries only a fixed chapter');
+      assert(await help.evaluate(()=>!window.opener&&!document.referrer));
+      assert.equal(page.url(),original,'reading instructions must not replace the workspace');
+      return url;
+    }finally{await help.close();}
+  }
   async function fit(label){
     const problems=await page.evaluate(()=>{
       const result=[];
@@ -133,6 +147,7 @@ async function makeClient(width,height,touch){
     await click('#officeSceneList');
     await click('#officeTaskDashboardTab');await visible('#officeTaskDashboard');
     await click('#officeGuidedTaskTab');await visible('#officeGuidedTasks');
+    assert.match(await el('.mp-rail [data-page-id=guide]').getAttribute('href'),/#tasks$/);
     if(touch){
       await click('#officeToggleRoomList');await click('#officeCreateButton');
       await el('#officeRoomForm [name=title]').fill('另一个办公室');
@@ -143,7 +158,9 @@ async function makeClient(width,height,touch){
       await visible('#officeTitle:text-is("'+officeTitle+'")');
     }
     await click('#officeTabMessages');await visible('#officeMessagePanel');
-    await jump('guide');await jump('officeRooms');await visible('#officeTitle');
+    const chapter=await guide('messages');
+    assert(await el('#officeMessagePanel').isVisible(),'help leaves the current discussion open');
+    await page.goto(chapter);await jump('officeRooms');await visible('#officeTitle');
     assert.equal(await el('#officeTitle').innerText(),officeTitle,'return to the same office');
     assert(await el('#officeMessagePanel').isVisible(),'return to the same room panel');
     await page.reload();await visible('#officeMessagePanel');
@@ -224,7 +241,7 @@ async function makeClient(width,height,touch){
     await click('[data-editor-tab=edit]');
     await visible('#memoryContent');
   }
-  return {page,el,click,visible,hidden,jump,fit,connect,office,openEdit};
+  return {page,el,click,visible,hidden,jump,guide,fit,connect,office,openEdit};
 }
 try{
   const port=await waitForServer();
@@ -377,6 +394,8 @@ try{
       await jump(id);await fit(id);
     }
     await page.keyboard.press('Control+k');await visible('.mp-palette');
+    await el('.mp-palette input').fill('去重');
+    assert.equal(await el('.mp-palette a.is-selected').getAttribute('data-page-id'),'organize');
     await el('.mp-palette input').fill('记忆库');await page.keyboard.press('Enter');
     await visible('.library-entry');await click('#openLibraryGraph');
     await el('#signal.live').waitFor({state:'attached'});
@@ -431,10 +450,13 @@ try{
     await click('#previewAgent');await visible('#planPreview');
     assert.match(await el('#planPreview').textContent(),/来源序号 1/);
     await fit('short ref preview');
-    await click('#release');await hidden('#orgReading');
+    await click('#release');await visible('#memoryConfirm');await click('#memoryConfirm [value=cancel]');
+    await visible('#planPreview');assert.match(await el('#agentPlan').inputValue(),/membershipIds/);
+    await click('#release');await visible('#memoryConfirm');await click('#memoryConfirm [value=confirm]');
+    await hidden('#orgReading');
     await page.reload();
     await visible('#memoryAccess #memoryAuthIssue');
-    await jump('guide');await click('[data-zoom]:visible');
+    await page.goto(await client.guide('start'));await click('[data-zoom]:visible');
     await visible('#shotFull');await click('#shotSize');await visible('#shotSize[aria-pressed=true]');
     await click('#shotClose');await hidden('#shotDialog');
     await fit('guide');
@@ -457,7 +479,8 @@ try{
     await click('#usageRows button');await visible('#usageDetail .usage-context');
     assert.equal(await el('#usageDetail .usage-query').textContent(),query);
     assert.equal(await page.locator('#usageDetail img').count(),0);
-    await click('#usageDetail .usage-context button');
+    // A comparable receipt can also offer 逐条核对 before this control.
+    await click('#usageDetail .usage-context button:text-is("查看会话上下文")');
     await visible('#usageDetail .usage-trace:has-text("检查上次交接")');
     await fit('feedback conversation');
     assert(!page.url().includes(sessionId));
@@ -470,6 +493,7 @@ try{
   console.log('PASS feedback context, session search, neighbouring recalls, literal HTML and working links');
   await verifyKnowledgeWorkspace({root,dir,base,headers,operatorKey,roomId,desktop,phone});
   await verifyOrganizationWorkspace({base,headers,operatorKey,makeClient});
+  await verifyOrganizationGuide({base,headers,operatorKey,makeClient});
   await verifyFeedbackWorkspace({root,dir,base,makeClient});
   assert.deepEqual(issues,[]);
   console.log('PASS desktop and touch usage feedback, restricted API, real follow-up and reviewed JSON download');

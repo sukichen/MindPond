@@ -11,7 +11,7 @@ import { MindPondError } from '../core/errors.js';
 export type MemoryClient = 'codex' | 'claude' | 'opencode';
 export interface ClientBundleOptions {
   client: MemoryClient; directory: string; dbPath?: string;
-  remoteUrl?:string;tokenFile?:string;allowHttp?:boolean;
+  remoteUrl?:string;tokenFile?:string;allowHttp?:boolean;compactResume?:boolean;
   name?: string; embeddingConfigPath?:string;modelDirectory?:string; nodePath?: string; mcpPath?: string;
 }
 interface BundleManifest {
@@ -32,6 +32,7 @@ function toml(v:unknown):string {
 export async function prepareClientBundle(options:ClientBundleOptions) {
   if(!['codex','claude','opencode'].includes(options.client))throw conflict('Unsupported client');
   const directory=absolute(options.directory,'directory'), remote=!!options.remoteUrl;
+  if(options.compactResume&&(options.client!=='opencode'||remote))throw conflict('For per-chat HTTP compaction use office-prepare. Local compact-resume requires the OpenCode adapter.');
   const dbPath=remote?'':absolute(options.dbPath!,'dbPath');
   if(remote&&(options.dbPath||options.embeddingConfigPath||options.modelDirectory))throw conflict('Remote connection identities, database and model are controlled by the central server');
   if(remote){const url=new URL(options.remoteUrl!);if(url.username||url.password||url.search||url.hash||!['https:','http:'].includes(url.protocol))throw conflict('Invalid remote endpoint');const token=absolute(options.tokenFile!,'tokenFile');if(token===directory||token.startsWith(directory+path.sep))throw conflict('Keep credentials outside the removable bundle');}
@@ -63,7 +64,7 @@ export async function prepareClientBundle(options:ClientBundleOptions) {
     if(native){
       const pluginPath=path.join(path.dirname(server.args[0]),'integrations','opencode-plugin.js');
       await fs.access(pluginPath);
-      files['mindpond-plugin.mjs']=`import { createOpenCodeMemoryPlugin } from ${JSON.stringify(pathToFileURL(pluginPath).href)};\nexport default (host)=>createOpenCodeMemoryPlugin(host,${JSON.stringify({dbPath,nodePath:server.command,...(options.embeddingConfigPath?{embeddingConfigPath:absolute(options.embeddingConfigPath,'embeddingConfigPath')}:{}),...(options.modelDirectory?{modelDirectory:absolute(options.modelDirectory,'modelDirectory')}: {})})});\n`;
+      files['mindpond-plugin.mjs']=`import { createOpenCodeMemoryPlugin } from ${JSON.stringify(pathToFileURL(pluginPath).href)};\nexport default (host)=>createOpenCodeMemoryPlugin(host,${JSON.stringify({dbPath,nodePath:server.command,...(options.compactResume?{compactResume:true}:{}),...(options.embeddingConfigPath?{embeddingConfigPath:absolute(options.embeddingConfigPath,'embeddingConfigPath')}:{}),...(options.modelDirectory?{modelDirectory:absolute(options.modelDirectory,'modelDirectory')}: {})})});\n`;
     }
     const config={...(native?{plugin:[pathToFileURL(path.join(directory,'mindpond-plugin.mjs')).href]}:{}),mcp:{[name]:{type:'local',command:[server.command,...server.args],environment:env,enabled:!native,timeout:native?15000:OFFICE_TOOL_TIMEOUT_MS}},instructions:[path.join(directory,'instructions.md')]};
     files['opencode.json']=json(config);

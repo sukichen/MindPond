@@ -87,7 +87,8 @@ export class MemoryOwners {
         }
         if(owner.kind!=='agent')throw new MindPondError('scope_denied','Memory actor must be a human or authenticated role');
         const rooms=await this.offices(owner.id,assignmentIds);
-        if(officeId&&!rooms.some(o=>o.id===officeId))throw new MindPondError('scope_denied','Your role is not a permitted member of this office');
+        if(officeId&&!rooms.some(o=>o.id===officeId))throw new MindPondError('scope_denied','Your role is not a permitted member of this office',{
+            nextAction:'Use the officeId from memory_offices. For library spaces such as project:<id> use memory_action with tool="memory_knowledge" and arguments.space.'});
         const domains=officeId?[]:[await this.domain(owner)];
         for(const o of rooms.filter(o=>!officeId||o.id===officeId))domains.push(await this.domain({kind:'office',id:o.id}));
         return {domains};

@@ -404,7 +404,7 @@
 #officeRoleInspector .office-role-memory-permissions input { width:auto; }
 
 .recording-head,.recording-foot{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
-.recording-head h3,.recording-foot p{margin:0}
+.recording-head h2,.recording-foot p{margin:0}
 #recordingCurrent{background:var(--wash);color:var(--pine);border-radius:6px;padding:3px 9px;font-size:12px}
 #taskRecording fieldset{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));min-width:0;padding:0;border:0;gap:8px;margin:5px 0 10px}
 #taskRecording legend{font-size:12px;color:var(--muted);padding:0 0 8px}
@@ -436,6 +436,10 @@
 .task-assignment [role=alert] { margin:0; color:#98432d; }
 .task-assignment [role=alert]:empty { display:none; }
 .office-continuity-card details p { white-space:pre-wrap; }
+.office-compact-card pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:22rem; overflow:auto; font:inherit; line-height:1.65; }
+.office-compact-card > button { margin-top:8px; }
+.office-compact-setup { margin:12px 0; padding:12px; border:1px solid var(--line); border-radius:10px; overflow-wrap:anywhere; }
+.office-compact-setup summary,.office-compact-card summary { cursor:pointer; font-weight:600; }
 
 .task-run-history{margin:10px 0;min-width:0;border-block:1px solid var(--line);padding:10px 0;container-type:inline-size}
 .task-run-history>small{display:block;color:var(--muted);margin:2px 0 6px}

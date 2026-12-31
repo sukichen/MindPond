@@ -17,7 +17,10 @@ window.MindPondInsights=(()=>{
       [...nav.children].forEach((button,i)=>button.setAttribute('aria-pressed',String(i===index)));
       const pane=document.createElement('div');
       pane.dataset.insight=panes[index][1];
-      content.replaceChildren(pane);
+      const heading=document.createElement('h2');
+      heading.className='sr-only';
+      heading.textContent=panes[index][0];
+      content.replaceChildren(heading,pane);
       try{await window[panes[index][1]].mount(pane,api,{...context,
         activity:index===1,task,openActivity:filter=>show(1,filter)});}
       catch(error){pane.textContent=error.message;if(pane.isConnected)refresh.hidden=false;}

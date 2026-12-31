@@ -168,6 +168,9 @@ try{
   assert.equal((await workerMemory('memory_get',priorRead)).content,previousBody);
   // A pause can arrive after the initial control check but before a
   // speculative memory read completes. A retry must not obscure it.
+  const raceMail=await call('guest','office_message',{action:'send',recipient:role.worker,
+    body:'Keep this record processing during the interruption.',key:'during-prefetch'});
+  await call('worker','office_message',{action:'take',messageId:raceMail.messageId,key:'take-before-prefetch'});
   const originalRecall=graph.recallPresented;
   let pauseId:string|undefined;
   try{
@@ -180,6 +183,12 @@ try{
     assert(pauseId);
     assert.equal(raced.attention.controlRequests[0].id,pauseId);
     assert(!raced.taskEvidence);
+    assert.equal(raced.attention.processingMessages,1);
+    assert(!raced.attention.readCall,'remove stale mail suggestion on an incoming pause');
+    assert.match(raced.attention.controlDetails,/office_host/);
+    assert.match(raced.next,/controls first/i);
+    assert.doesNotMatch(raced.next,/readCall/);
+    assert.equal(raced.contextBudget.used,Buffer.byteLength(JSON.stringify(raced)));
   }finally{graph.recallPresented=originalRecall;}
   await call('worker','office_host',{action:'ack',requestId:pauseId,outcome:'acknowledged',evidence:'Paused fixture'});
   const continued=await graph.officeCollaboration.requestControl({roleId:role.worker,action:'resume',
@@ -191,6 +200,9 @@ try{
   const restarted=await task('worker',{action:'execution',taskId,expectedRevision:interrupted.revision,
     change:{action:'resume',expectedRunRevision:interrupted.run.revision},key:'resume-run-prefetch'});
   assert.equal(restarted.task.run.state,'active');
+  const refreshed=await call('worker','role_sync',{includeGuidance:false});
+  assert.equal(refreshed.attention.readCall.tool,'office_receive');
+  assert.equal(refreshed.processing[0].messageId,raceMail.messageId);
   assert(!JSON.stringify(claimedFirst).includes('locally verified checksums'));
   assert(Number.isSafeInteger(claimedFirst.receipts.claimedAt));
   const probe=claimedFirst.submission.preflight;

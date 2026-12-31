@@ -5,9 +5,9 @@ import { OPEN_SESSION_SQL, READABLE_DOMAIN_SQL, resolveReadDomains, sameDomain, 
 import { MindPondError } from './errors.js';
 import { readMemberships, storedDomain, type NodeRow } from './graph-records.js';
 import type { GraphMemory } from './graph-memory.js';
-import { type MemoryNode, type MemoryQuery, type MemoryUseReportInput, type RecallDisposition, type RecallFeedbackInput, type RecallFeedbackSummary, type SearchResult } from './graph-types.js';
+import { ACTION_CONDITIONS, type MemoryNode, type MemoryQuery, type MemoryUseReportInput, type RecallDisposition, type RecallFeedbackInput, type RecallFeedbackSummary, type SearchResult } from './graph-types.js';
 import { stampRecall, type RecallChannel } from './usage-receipt.js';
-import type {RecallIntent} from './usage-context.js';
+import {localText,roleDelivery,type RecallIntent} from './usage-context.js';
 import { digest, normalizeSources, stableJSON, textField, type SourceReference } from './growth.js';
 
 /** Local database work only. Runs before the receipt transaction commits. */
@@ -62,8 +62,12 @@ export class RecallHistory {
         'INSERT INTO memory_recalls(id,run_id,host_id,query_hash,result_ids,created_at) VALUES (?,?,?,?,?,?)',
         [recallId, query.runId ?? null, query.hostId ?? null, queryHash, stableJSON(resultIds), Date.now()]
       );
-      await stampRecall(this.db, recallId, query, channel, results.some(result=>result.depth>0),intent);
-      await intent.onDelivery?.(recallId,resultIds);
+      const receiptRun=await stampRecall(this.db, recallId, query, channel, results.some(result=>result.depth>0),intent,
+        presented?.length===results.length?presented:undefined);
+      // The task, version and delivered originals must be pinned together.
+      // Expansion and guided prefetch reach this same transaction.
+      if(intent.onDelivery)await intent.onDelivery(recallId,resultIds);
+      else await roleDelivery(query.hostId)?.(recallId,resultIds,receiptRun);
       await this.source.episodes.stamp(recallId,query,results,plan);
       await this.source.logAction({ action: 'memory_recalled', reason: stableJSON({ recallId, runId: query.runId ?? null, resultCount: resultIds.length }) });
       // Log only delivered records, after the context budget has been applied.
@@ -143,6 +147,8 @@ export class RecallHistory {
    * needed by a later organizer. Signals only request review: semantic edits,
    * association weights and importance never change here. */
   async reportMemoryUse(input: MemoryUseReportInput, context?:DomainReadContext,authorize?:()=>Promise<void>) {
+    if(input.envMismatch!==undefined&&typeof input.envMismatch!=='boolean')
+      throw new MindPondError('invalid_input','envMismatch must be boolean.');
     textField(input.reportId, 'reportId', 256);
     textField(input.recallId, 'recallId', 256);
     textField(input.task, 'task', 1000);
@@ -158,10 +164,20 @@ export class RecallHistory {
       observedIds.add(item.memoryId);
       if (!['used','rejected','unassessed'].includes(item.disposition)) throw new MindPondError('invalid_input','Invalid disposition');
       if (item.disposition === 'used') usedIds.add(item.memoryId);
+      const {actionCheck,...observation}=item;
+      if ('fit' in observation || 'checkedAction' in observation ||
+        (actionCheck!==undefined && (!actionCheck || !ACTION_CONDITIONS.includes(actionCheck.prerequisites))))
+        throw new MindPondError('invalid_input','Invalid actionCheck for this task.');
+      const action=actionCheck&&textField(actionCheck.action,'actionCheck.action',96);
+      if(action&&(/[\p{Cc}\p{Zl}\p{Zp}\p{Cs}]/u.test(action)||localText(action,96)!==action))
+        throw new MindPondError('invalid_input','Use a single line without credentials for actionCheck.action.');
       if (item.issue !== undefined && !['incorrect','outdated','incomplete','missing_anchor'].includes(item.issue)) throw new MindPondError('invalid_input','Invalid issue');
       if (item.issue && !item.context) throw new MindPondError('invalid_input','Issue review requires the original task context');
       if (item.context !== undefined) textField(item.context, 'observation context');
-      return { ...item, sourceRefs: normalizeSources(item.sourceRefs) };
+      // Normalize only explicit reports to the curator's existing vocabulary.
+      // A reminder that prevents an action can still be useful.
+      const fit=actionCheck&&({met:'applies',unmet:'excluded',unknown:'unknown'} as const)[actionCheck.prerequisites];
+      return { ...observation,...(action?{fit,checkedAction:action}:{}),sourceRefs:normalizeSources(item.sourceRefs) };
     });
     const coUses = (input.coUses ?? []).map(pair => {
       if (!Array.isArray(pair.memoryIds) || pair.memoryIds.length !== 2 || pair.memoryIds[0] === pair.memoryIds[1] ||
@@ -183,7 +199,10 @@ export class RecallHistory {
         return JSON.parse(prior.receipt);
       }
       for (const id of observedIds) {
-        if (!targets.has(id)) throw new MindPondError('invalid_input','Report may only address returned memories',{field:'observations'});
+        if (!targets.has(id)) throw new MindPondError('invalid_input','Report may only address returned memories',{
+          field:'observations',
+          nextAction:'Choose a recallId that returned every observed memoryId. For separate reads, send separate reports with distinct reportIds. Keep coUses within one report.'
+        });
         if (!targets.get(id)!.present) throw new MindPondError('not_found','Memory to review no longer exists');
       }
       const signalRows: Array<{id:string;kind:'review_memory'|'review_association';domain:MemoryDomainRef;spaceId:string|null;memoryType:string|null;memoryAId:string;memoryBId:string|null;reason:string;context:string;sourceRefs:SourceReference[]}> = [];
@@ -206,8 +225,9 @@ export class RecallHistory {
           reason:pair.reason,context:pair.context,sourceRefs:[]});
       }
       const feedback = await this.recordFeedback({...input,decisions:observations},targets);
+      const correction=input.envMismatch?{environmentCleared:await this.source.episodes.mismatch(input)}:{};
       const now=Date.now();
-      const receipt={reportId:input.reportId,recallId:input.recallId,feedback,signals:signalRows.map(({id,kind})=>({id,kind})),
+      const receipt={reportId:input.reportId,recallId:input.recallId,feedback,...correction,signals:signalRows.map(({id,kind})=>({id,kind})),
         next:signalRows.length?'memory_improvement_list: review suggestions in their original domain; verify evidence before changing memory':'no memory maintenance required'};
       await this.db.run('INSERT INTO memory_use_reports(id,recall_id,request_hash,payload,receipt,created_at) VALUES (?,?,?,?,?,?)',
         [input.reportId,input.recallId,requestHash,stableJSON(normalized),stableJSON(receipt),now]);

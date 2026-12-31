@@ -4,7 +4,9 @@ import { OPEN_SESSION_SQL } from './domain.js';
 import type { GraphMemory } from './graph-memory.js';
 import { usageScope } from './usage-receipt.js';
 import {contextJoin,localText} from './usage-context.js';
+import {readProgress,rereadSummary} from './usage-progress.js';
 import {contextSearch,deliveryEntries,overviewContext,readUsageContext,sessionEvidence,summaryColumns} from './usage-evidence.js';
+import {focusReceipts} from './usage-focus.js';
 import {receiptDelivery} from './usage-delivery.js';
 import {offerReview,reviewStatus,withdrawReview} from './usage-review.js';
 import { MindPondError } from './errors.js';
@@ -29,8 +31,8 @@ const request = z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('learning'),days:windowDays.default(30)}),
   z.strictObject({action:z.literal('reviewReceipts'),jobId:id,before:cursor.optional()}),
   z.strictObject({action:z.literal('overview'),days:windowDays.default(30),build:buildFilter.default('all')}),
-  z.strictObject({action:z.literal('list'),...page,search:searchTerm,purpose:purposeSchema.optional(),
-    filter:z.enum(['recent','unrated','empty','declined','suggested','curator','connections','experiences','open','waiting','ready','verified','recurred','dismissed','rated','annotated']).default('recent')}),
+  z.strictObject({action:z.literal('list'),...page,search:searchTerm,compareReads:z.boolean().optional(),purpose:purposeSchema.optional(),
+    filter:z.enum(['recent','focus','unrated','empty','declined','suggested','curator','connections','experiences','open','waiting','ready','verified','recurred','dismissed','rated','annotated']).default('recent')}),
   z.strictObject({action:z.literal('detail'),itemId}),
   z.strictObject({action:z.literal('session'),recallId:id}),
   z.strictObject({action:z.literal('reviewTargets')}),
@@ -222,6 +224,7 @@ export class UsageFeedback {
     const params:(string|number)[]=[q.before??Number.MAX_SAFE_INTEGER];
     const search=q.search?contextSearch(q.search):undefined;
     let join='';
+    let focus:Awaited<ReturnType<typeof focusReceipts>>|undefined;
     if(q.action==='candidates'){
       const last=await this.lastEvent(q.rootId);
       if(!last||q.expected!==last.id)throw stale();
@@ -232,6 +235,12 @@ export class UsageFeedback {
       if(q.purpose&&q.filter!=='annotated')throw invalid('请先选择已标记实际作用。');
       switch(q.filter){
         case 'recent':break;
+        case 'focus':
+          focus=await focusReceipts(this.db,()=>this.graph.curation.status(),this.now());
+          if(!focus.size)return {rows:[]};
+          clauses.push('c.seq IN (SELECT value FROM json_each(?))');
+          params.push(JSON.stringify([...focus.keys()]));
+          break;
         case 'annotated':
           clauses.push(q.purpose?hasPurpose:hasImpacts);
           if(q.purpose)params.push(q.purpose);
@@ -294,13 +303,23 @@ export class UsageFeedback {
       }
     }
     const page=selected?`${receipts} ${contextJoin} WHERE c.seq IN (SELECT value FROM json_each(?))`:from;
-    const rows=selected?.length===0?[]:await this.db.all<(Receipt&{impacts:string})[]>(`
+    const rows=selected?.length===0?[]:await this.db.all<(Receipt&{impacts:string;sessionId:string|null;reread?:ReturnType<typeof rereadSummary>})[]>(`
       SELECT ${receiptColumns},${summaryColumns},${impactSummary} impacts ${page} ORDER BY c.seq DESC LIMIT ?`,
       [this.now(),...(selected?[JSON.stringify(selected)]:params),q.limit+1]);
     const more=rows.length>q.limit;
     if(more)rows.pop();
+    // Compare only an explicitly requested, already authorized page. Never
+    // scan the inbox for matches, hide results, or disturb the keyset cursor.
+    if(q.action==='list'&&q.compareReads&&process.env.MINDPOND_USAGE_CONTEXT!=='off'){
+      for(const row of rows){
+        if(!row.sessionId||!row.recallId||!row.returned)continue;
+        const entries=await deliveryEntries(this.db,row.recallId);
+        const summary=rereadSummary(await readProgress(this.db,row.recallId,entries));
+        if(summary)row.reread=summary;
+      }
+    }
     return {...(q.action==='list'&&q.filter==='annotated'?{impactOptions}:{}),
-      rows:rows.map(({impacts,...r})=>({...r,...overviewContext(r),impact:summarizeImpacts(impacts),
+      rows:rows.map(({impacts,...r})=>({...r,...overviewContext(r),...(focus?{focusReasons:focus.get(r.seq)}:{}),impact:summarizeImpacts(impacts),
       reportedTask:localText(r.reportedTask,150)})),...(more?{before:rows.at(-1)!.seq}:{})};
   }
 
@@ -327,7 +346,8 @@ export class UsageFeedback {
       JOIN memory_use_reports p ON p.id=n.report_id WHERE p.recall_id=? AND ${activeSignal}
       ORDER BY (n.status='pending') DESC,n.created_at DESC,n.id LIMIT 50`,[recallId]);
     const delivery=context?.focus?.runId?await receiptDelivery(this.db,recallId):undefined;
-    return {receipt,context,review,entries,reports,...(impacts.length?{impactOptions,impacts}:{}),
+    const progress=context?.sessionId?await readProgress(this.db,recallId,entries):undefined;
+    return {receipt,context,review,entries,reports,...(progress?{progress}:{}),...(impacts.length?{impactOptions,impacts}:{}),
       ...(delivery?{delivery}:{}),signals:signals.map(s=>({...s,reason:localText(s.reason,600),
       context:localText(s.context,600)})),events,state:last?phase(last):'new'};
   }

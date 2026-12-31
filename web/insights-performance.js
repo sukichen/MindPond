@@ -226,8 +226,13 @@ window.MindPondPerformance=(()=>{
           if(tab==='settings')return renderPolicy(body,data,submit);
           if(!m.tasks){
             const empty=el('section',null,'mp-perf-empty');
-            empty.append(el('strong','当前范围内暂无交付'),
-              el('p',candidates?'可以直接指定负责人，或调整时间范围后再查看。':'在办公室的「任务」中交办一项工作。角色提交后，这里会显示交付数据，验收后才会计入通过率。'));
+            const next=el('p');
+            if(candidates)next.textContent='可以直接指定负责人，或调整时间范围后再查看。';
+            else{
+              const rooms=el('a','前往办公室');rooms.href='#officeRooms';
+              next.append(rooms,'，在「任务」里点「新建任务」。角色提交后显示交付数据，验收后才计入通过率。');
+            }
+            empty.append(el('strong','当前范围内暂无交付'),next);
             return body.append(empty);
           }
           if(tab!=='settings')body.append(el('small','表格可横向滚动查看全部列。','mp-perf-scroll'));

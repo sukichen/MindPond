@@ -144,6 +144,28 @@ assert.deepEqual(downloads.at(-1),{text:'Example optional plugin',filename:'opti
 const stalePlugin=plugin.click();state.authEpoch++;
 requests.at(-1).resolve({...template('connection'),contextPlugin:{source:'stale',filename:'stale.js'}});
 await stalePlugin;assert.equal(downloads.length,priorDownloads+1);
+assert(!detail.all().some(n=>n.textContent==='生成自动接续配置'),'no shared-identity capture');
+for(const host of ['opencode','codex']){
+  detail.remove();context.connectionDetails({id:'host',state:'active',host},root,'native',template('native'));
+  detail=root.firstElementChild;
+  const generate=detail.all().find(n=>n.textContent==='生成自动接续配置');
+  const major=detail.all().find(n=>n.tagName==='select'&&n.value==='1');
+  if(host==='opencode')major.value='2';
+  const producing=generate.click();
+  const req=requests.at(-1);
+  assert.equal(req.route,'connection-template');assert.equal(req.args.compactResume,true);
+  assert.equal(req.args.identityMode,'native');assert.equal(req.args.openCode2,host==='codex'?undefined:true);
+  const file=host==='codex'?'.codex/hooks.json':'.opencode/plugins/mindpond-compact-demo/index.ts';
+  const config={...template('native'),files:{[file]:'synthetic public config'}};
+  req.resolve(config);await producing;
+  const action=detail.all().find(n=>n.textContent===(host==='codex'?'下载压缩钩子':'下载接续插件'));
+  await action.click();
+  assert.equal(downloads.at(-1).filename,file.split('/').at(-1));
+  const count=downloads.length;
+  const stale=generate.click();state.authEpoch++;requests.at(-1).resolve(config);await stale;
+  await action.click();assert.equal(downloads.length,count,'old login cannot download a new plugin');
+}
+console.log('PASS opt-in templates for native Codex and OpenCode, explicit V2 config and stale-login download fences');
 
 const diagnostics=make('section');ids.officeDiagnostics=diagnostics;
 context.states={active:'启用'};

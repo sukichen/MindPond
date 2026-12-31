@@ -18,6 +18,10 @@ export type DirectedLink={
   state:EpisodeState;revision:number;created_at:number;updated_at:number;
 };
 export type Route={
+  /** Positions in the explicit source receipt. No copied names or values. */
+  assumed?:number[];
+  /** A reviewed spelling was used on this path. Keep the input verbatim. */
+  interpreted?:Record<string,string>;
   points:string[];links:string[];revisions:number[];strength:number;role:string;semantic?:boolean;
   /** Distinct reviewed conditions matched along the path. Never repeat their values in a route. */
   matchedConditions?:number;
@@ -25,6 +29,9 @@ export type Route={
 export type Delivery={id:string;updatedAt:number;contentHash:string;representation:string;shown?:[number,number][]};
 export type ReadMethod='direct'|'source'|'episode'|'next'|'expand'|'batch';
 export type ReceiptRow={
+  envRef?:string;
+  fieldStamp?:string;
+  mayCheckField?:boolean;
   id:string;parent:string|null;scope:string;pins:string;fence:string;task_key:string;scenario:string;tail:string;routes:string;
   method:ReadMethod;created_at:number;input:string|null;result_ids:string;host_id:string|null;run_id:string|null;
 };
@@ -40,6 +47,20 @@ const safeText=(length:number)=>z.string().trim().min(1).max(length).refine(s=>l
 export const situationSchema=z.array(z.object({key:safeText(48),value:safeText(160)}).strict()).max(12)
   .refine(a=>a.length===new Set(a.map(r=>r.key)).size,'Each condition key must be unique.');
 export type Situation=z.infer<typeof situationSchema>;
+export const environmentKey=(key:string)=>key.startsWith('env.')&&key.length>4;
+// Only concise identifiers can be offered back to another task as prompts.
+// Opaque literal conditions keep the existing situation grammar.
+export const fieldName=(key:string)=>environmentKey(key)&&localText(key+'=value')===key+'=value'&&
+  key.slice(4).split('.').every(part=>/^[\p{L}\p{N}][\p{L}\p{M}\p{N}_-]*$/u.test(part));
+const fieldKey=safeText(48).refine(fieldName);
+// The subject lives in the canonical key, not in a free text query.
+// Meanings are never obtained by case folding, parsing values or fuzzy matching.
+export const fieldSchema=z.strictObject({
+  key:fieldKey,subject:safeText(48),label:safeText(64),
+  aliases:z.array(fieldKey).max(6),minutes:z.number().int().min(0).max(1440),
+  sourceContext:safeText(256).optional(),
+}).refine(f=>new Set([f.key,...f.aliases]).size===1+f.aliases.length,'Use distinct field names.');
+export type FieldDefinition=z.infer<typeof fieldSchema>;
 export const supplementSchema=z.enum(['auto','source','episode','next']);
 export type SupplementMode=z.infer<typeof supplementSchema>;
 function canonicalSituation(raw:unknown){
@@ -77,6 +98,7 @@ const info={cues:z.array(safeText(256)).min(1).max(12),reason,conditions:situati
 export const episodeSuggestion=z.strictObject({
   kind:z.literal('suggest_episode'),membershipIds:z.array(id).min(1).max(12),
   use:z.enum(['experience','skill','rule','exception']),cues:info.cues,reason,conditions:situationSchema.optional(),
+  fields:z.array(fieldSchema).min(1).max(4).optional(),
   evidence:z.array(z.strictObject({
     quote:safeText(1000),role:z.enum(['material','trigger','condition','exception','counterexample']),
     offset:z.number().int().min(0).optional(),
@@ -103,8 +125,12 @@ export const managementSchema=z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('configure'),expected:version,enabled:z.boolean(),capture:z.boolean(),semantic:z.boolean().optional(),
     hops:z.number().int().min(0).max(2),halfLifeDays:z.number().int().min(0).max(3650)}),
   z.strictObject({action:z.literal('list'),...page,state:z.enum(['all','pending','active','stale','retired']).default('all'),
+    fields:z.enum(['all','proposed','defined']).optional(),
     nodeId:id.optional(),receipt:id.optional(),linkFrom:id.optional(),query:safeText(128).optional()}),
   z.strictObject({action:z.literal('detail'),id}),
+  z.strictObject({action:z.literal('defineField'),...edit,field:fieldSchema,
+    previous:z.number().int().nonnegative(),confirmed:z.literal(true)}),
+  z.strictObject({action:z.literal('revokeField'),...edit,key:fieldKey,previous:z.number().int().nonnegative(),confirmed:z.literal(true)}),
   z.strictObject({action:z.literal('record'),...info,key:id,kind:z.enum(['experience','rule','skill','exception']).default('experience'),
     members:z.array(pin).min(1).max(12)}),
   z.strictObject({action:z.literal('review'),...edit,decision:z.enum(['approve','retire','rebind','forget']),
@@ -115,6 +141,7 @@ export const managementSchema=z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('reviewLink'),...edit,decision:z.enum(['approve','retire']),reason:reason.optional(),
     prior:z.number().positive().max(1).optional(),conditions:situationSchema.optional()}),
   z.strictObject({action:z.literal('receipt'),recallId:id}),
+  z.strictObject({action:z.literal('forgetEnvironment'),recallId:id,confirmed:z.literal(true)}),
   z.strictObject({action:z.literal('rate'),recallId:id,nodeId:id,vote:z.enum(['helped','harmed']),confirmed:z.literal(true)}),
   z.strictObject({action:z.literal('withdraw'),voteId:id}),
   z.strictObject({action:z.literal('resetWeights'),...edit,confirmed:z.literal(true)}),

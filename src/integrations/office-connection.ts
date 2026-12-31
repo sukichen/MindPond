@@ -3,7 +3,8 @@ import {MindPondError} from '../core/errors.js';
  * Inputs contain secret variable names only; this module never reads credentials. */
 import { createHash } from 'node:crypto';
 import {z} from 'zod';
-import {renderOpenCodeSessionPlugin} from './host-correlation.js';
+import {renderOpenCodeSessionPlugin,renderOpenCode2Compaction} from './host-correlation.js';
+import {codexCompactHooks,compactEndpoint} from './compact-host.js';
 import {renderOpenCodeContextPlugin} from './opencode-context.js';
 import { OFFICE_WAIT_MS, OFFICE_TOOL_TIMEOUT_MS, OFFICE_TOOL_TIMEOUT_SECONDS, officeWaitCapacity } from '../core/office-wait-policy.js';
 
@@ -35,6 +36,7 @@ export function officeConnection(o: {
   host:string;id:string;url:string;tokenEnv?:string;sessionLabel?:string;name?:string;
   identityMode?:'connection'|'native';accountAccess?:'personal'|'collaborator';
   leanCatalog?:boolean;contextPlugin?:boolean;approvalProfile?:z.infer<typeof codexApprovalProfile>;
+  compactResume?:boolean;openCode2?:boolean;
 }): {
   env: string; name: string;identityMode:'connection'|'native'; leanCatalog?:boolean; warnings: string[]; capabilities: typeof OFFICE_CAPABILITIES;
   place: string; text: string; docs: string | null; config?: Record<string, unknown>;files?:Record<string,string>;
@@ -52,6 +54,12 @@ export function officeConnection(o: {
   const colleague=o.accountAccess==='collaborator';
   if(colleague&&o.identityMode==='connection')throw new MindPondError('invalid_input','同事账户须使用逐聊天身份。');
   const connectionScoped=(o.identityMode??(colleague?'native':DEFAULT_OFFICE_IDENTITY))==='connection';
+  if(o.compactResume&&(connectionScoped||!['opencode','codex'].includes(o.host)||o.approvalProfile))
+    throw new MindPondError('invalid_input','自动接续需要 OpenCode 或 Codex 的逐聊天连接，不能与受限审批模板合用。');
+  if(o.openCode2&&(!o.compactResume||o.host!=='opencode'))
+    throw new MindPondError('invalid_input','请选择 OpenCode 的逐聊天自动接续模板。');
+  const handoff=o.compactResume?{url:url.href,tokenEnv:env}:undefined;
+  if(handoff)try{compactEndpoint(handoff);}catch{throw new MindPondError('invalid_input','自动接续需要 HTTPS 或本机回环地址。');}
   if(o.contextPlugin&&(o.host!=='opencode'||!connectionScoped))
     throw new MindPondError('invalid_input','独立正文去重插件只适用于 OpenCode 通用连接。');
   const headers:Record<string,string> = connectionScoped?{'X-MindPond-Identity':'connection'}:o.sessionLabel&&!['codex','opencode'].includes(o.host) ? { 'X-MindPond-Session': o.sessionLabel } : {};
@@ -62,6 +70,7 @@ export function officeConnection(o: {
   ];
   const memoryName=o.name==='mindpond_office'?'mindpond_memory':compact('mindpond_memory_'+o.id.replace(/[^A-Za-z0-9_]/g,'_'));
   const memoryUrl=memoryMcpEndpoint(o.url);
+  if(handoff)warnings.push('会把已绑定角色的压缩摘要发到此 MindPond 服务，供下次接续。摘要可能包含私密内容。仅在信任的工作区启用。');
   warnings.push(connectionScoped?'通用连接身份：共享这份配置的聊天共享一个角色；需要不同角色时创建独立连接。无需插件，Office 和 Memory 身份一致。':'逐聊天身份：需要宿主提供可靠聊天标识，请在实际客户端验证。支持的 Codex 可提供 threadId，OpenCode 可选会话插件。'+(colleague?'同事账户缺少聊天标识时无法使用，请检查宿主配置。':'不支持时可为个人账户使用通用连接身份。'));
   const base = { env, name,...(o.leanCatalog?{leanCatalog:true}:{}),identityMode:connectionScoped?'connection' as const:'native' as const, warnings, capabilities: OFFICE_CAPABILITIES };
   if (o.host === 'codex') {
@@ -80,15 +89,23 @@ export function officeConnection(o: {
       return connection+`default_tools_approval_mode = "prompt"\nenabled_tools = ${JSON.stringify(tools)}\n`+
         tools.map(tool=>`\n[mcp_servers.${entry}.tools.${tool}]\napproval_mode = "approve"\n`).join('');
     }).join('\n');
-    return {...base,text,place:'Codex 的 ~/.codex/config.toml（或可信项目的 .codex/config.toml）',
+    return {...base,text,...(handoff?{files:{'.codex/hooks.json':codexCompactHooks(handoff)}}:{}),place:'Codex 的 ~/.codex/config.toml（或可信项目的 .codex/config.toml）',
       docs:'https://learn.chatgpt.com/docs/config-file/config-reference'};
   }
   const config = o.host === 'opencode' ? { mcp: { [name]: { type: 'remote', url: o.url, oauth: false, headers: { Authorization: `Bearer {env:${env}}`, ...headers }, timeout: OFFICE_TOOL_TIMEOUT_MS },[memoryName]:{type:'remote',url:memoryUrl,oauth:false,headers:{Authorization:`Bearer {env:${env}}`,...headers},timeout:OFFICE_TOOL_TIMEOUT_MS} } }
     : { mcpServers: { [name]: { type: 'http', url: o.url, headers: { Authorization: 'Bearer ${' + env + '}', ...headers }, timeout: OFFICE_TOOL_TIMEOUT_MS },[memoryName]:{type:'http',url:memoryUrl,headers:{Authorization:'Bearer ${'+env+'}',...headers},timeout:OFFICE_TOOL_TIMEOUT_MS} } };
+  if(o.openCode2&&handoff){
+    const server=(target:string)=>({type:'remote',url:target,oauth:false,codemode:false,protocol:'legacy',
+      headers:{Authorization:`Bearer {env:${env}}`,...headers},timeout:{execution:OFFICE_TOOL_TIMEOUT_MS}});
+    const v2={mcp:{servers:{[name]:server(o.url),[memoryName]:server(memoryUrl)}}};
+    return {...base,config:v2,text:JSON.stringify(v2,null,2)+'\n',place:'OpenCode 2.x 的 opencode.json 与项目插件目录',
+      files:{['.opencode/plugins/mindpond-compact-'+name+'/index.ts']:renderOpenCode2Compaction(handoff)},
+      docs:'https://opencode.ai/docs/build/plugins/server'};
+  }
   if (o.host === 'opencode' || o.host === 'claude') return { ...base, config,
     ...(o.contextPlugin?{contextPlugin:{filename:'mindpond-context-'+name+'.js',
       source:renderOpenCodeContextPlugin([name+'_',memoryName+'_'])}}:{}),
-    ...(o.host==='opencode'&&!connectionScoped?{files:{['.opencode/plugins/mindpond-session-'+o.id.replace(/[^A-Za-z0-9_-]/g,'_')+'.js']:renderOpenCodeSessionPlugin({tokenEnv:env,prefixes:[name+'_',memoryName+'_']})}}:{}),
+    ...(o.host==='opencode'&&!connectionScoped?{files:{['.opencode/plugins/mindpond-session-'+o.id.replace(/[^A-Za-z0-9_-]/g,'_')+'.js']:renderOpenCodeSessionPlugin({tokenEnv:env,prefixes:[name+'_',memoryName+'_'],compactResume:handoff})}}:{}),
     place: o.host === 'opencode' ? (connectionScoped?'OpenCode 的 ~/.config/opencode/opencode.json（或项目的 opencode.json）':'OpenCode 的 opencode.json（同时安装会话插件）') : 'Claude Code .mcp.json', text: JSON.stringify(config, null, 2) + '\n',
     docs: o.host === 'opencode' ? 'https://opencode.ai/docs/mcp-servers/' : 'https://code.claude.com/docs/en/mcp',
     warnings: [...warnings, ...(o.host === 'opencode' ? ['OpenCode 不同版本对 timeout 的执行范围有差异；配置后请用实际长等待验证，工具发现成功不代表长调用已验证。'] : [])] };

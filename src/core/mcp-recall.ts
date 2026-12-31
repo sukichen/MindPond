@@ -43,9 +43,29 @@ export function conciseEntry(hit:SearchResult, placement?:{
   };
 }
 
-type Page<T>={supplementAvailable?:boolean;recallId:string;results:T[];remaining?:number;nextCursor?:string|null;
+type Page<T>={supplementAvailable?:boolean;companion?:boolean;environment?:string;assumed?:Record<string,string>;verifyEnvironment?:string[];
+  projectChanged?:boolean;projectCheck?:string;
+  interpreted?:Record<string,string>;
+  recallId:string;results:T[];remaining?:number;nextCursor?:string|null;
   retrieval?:RetrievalDiagnostics;contextBudget?:RecallBudget;expansionHint?:string;
   suggestions?:Array<{kind:string;ids:string[];basis:string}>};
+
+// Capability is independent of utility. Offer a specific follow-up for
+// incomplete text, an omitted group or a checked shared occurrence. A
+// receipt on its own says nothing about unseen evidence or task completion.
+function followUp<T extends RecallPresentation>(page:Page<T>,situated:boolean){
+  if(page.expansionHint){
+    const selector=page.results.some(r=>r.details?.length)?'ref:result.details[0].ref':'query';
+    return {expansionHint:'For gaps use memory_expand items:[{id:result.id,'+selector+'}] or memory_get(nodeId=result.id).'};
+  }
+  if(!page.supplementAvailable)return {};
+  if(page.contextBudget?.omitted.length)return {expansionHint:'Omitted? memory_expand({recallId,supplement:"auto"}).'};
+  if(!page.results.length)return {};
+  if(!page.companion)return {canSupplement:true};
+  return {expansionHint:situated
+    ?'Shared episode. memory_expand({recallId,supplement:"episode"}).'
+    :'Shared episode. Optional memory_expand({recallId,supplement:"auto"}).'};
+}
 
 export function conciseRecall<T extends RecallPresentation>(page:Page<T>,explicitBudget=false,situation?:readonly unknown[]){
   const {recallId,results,nextCursor,retrieval,contextBudget:budget}=page;
@@ -56,14 +76,12 @@ export function conciseRecall<T extends RecallPresentation>(page:Page<T>,explici
   // to it without duplicating its ID or emitting an unbounded candidate log.
   const omitted=budget?.omitted??[];
   return {
-    recallId,results,
-    // Only suggest a mode on a real supplement receipt. A caller looking
-    // for a situated link can go straight there. Auto can also choose a
-    // source or the next ordinary result. Never echo the supplied facts.
-    ...(page.expansionHint?{expansionHint:'For missing details use memory_expand or memory_get(nodeId=id).'}:
-      page.supplementAvailable&&(results.length||omitted.length)?{expansionHint:situation?.length
-        ?'Links? memory_expand({recallId, supplement:"episode"}).'
-        :'If needed, memory_expand({recallId,supplement:"auto"}).'}:{}),
+    recallId,...(page.assumed?{assumed:page.assumed}:{}),results,
+    ...(page.interpreted?{interpreted:page.interpreted}:{}),
+    ...(page.environment?{environment:page.environment}:{}),
+    ...(page.projectChanged?{projectChanged:true,projectCheck:page.projectCheck}:{}),
+    ...(page.verifyEnvironment?{verifyEnvironment:page.verifyEnvironment}:{}),
+    ...followUp(page,!!situation?.length),
     ...(nextCursor?{nextCursor}:{}),
     ...(retrieval?.degraded||fallback?{degraded:fallback||unavailable?.join(', ')||true}:{}),
     ...(check?.length?{suggestions:check}:{}),

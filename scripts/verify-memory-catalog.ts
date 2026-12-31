@@ -83,6 +83,7 @@ async function check(catalog:MemoryCatalog){
     const covered=new Set(['action']);
     for(const action of base.action.enum){
       const item=await call('memory_action',{...curator,arguments:{forAction:action}});
+      assert.deepEqual(await call('memory_action',{tool:curator.tool,arguments:{action:'describe',forAction:action}}),item);
       const {properties,required,additionalProperties}=item.inputSchema;
       assert.equal(item.name,curator.tool);
       assert.deepEqual(properties.action.enum,[action]);
@@ -104,6 +105,52 @@ async function check(catalog:MemoryCatalog){
     for(const args of [{forAction:'toString'},{forAction:'__proto__'},{forAction:null},{forAction:'feedback',reviewId:'invalid'}])
       await reject('memory_action',{...curator,arguments:args});
     await reject('memory_action',{tool:'memory_curator',arguments:{forAction:'feedback'}});
+    const knowledge={tool:'memory_knowledge',describe:true};
+    const contractAll=await call('memory_action',knowledge),library=contractAll.inputSchema.properties;
+    const fields=new Set(['action']);
+    for(const action of library.action.enum){
+      const item=await call('memory_action',{...knowledge,arguments:{forAction:action}});
+      assert.deepEqual(await call('memory_action',{tool:knowledge.tool,arguments:{action:'describe',forAction:action}}),item);
+      const {properties,required,additionalProperties}=item.inputSchema;
+      assert.equal(item.name,knowledge.tool);
+      assert.deepEqual(properties.action.enum,[action]);
+      assert.equal(additionalProperties,false);
+      assert(required.includes('action'));
+      for(const key of Object.keys(properties))if(key!=='action'){
+        assert.deepEqual(properties[key],library[key],action+' '+key);
+        fields.add(key);
+      }
+      if(action==='profile')assert.deepEqual(Object.keys(properties),['action']);
+      if(action==='propose_profile')assert.deepEqual(required,['action','base','profile']);
+      if(action==='save')assert.deepEqual(required,['action','kind','title','body','expectedRevision']);
+      if(action==='observe'){
+        assert.deepEqual(required,['action','key','observation']);
+        assert(bytes(item)<bytes(contractAll)/2);
+      }
+    }
+    assert.deepEqual([...fields].sort(),Object.keys(library).sort());
+    for(const [kind,topic,absent] of [['office','directory','workflow'],['project','workflow','directory'],['role','constraint','directory']]){
+      const space=kind+':fictional'; // Static help, never a new grant.
+      const help=await call('memory_action',{...knowledge,arguments:{forAction:'observe',space}});
+      const {properties,required}=help.inputSchema;
+      assert(required.includes('space'));
+      assert.deepEqual(await call('memory_action',{...knowledge,arguments:{action:'observe',forAction:'observe',space}}),help);
+      assert.equal(properties.space.const,space);
+      const topics=properties.observation.properties.topic.enum;
+      assert(topics.includes(topic)&&!topics.includes(absent));
+    }
+    for(const args of [{forAction:'toString'},{forAction:'__proto__'},{forAction:null},{forAction:'profile',roleId:'other'},
+      {forAction:'list',action:'save'},{forAction:'get',space:'role:x'},{forAction:'observe',space:'project:'},{forAction:'observe',space:'bad:x'},
+      {forAction:'observe',space:null},{forAction:'observe',space:123}])
+      await reject('memory_action',{...knowledge,arguments:args});
+    await reject('memory_action',{tool:knowledge.tool,arguments:{forAction:'profile'}});
+    for(const {tool} of [curator,knowledge]){
+      const nested={tool,arguments:{action:'describe'}};
+      assert.deepEqual(await call('memory_action',nested),await call('memory_action',{tool,describe:true}));
+      await reject('memory_action',{...nested,describe:false});
+      await reject('memory_action',{tool,arguments:{action:'describe',id:'unused'}});
+      await reject('memory_action',{tool,arguments:{action:'describe',forAction:'save',body:'never write'}});
+    }
     const length=bytes(tools),original=bytes([...complete.values()]);
     if(catalog!=='full')assert(length<original*({compact:.8,core:.4,lean:.7}[catalog]),'Review the wire cost before expanding default discovery');
     await reject('memory_search',{query:''});

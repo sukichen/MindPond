@@ -129,7 +129,7 @@
 .mp-effect-task .mp-effect-unknown>summary{font-weight:550}
 .mp-effect-task details[open] button{margin:8px 6px 0 0}
 @media (max-width:640px){
-  #officeInsights>.office-section-head:has(#refreshInsights[hidden]){display:none}
+  #officeInsights>.office-section-head:has(#refreshInsights[hidden]){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
   #officeInsights #insightPanes{display:flex;gap:3px}
   #officeInsights #insightPanes button{min-width:0;flex:1 1 30%;min-height:34px;font-size:13px}
   #insightContent .office-continuity-controls{margin:8px 0}

@@ -24,8 +24,8 @@ const clients: Client[] = [], servers: import('node:http').Server[] = [];
 let network: TestGateway | undefined;
 const decode = (r: any) => JSON.parse(r.content.find((x: any) => x.type === 'text').text);
 const admin = { v: 1 as const, principal: 'operator', operator: true, issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
-async function probeCodexSkill(binary:string,directory:string) {
-  const host=spawn(binary,['app-server','--stdio'],{cwd:directory,stdio:['pipe','pipe','pipe']});
+async function probeCodexSkill(binary:string,directory:string,env:NodeJS.ProcessEnv) {
+  const host=spawn(binary,['app-server','--stdio'],{cwd:directory,env,stdio:['pipe','pipe','pipe']});
   const pending=new Map<number,{resolve:(v:any)=>void;reject:(e:Error)=>void;timer:ReturnType<typeof setTimeout>}>();
   let seq=0,buffer='';
   host.stdout.setEncoding('utf8');host.stdout.on('data',(chunk:string)=>{
@@ -163,14 +163,21 @@ try {
       assert(launch.args.includes('--no-daemon'));assert(launch.args.some(s=>s.includes('tool_timeout_sec = 1860')),'Codex deadline must exceed the 30-minute send-and-wait limit');
       const skill = await fs.readFile(path.join(directory, '.agents/skills/mindpond-inbox/SKILL.md'), 'utf8');assert(skill.includes('office_receive'));assert(skill.includes(COLLABORATION_LEARNING));
       if(process.env.MINDPOND_TEST_CODEX_BIN) {
-        const cli=await promisify(execFile)(process.env.MINDPOND_TEST_CODEX_BIN,[...launch.args,'mcp','get','mindpond_office','--json'],{cwd:launch.cwd,timeout:15000,maxBuffer:1000000,env:{...process.env,...launch.env}});
+        const binary=process.env.MINDPOND_TEST_CODEX_BIN;
+        const home=path.join(dir,'isolated-codex');
+        await fs.mkdir(home,{mode:0o700});
+        const env={...launch.env,PATH:path.dirname(binary)+path.delimiter+process.env.PATH,HOME:home,CODEX_HOME:home};
+        // Exercise actual CLI feature detection, keeping the preceding
+        // no-PATH check for legacy clients where detection isn't available.
+        const current=await roleClientLaunch(directory,[],env);
+        const cli=await promisify(execFile)(binary,[...current.args,'mcp','get','mindpond_office','--json'],{cwd:directory,timeout:15000,maxBuffer:1000000,env});
         const parsed=JSON.parse(cli.stdout);
         assert.equal(parsed.transport.url,url.href);
         assert.equal(parsed.transport.bearer_token_env_var,'FIXTURE_MINDPOND_AUTH');
         assert(!parsed.transport.http_headers?.['X-MindPond-Session']);
         assert(!cli.stdout.includes(tokens.codex));
         console.log('PASS installed Codex CLI parses generated native HTTP MCP/session/env-reference configuration (no model invocation).');
-        await probeCodexSkill(process.env.MINDPOND_TEST_CODEX_BIN,directory);
+        await probeCodexSkill(binary,directory,env);
         console.log('PASS installed Codex discovers the generated local inbox Skill (no thread/model created).');
       }
     } else {

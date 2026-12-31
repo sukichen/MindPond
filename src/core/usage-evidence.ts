@@ -174,13 +174,17 @@ export async function deliveryEntries(db:Database,recallId:string){
     ORDER BY j.key`,[recallId]);
   // An observation may describe the working context even without a formal
   // improvement signal. Respect the same current visibility as its memory.
-  const contexts=new Map<string,string>();
+  // Keep fit and context attached to the same observation. Never infer
+  // applicability from the disposition or the outcome of the whole task.
+  type Observation={id:string;context:string|null;fit:string|null;checkedAction:string|null};
+  const contexts=new Map<string,Observation>();
   if(rows.some(r=>r.id&&r.disposition)){
-    const observations=await db.all<Array<{id:string;context:string}>>(`SELECT o.value->>'memoryId' id,o.value->>'context' context
+    const observations=await db.all<Observation[]>(`SELECT o.value->>'memoryId' id,o.value->>'context' context,
+      o.value->>'fit' fit,o.value->>'checkedAction' checkedAction
       FROM memory_use_reports p,json_each(p.payload,'$.observations') o
-      WHERE p.recall_id=? AND o.value->>'context' IS NOT NULL
+      WHERE p.recall_id=? AND (o.value->>'context' IS NOT NULL OR o.value->>'fit' IS NOT NULL)
       ORDER BY p.created_at DESC,p.rowid DESC LIMIT 64`,[recallId]);
-    for(const o of observations)if(!contexts.has(o.id))contexts.set(o.id,o.context);
+    for(const o of observations)if(!contexts.has(o.id))contexts.set(o.id,o);
   }
   const summaries=new Map<string,string>();
   if(rows.some(r=>r.summaryHash&&r.id&&r.changed===0)){
@@ -196,8 +200,11 @@ export async function deliveryEntries(db:Database,recallId:string){
     const preview=form==='summary'?summaries.get(id+':'+summaryHash):
       form==='excerpts'?offsets.map(([start,n])=>content?.slice(start,start+n)).filter(Boolean).join(' … '):
       form==='full'?content:undefined;
+    const report=id?contexts.get(id):undefined;
+    const checkedAction=report?.fit&&localText(report.checkedAction,96);
     return {id,...rest,position:slot+1,representation:form,
       preview:localText(preview,280),reason:id?localText(reason,600):undefined,
-      context:id?localText(contexts.get(id),600):undefined};
+      ...(report?.fit?{fit:report.fit}:{}),...(checkedAction?{checkedAction}:{}),
+      context:localText(report?.context,600)};
   });
 }

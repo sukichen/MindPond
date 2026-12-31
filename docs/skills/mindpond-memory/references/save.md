@@ -2,7 +2,7 @@
 
 用默认精简回复。按 `id` 补读引用、`updatedAt` 核对版本、`recallId` 反馈本页。`representation` 区分摘要和节选。只在排查路径、评分或降级时加 `diagnostics: true`。原参数配 `nextCursor` 翻页。
 
-1. 接任务先调 `memory_brief`。采用前用 `memory_get` 核对原文、来源、适用范围和版本。
+1. 需要核实既有经验时用 `memory_brief`。采用前用 `memory_get` 核对原文、来源、适用范围和版本。
 2. 验证、交接或压缩上下文前，想想「哪篇原文改变了决定？下次只读新经验会缺什么？」无新结论就停。补充同条经验用 `memory_update` 并带 `expectedUpdatedAt`。
 3. 新旧原件各有价值且有共同用途时，在 `memory_save` 的 `related` 里从已读原文的 `linkHint.target` 复制标识和版本，注明共同使用的理由、条件和价值分。逐条判断，存疑就跳过。
 4. 忘了用过哪条时，先按拟保存的内容和归属调用 `memory_action`。例如

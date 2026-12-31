@@ -12,6 +12,8 @@ import {roleRuntimeId} from '../src/core/roles.ts';
 import {toolJson} from './helpers/tool-json.ts';
 import {testRole,approveRole} from './helpers/role-fixture.ts';
 import {testWeb} from './helpers/web-fixture.ts';
+import {verifyOrganizationRole} from './helpers/verify-organization-guide.mjs';
+import {verifyFirstUse} from './helpers/verify-first-use.mjs';
 
 const {chromium}=createRequire(import.meta.url)(process.env.MINDPOND_PLAYWRIGHT_PATH||'playwright');
 const config={MINDPOND_EMBEDDING_MODE:'text',EMBEDDING_ZH_ENABLED:'false',MINDPOND_SEMANTIC_BUILD:'off'};
@@ -54,9 +56,10 @@ async function seed(){
   await graph.roleContinuity.claim({roleId},{uid,expectedRevision:1});
   await call('memory_save',{idempotencyKey:'unknown',content:'离线构建发布清单中的下载记录应定期核对。'});
   const memory=await call('memory_save',{idempotencyKey:'example',
+    sourceRefs:[{uri:'doc:build/offline',revision:'2.1',effectiveFrom:'2026-01-10',context:'交付规则'}],
     content:'离线构建发布清单。内网构建机优先使用离线镜像，先核对依赖版本。联网环境仍需验证上游变更。'});
   const look=async(key,why)=>{
-    const read=await call('memory_search',{query,view:'full',situation:[
+    const read=await call('memory_search',{query,view:'full',...(key==='again'?{asOf:'2026-06-01'}:{}),situation:[
       {key:'environment',value:'受限网络'},{key:'constraint',value:'保留回滚包'}]});
     await call('memory_use_report',{recallId:read.recallId,reportId:key,task:goal,outcome:'completed',
       observations:[{memoryId:memory.id,disposition:'used',reason:why,context:'构建机只能访问内网，镜像清单已签名。'}]});
@@ -124,9 +127,128 @@ try{
   }
   assert.deepEqual(errors,[]);
   await checkAttribution(seedData.mark);
+  await checkSearchEnvironment();
+  await verifyOrganizationRole({browser,web,apiKey,operatorKey,graph,call,first:seedData.first});
+  await verifyFirstUse({browser,dir:dirname(dbPath),config,apiKey,operatorKey});
 }finally{
   await browser?.close();await web?.stop();
   await client.close();await app.server.close();await fixture[Symbol.asyncDispose]();
+}
+
+async function checkSearchEnvironment(){
+  const cue='空港绿色信号',key='环境接续复核';
+  const situation=[{key:'environment',value:'内网构建机'},{key:'env.packages',value:'离线镜像'}];
+  const {id}=await call('memory_save',{idempotencyKey:key,content:'打包前同步内部依赖，核实清单版本并验证构建结果。'});
+  const {updatedAt}=await call('memory_get',{nodeId:id});
+  const [{id:membershipId}]=await graph.getMemberships(id,{activeOnly:true});
+  await graph.manageEpisodes({action:'record',key,conditions:situation,cues:[cue],reason:'限定设备和依赖来源',
+    members:[{nodeId:id,updatedAt,membershipId}]},admin);
+  const save=await call('memory_search',{query:'准备本次交付',situation,env:'remember'});
+  assert.equal(save.environment,'remembered');
+  const lookup={query:cue,situation:[{key:'purpose',value:'核对打包前的注意事项'}]};
+  const hit=await call('memory_search',lookup);
+  assert.equal(hit.assumed?.environment,situation[0].value);
+  const context=await browser.newContext({locale:'zh-CN',viewport:{width:1366,height:768},reducedMotion:'reduce'});
+  try{
+    const page=await context.newPage();page.setDefaultTimeout(7500);
+    const el=s=>page.locator(s).first();
+    await page.goto(web.base+'/');
+    await el('#apiKey').fill(apiKey);await el('#operatorKey').fill(operatorKey);
+    await el('#operatorKey').press('Enter');
+    await el('#memoryConnectionSettings[data-connected=true]').waitFor({state:'attached'});
+    await page.evaluate(()=>show('usage'));
+    await el('#usageRows .usage-record').waitFor();
+    await el('#usageSearch').fill(cue);await el('#usageSearch').press('Enter');
+    await el('#usageRows .usage-record:only-child button').click();
+    const section=el('#usageDetail .usage-context [aria-label="沿用的环境"]');
+    const stop=section.getByRole('button',{name:'停止沿用这组环境'});
+    await stop.waitFor();
+    assert((await section.innerText()).includes('离线镜像'));
+    assert(!(await section.innerText()).includes('注意事项'));
+    assert.equal(await section.evaluate(n=>n.scrollWidth>n.clientWidth+2),false);
+    const inspect=async()=>graph.manageEpisodes({action:'receipt',recallId:hit.recallId},admin);
+    assert((await inspect()).inherited.current);
+    if(shots)await page.screenshot({path:join(shots,'stateful-1366.png'),animations:'disabled'});
+    await stop.click();await el('#memoryConfirm [value=cancel]').click();
+    assert((await inspect()).inherited.current);
+    await stop.click();await el('#memoryConfirm [value=confirm]').click();
+    await section.getByText('这组假设已停用',{exact:false}).waitFor();
+    assert(!(await inspect()).inherited.current);
+    assert.deepEqual((await call('memory_search',lookup)).results,[]);
+    console.log('PASS desktop — environment assumptions, cancellation, current snapshot only and subsequent recall');
+    await el('[data-close="usageDialog"]').click();
+    await el('#openEpisodes').click();
+    const box=el('#episodeDialog'),button=name=>box.getByRole('button',{name,exact:true}).first();
+    await button('环境字段').click();
+    await box.getByPlaceholder('名称、别名或触发线索').fill('env.packages');
+    await button('查找').click();
+    await button('核对原文与字段').click();
+    const field=box.locator('.episode-field[data-key="env.packages"]');
+    await field.getByText('当时的条件　env.packages = 离线镜像').waitFor();
+    await field.getByLabel('这个条件描述谁').fill('构建机');
+    await field.getByLabel('属性名称').fill('依赖来源');
+    await field.getByLabel('别名（选填）').fill('env.依赖来源');
+    await field.getByLabel('最长沿用时间（分钟）').fill('120');
+    const alias={query:cue,situation:[situation[0],{key:'env.依赖来源',value:situation[1].value}]};
+    const read=()=>call('memory_search',alias);
+    const evidence=box.locator('.field-origin blockquote');
+    assert.match(await evidence.innerText(),/打包前同步内部依赖/);
+    const inView=async target=>target.evaluate(n=>{
+      const box=n.getBoundingClientRect(),area=document.getElementById('episodeBody').getBoundingClientRect();
+      return box.top>=area.top&&box.bottom<=area.bottom;
+    });
+    assert(await inView(evidence)&&await inView(button('核准字段')),'Read the evidence and approve without scrolling');
+    if(shots)await page.screenshot({path:join(shots,'fields-review.png'),animations:'disabled'});
+    assert.deepEqual((await read()).results,[]);
+    await button('核准字段').click();
+    await el('#memoryConfirm [value=cancel]').click();
+    assert.deepEqual((await read()).results,[]);
+    await button('核准字段').click();
+    await el('#memoryConfirm [value=confirm]').click();
+    await field.locator('summary .badge:text-is("已启用")').waitFor();
+    const after=await read();
+    assert.equal(after.results[0].id,id);
+    assert.deepEqual(after.interpreted,{'env.依赖来源':'env.packages'});
+    assert.equal(await box.evaluate(n=>n.scrollWidth>n.clientWidth+2),false);
+    const alternate={key:'env.packages',value:'上游仓库'};
+    const second=await call('memory_save',{idempotencyKey:'second-field',content:'从上游仓库下载时，检查发行签名。'});
+    const item=await call('memory_get',{nodeId:second.id});
+    const [placement]=await graph.getMemberships(second.id,{activeOnly:true});
+    await graph.manageEpisodes({action:'record',key:'second',conditions:[situation[0],alternate],cues:[cue],
+      reason:'同一设备，改用上游仓库需要额外检查。',members:[{nodeId:second.id,updatedAt:item.updatedAt,membershipId:placement.id}]},admin);
+    const action=(tool,args)=>call('memory_action',{tool,arguments:args});
+    for(const fact of [situation[1],alternate]){
+      const goal='核实'+fact.value+'的依赖';
+      const t=await action('memory_task_create',{key:goal,goal,start:true});
+      const attempt=key=>call('memory_search',{query:cue,situation:[situation[0],{key,value:fact.value}]});
+      assert.deepEqual((await attempt('env.软件源')).verifyEnvironment,[fact.key]);
+      assert.equal((await attempt(fact.key)).results.length,1);
+      await action('memory_continuity_task',{key:'end-'+goal,reason:'verified',
+        task:{id:t.taskId,title:goal,expectedRevision:t.revision,status:'done',progress:'核实依赖'}});
+    }
+    await button('环境字段').click();
+    await box.getByPlaceholder('名称、别名或触发线索').fill('env.依赖来源');
+    await button('查找').click();
+    await box.getByText('构建机 · 依赖来源',{exact:true}).waitFor();
+    if(shots)await page.screenshot({path:join(shots,'fields-list.png'),animations:'disabled'});
+    await button('核对原文与字段').click();
+    const repairs=box.getByRole('region',{name:'换名重查记录'});
+    await repairs.getByText('env.软件源 是否指同一属性？').waitFor();
+    assert.equal(await repairs.getByRole('button',{name:'首次查询'}).count(),2);
+    assert.equal(await field.getByLabel('别名（选填）').inputValue(),'env.依赖来源');
+    if(shots)await page.screenshot({path:join(shots,'fields-repair.png'),animations:'disabled'});
+    await button('填入别名供核对').click();
+    assert.equal(await field.getByLabel('别名（选填）').inputValue(),'env.依赖来源, env.软件源');
+    assert.deepEqual((await call('memory_search',{query:cue,situation:[situation[0],{key:'env.软件源',value:'离线镜像'}]})).results,[]);
+    await button('撤销字段').click();await el('#memoryConfirm [value=confirm]').click();
+    await field.locator('summary .badge:text-is("已撤销")').waitFor();
+    assert.deepEqual((await read()).results,[]);
+    assert.equal((await call('memory_search',{query:cue,situation})).results[0].id,id);
+    console.log('PASS desktop — vocabulary, exact original, cancel, approve, search by alias, revoke and role MCP');
+  }catch(e){
+    if(shots&&context.pages().length)await context.pages()[0].screenshot({path:join(shots,'fields-failure.png')});
+    throw e;
+  }finally{await context.close();}
 }
 
 async function checkAttribution(mark){
@@ -180,10 +302,37 @@ async function exercise(page,width,{first,second,mark,asset}){
   await visible('#usageRows .usage-record');
   await el('#usageSearch').fill('省去了逐个');await el('#usageSearch').press('Enter');
   await visible('#usageRows .usage-record:only-child');
+  assert.equal(await el('#usageRows .usage-read-fields').count(),0);
+  await click('#usageCompareReads');
+  await visible('#usageRows .usage-record:only-child .usage-read-fields:has-text("同版全文再次返回 2 条")');
+  await visible('#usageRows .usage-read-fields:has-text("1 条补充了信息")');
   await snap('feedback','#usageInbox');
+  await click('#usageCompareReads');
+  await visible('#usageRows .usage-record:only-child');
+  assert.equal(await el('#usageRows .usage-read-fields').count(),0);
   await click('#usageRows button');await visible('#usageVerdict');
   await visible('#usageDetail .usage-delivery:has-text("通过")');
+  await visible('#usageDetail .usage-read-comparison:has-text("同版全文再次返回")');
+  await visible('#usageDetail .usage-read-comparison:has-text("指定日期与有效期的对照")');
   await snap('receipt','#usageDialog');
+  await click('#usageDetail .usage-read-comparison button:text-is("逐条核对")');
+  await visible('#usageDetail details[open] .usage-sample .usage-read-fields:has-text("同版全文再次返回")');
+  await visible('#usageDetail details[open] .usage-sample .usage-read-fields:has-text("指定日期与有效期的对照")');
+  await visible('#usageDetail details[open] > summary:focus');
+  if(width===1440)await snap('reading','#usageDialog');
+  if(width===1440){
+    const context=el('#usageDetail .usage-context'),before=await context.boundingBox();
+    const decisions=await el('#usageDetail .usage-work').boundingBox();
+    assert(before.x+before.width<decisions.x,'task and decisions share the desktop view');
+    await click('#usageDialog button:text-is("前往评价")');
+    await visible('#usageVerdict:focus');
+    assert.equal((await context.boundingBox()).y,before.y,'rating must leave the original task in view');
+    const heading=await el('#usageRateHeading').boundingBox();
+    const submit=await el('#usageDetail button:text-is("记录评价")').boundingBox();
+    assert(heading.y>=decisions.y-1&&submit.y+submit.height<=decisions.y+decisions.height+1,
+      'the heading, rating and submit action are visible together');
+    await snap('rating','#usageDialog');
+  }
   await click('#usageDialog button:text-is("查看逐条作用")');
   await visible('#usageDialog .usage-sample .usage-observation summary:focus');
   const editor='.usage-decision .usage-observation',note='保留未提交的判断';
@@ -276,6 +425,8 @@ async function exercise(page,width,{first,second,mark,asset}){
   await el('#reviewCurator').selectOption(second.binding);
   await visible('#reviewHint p:has-text("本批接收方"):has-text("curation-02")');
   const assetRow='.review-source:has-text("先核对依赖版本")';
+  await visible(assetRow+':has-text("1 个任务有对应交付")');
+  await snap('review-basis',assetRow);
   await click(assetRow+' button:text-is("查看使用说明")');
   await el(assetRow+' label:has-text("在预览中加入") input').check();
   await el(assetRow+' label:has-text("我已检查隐私") input').check();

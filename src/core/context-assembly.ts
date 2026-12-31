@@ -20,7 +20,7 @@ export function duplicateEntry({keep, duplicates}: Awaited<ReturnType<GraphMemor
 
 /** Shared wire shape makes the budget identical for HTTP and MCP. */
 export function recallEntry(r:SearchResult) {
-  return {...(r.episodeUse?{episodeUse:r.episodeUse}:{}),id:r.node.id,updatedAt:r.node.updatedAt,routes:r.routes,domain:r.node.domain,dimension:r.node.dimension,dimensions:r.node.dimensions,kind:r.node.kind,
+  return {...(r.assumed?{assumed:r.assumed}:{}),...(r.episodeUse?{episodeUse:r.episodeUse}:{}),id:r.node.id,updatedAt:r.node.updatedAt,routes:r.routes,domain:r.node.domain,dimension:r.node.dimension,dimensions:r.node.dimensions,kind:r.node.kind,
     matchedAnchors:r.matchedAnchors,dimensionBridges:r.dimensionBridges,layer:r.node.layer,content:r.node.content,
     importance:r.node.importance,tags:r.node.tags,score:r.score,...(r.rerankScore===undefined?{}:{rerankScore:r.rerankScore}),depth:r.depth,path:r.path,membershipPath:r.membershipPath,
     associationPath:r.associationPath,...(r.sourceWindows?{sourceWindows:r.sourceWindows}:{}),spaceId:r.spaceId,memoryType:r.memoryType,sourceRefs:r.node.sourceRefs,
@@ -98,6 +98,7 @@ export async function assemblePresentedRecall<T>(
     hash.update(JSON.stringify([node.id,node.updatedAt])).update(node.content);
     const route=episodeRoutes.get(hit);
     if(route)hash.update(JSON.stringify([route.points,route.links,route.revisions,hit.episodeUse]));
+    if(hit.assumed)hash.update(JSON.stringify(hit.assumed));
   }
   if(page.cards?.size)hash.update(JSON.stringify([...page.cards]));
   const signature=hash.digest('base64url');
@@ -188,7 +189,10 @@ export async function assemblePresentedRecall<T>(
     if(!items[round])continue;
     if(addOptional(i,{evidence:[...included,items[round]]}))included.push(items[round]);
   }
-  for(const {i,details} of evidence)if(details.length)addOptional(i,{details});
+  for(const {i,details,unreadDetail,included} of evidence)if(details.length){
+    const alternative=page.concise&&unreadDetail(included);
+    if(!alternative||!addOptional(i,{details:alternative}))addOptional(i,{details});
+  }
   const nextCursor=index<ordered.length?index+'.'+signature:null;
   return {selected,results:results as (T & RecallPresentation)[],nextCursor,remaining:ordered.length-index,contextBudget:meter?.budget};
 }

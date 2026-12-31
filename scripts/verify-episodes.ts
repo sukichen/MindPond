@@ -1194,9 +1194,23 @@ try{
       };
       for(const tool of tools)walk(tool.inputSchema);
       const save=(key:string,content:string)=>call('memory_save',{content,idempotencyKey:key});
-      const src=await save('plant','Hyacinth grows in the orchard.');
+      const src=await call('memory_save',{idempotencyKey:'plant',content:'Hyacinth grows in the orchard.',tags:['growing']});
       const dest=await save('trail','Check the western gate.');
       await f.enable(true,1,true);
+      const complete=await call('memory_brief',{task:'Hyacinth'});
+      assert.equal(complete.results[0].content,'Hyacinth grows in the orchard.');
+      assert.equal(complete.canSupplement,true);
+      assert.equal(complete.expansionHint,undefined,'a receipt alone is not evidence of another original');
+      const bodyOnly=await call('memory_expand',{recallId:complete.recallId,supplement:'source'});
+      assert.match(bodyOnly.textStatus,/sourceRefs/);
+      assert(!bodyOnly.recallId);
+      const explicit=await call('memory_expand',{recallId:complete.recallId,supplement:'episode'});
+      assert(!explicit.textStatus);
+      assert.deepEqual(explicit.results,[],'a deliberate inquiry is still available');
+      const suppressed=await call('memory_brief',{task:'Hyacinth',episodes:false});
+      assert(!suppressed.canSupplement&&!suppressed.expansionHint);
+      const unrelated=await call('memory_brief',{task:'Hyacinth',situation:purpose('核实')});
+      assert(!unrelated.expansionHint&&unrelated.canSupplement,'a situation by itself does not imply a link');
       await f.record('flower','紫色香味',[await f.pin(src.id),await f.pin(dest.id)]);
       const none=await call('memory_search',{query:'absenttoken',tags:['absenttag']});
       assert(!none.results.length&&!none.expansionHint,'do not prompt for more with no matches or omissions');
@@ -1207,6 +1221,15 @@ try{
       const page=await call('memory_search',{query:'Hyacinth',limit:1});
       assert.equal(page.results[0].id,src.id);
       assert(page.expansionHint.includes('supplement'));
+      assert(!JSON.stringify(page).includes(dest.id)&&!JSON.stringify(page).includes('western gate'));
+      const filtered=await call('memory_search',{query:'Hyacinth',tags:['growing']});
+      assert.equal(filtered.results[0].id,src.id);
+      assert(filtered.canSupplement&&!filtered.expansionHint,'an excluded peer must not change the cue');
+      assert.deepEqual((await call('memory_expand',{recallId:filtered.recallId,supplement:'episode'})).results,[]);
+      const strict=await call('memory_search',{query:'Hyacinth',minScore:.51});
+      assert(!strict.expansionHint,'shared membership alone cannot clear a higher score floor');
+      const late=await call('memory_expand',{recallId:complete.recallId,supplement:'episode'});
+      assert.equal(late.results[0].id,dest.id,'a missing hint or an empty read cannot freeze a receipt');
       const situation=[...purpose('核实原件'),{key:'stage',value:'演练'},{key:'constraint',value:'只读'}];
       const contextual=await call('memory_search',{query:'Hyacinth',situation,limit:1});
       const body=({recallId,expansionHint,...rest}:Record<string,unknown>)=>rest;
@@ -1225,6 +1248,7 @@ try{
       assert((await raw('memory_expand',task,'another')).isError);
       const extra=await call('memory_expand',task);
       assert.equal(extra.results[0].id,dest.id);
+      assert.equal(extra.via,'same episode as a prior original');
       assert.equal(extra.contextBudget.used,bytes(extra.results));
       assert(!('path' in extra.results[0])&&!('score' in extra.results[0])&&!('routes' in extra.results[0]));
       assert((await raw('memory_expand',{...task,nodeId:src.id})).isError);
@@ -1292,6 +1316,19 @@ try{
       const noTrack=await call('memory_search',{query:'Hyacinth',episodes:false},'opt-out');
       assert(!noTrack.supplementAvailable);
       assert(!(await call('memory_get',{nodeId:src.id},'opt-out')).recallId,'do not attach a trail to a suppressed search');
+      const trigger=await save('signal','Heliotrope sign.');
+      const target=await save('arrival','Enter the rear lobby.');
+      const room=purpose('delivery');
+      const passage=await f.record('hall','blue lever',[await f.pin(trigger.id),await f.pin(target.id)],room);
+      const sign=(situation:Situation)=>call('memory_search',{query:'Heliotrope',situation},'entrance');
+      const offRoute=await sign(purpose('onsite'));
+      assert(offRoute.results.length===1&&offRoute.canSupplement&&!offRoute.expansionHint);
+      const onRoute=await sign(room);
+      assert.match(onRoute.expansionHint,/Shared episode/);
+      await f.manage({action:'review',decision:'retire',id:passage.id,expected:passage.revision});
+      assert(!(await sign(room)).expansionHint,'retired occurrences no longer suggest a link');
+      assert(!(await call('memory_expand',{recallId:onRoute.recallId,supplement:'episode'},'entrance')).results.length,
+        'follow-up rechecks the current occurrence');
       const text='Hydropower records indicate different rules. '+'Names of upstream branches. '.repeat(80).trim();
       const memoryType=(await g.getDimensionPolicy()).defaultDimension;
       const long=await call('memory_save',{content:text,idempotencyKey:'long',anchors:[{
@@ -1304,6 +1341,7 @@ try{
       const tail=await call('memory_expand',{recallId:small.recallId,supplement:'source',contextBudgetBytes:512},'new');
       assert.deepEqual(tail.results[0].evidence,['Names of upstream branches.']);
       assert.equal(tail.contextBudget.used,bytes(tail.results));
+      assert(!tail.textStatus,'partial reading cannot report a complete original');
       const batch=await call('memory_expand',{items:[{id:long.id,mode:'full'}],recallId:small.recallId},'new');
       assert.equal(batch.results[0].content,text);assert(batch.recallId);
       assert.equal((await f.manage({action:'receipt',recallId:batch.recallId})).parent,small.recallId);
@@ -1311,6 +1349,7 @@ try{
       assert(!related.recallId);
       const after=await call('memory_expand',{recallId:small.recallId,supplement:'source'},'new');
       assert.equal(after.results.length,0);
+      assert.match(after.textStatus,/Full text/);
     }finally{await client.close();await server.close();}
   });
 

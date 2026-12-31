@@ -150,6 +150,8 @@ export class RoleReorganization{
   const domain=await this.graph.memoryOwners.domain({kind:'agent',id:targetId});
   await this.db.run("INSERT OR IGNORE INTO memory_domains(kind,id,status,created_at,updated_at) VALUES('personal',?,'active',?,?)",[domain.id,now,now]);
   for(const r of [s.source,...(s.target?[s.target]:[])]){
+   // Never transfer unreviewed host context or outstanding upload tickets.
+   await this.db.run("DELETE FROM role_compaction WHERE role_id=?",[r.id]);
    await this.db.run("UPDATE role_bindings SET state='revoked',epoch=epoch+1 WHERE role_id=?",[r.id]);
    await this.db.run("UPDATE memory_role_credentials SET state='revoked' WHERE role_id=?",[r.id]);
    await this.db.run("UPDATE office_sessions SET state='closed' WHERE seat_id IN (SELECT seat_id FROM role_seats WHERE role_id=?)",[r.id]);

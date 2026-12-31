@@ -18,8 +18,10 @@ function shorten(schema:Schema,fieldHelp:Record<string,string>,lean:boolean,key?
     delete schema.pattern;
   }
   if(lean&&schema.type==='integer'&&schema.maximum===Number.MAX_SAFE_INTEGER)delete schema.maximum;
-  if(key&&schema.description&&fieldHelp[key]&&fieldHelp[key].length<schema.description.length)
-    schema.description=fieldHelp[key];
+  if(key&&schema.description&&Object.hasOwn(fieldHelp,key)&&fieldHelp[key].length<schema.description.length){
+    if(fieldHelp[key])schema.description=fieldHelp[key];
+    else delete schema.description;
+  }
   for(const [prop,child] of Object.entries(schema.properties??{}))
     if(typeof child==='object')shorten(child,fieldHelp,lean,prop);
   if(schema.items&&typeof schema.items==='object'&&!Array.isArray(schema.items))shorten(schema.items,fieldHelp,lean);

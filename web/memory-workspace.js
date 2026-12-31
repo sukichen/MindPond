@@ -2,11 +2,12 @@
 /* Navigation, summaries and inspection. All reads and writes use app.js. */
 window.MindPondMemoryWorkspace = function mountMemoryWorkspace({
   $, api, run, show, openMemory, empty, text, button, state, ownerLabel, dimensionLabel,
-  dimensionDefinition, selectionChanged, connected, types, directorySummary
+  dimensionDefinition, selectionChanged, connected, updateLibraryFilters, directorySummary
 }) {
   const {symbol, routes} = window.MindPondWorkspace;
   const panel=$('memoryHome'), results=$('recallPanel'), dialog=$('memoryDialog');
   const query=$('query'), filters=$('searchFilters'), login=$('memoryConnectionSettings');
+  const starter=$('memoryStart'), practice=$('memoryPractice');
   const shortDate=new Intl.DateTimeFormat('zh-CN',{month:'short',day:'numeric'});
   const shortTime=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
   const number=new Intl.NumberFormat('zh-CN');
@@ -67,13 +68,14 @@ window.MindPondMemoryWorkspace = function mountMemoryWorkspace({
     main.lastChild.before(labels);
     return main;
   }
-  function goLibrary(id){
+  function goLibrary({dimension,includeHistory=false}={}){
     if($('searchOwner').selectedOptions[0]?.disabled)throw Error('请重新选择记忆归属。');
     const form=$('view-library');
     for(const select of form.querySelectorAll('select'))select.selectedIndex=0;
-    $('libraryDimension').value=id||$('searchDimension').value;
+    $('libraryDimension').value=dimension||$('searchDimension').value;
     $('libraryOwner').value=$('searchOwner').value;
-    types('library');
+    if(includeHistory)$('libraryState').value='false';
+    updateLibraryFilters();
     state.page=0;state.selected.clear();selectionChanged();
     return show('library');
   }
@@ -125,7 +127,7 @@ window.MindPondMemoryWorkspace = function mountMemoryWorkspace({
       return;
     }
     for(const [id,total] of dimensions){
-      const row=button('',()=>goLibrary(id),'dimension-row');
+      const row=button('',()=>goLibrary({dimension:id}),'dimension-row');
       const def=dimensionDefinition(id);
       row.style.setProperty('--color',def?.color||'#5a9990');
       row.title=(def?.description||id)+' · '+number.format(total)+' 条';
@@ -136,9 +138,15 @@ window.MindPondMemoryWorkspace = function mountMemoryWorkspace({
       list.append(row);
     }
   }
+  function startPanel(on){
+    starter.hidden=!on;
+    panel.querySelector('.recent').hidden=on;
+    panel.querySelector('.distribution').hidden=on;
+  }
   async function recent(){
     const current=++recentRequest,target=$('recentMemories');
     if(!connected()||state.view!=='search'||panel.hidden)return;
+    startPanel(false);
     const q=new URLSearchParams({scope:'operator',activeOnly:'true',limit:'6',projection:'preview'});
     if($('searchOwner').selectedOptions[0]?.disabled){
       ++statsRevision;
@@ -159,9 +167,15 @@ window.MindPondMemoryWorkspace = function mountMemoryWorkspace({
       const data=await api('./api/memory/list?'+q);
       if(current!==recentRequest||!connected())return;
       target.replaceChildren(...data.nodes.map(row=>recentEntry(row)));
-      if(!data.nodes.length){
-        const none=empty('这里还没有记忆',owner||$('searchDimension').value?'试着切换归属或维度。':'先写下一条经验，以后就能在这里找到它。');
-        if(!owner&&!$('searchDimension').value)none.append(button('写下第一条记忆',()=>openMemory(),'primary'));
+      if(!data.nodes.length&&!owner&&!q.has('dimension')&&data.total===0){
+        startPanel(true);
+      }else if(!data.nodes.length){
+        const filtered=q.has('dimension');
+        const none=empty('这个范围内没有当前记忆',filtered
+          ?'可以换个维度，或清除维度筛选。记忆归属会保留。'
+          :'可以切换记忆归属，或在记忆库中查看已整合的来源。');
+        if(filtered)none.append(button('清除维度筛选',clearDimension));
+        else none.append(button('查看已整合的来源',()=>goLibrary({includeHistory:true})));
         target.append(none);
       }
     }catch(e){
@@ -177,18 +191,99 @@ window.MindPondMemoryWorkspace = function mountMemoryWorkspace({
     panel.hidden=on;results.hidden=!on;
     $('view-search').classList.toggle('has-results',on);
     $('onlyReview').checked=false;$('noReview').hidden=true;
-    if(on){++recentRequest;setOptions(false);}
+    $('recallActions').hidden=true;
+    if(on){
+      ++recentRequest;setOptions(false);startPanel(false);
+      if(saved?.found)endPractice();
+      else practice.hidden=true;
+    }else endPractice();
   }
+  function focusQuery(){
+    query.focus();
+    query.select();
+    query.scrollIntoView({block:'center'});
+  }
+  function clearDimension(){
+    $('searchDimension').value='';
+    $('searchDimension').onchange();
+    focusQuery();
+  }
+  function searchMiss(){
+    const none=empty('没有匹配的记忆','试试当时用过的词，比如项目名、工具名或报错片段。');
+    const row=text('div','','row');
+    row.append(button('换个说法',focusQuery,'primary'));
+    if($('searchDimension').value)row.append(button('清除维度筛选',clearDimension));
+    if(filterCount())row.append(button('检查高级筛选',()=>{
+      setOptions(true);
+      $('searchOptions').focus();
+      filters.scrollIntoView({block:'nearest'});
+    }));
+    none.append(row);
+    return none;
+  }
+  // This short-lived guide follows one acknowledged save, never a text match.
+  // Only the public example may become a suggested query.
+  let saved=null;
+  function endPractice(){
+    saved=null;
+    practice.hidden=true;
+    $('practiceActions').replaceChildren();
+    $('practiceTitle').textContent=$('practiceHint').textContent='';
+  }
+  function practiceStep(hits){
+    if(!saved)return;
+    const {id,owner,example}=saved;
+    const found=hits?.some(hit=>hit.id===id);
+    saved.found=found;
+    $('practiceTitle').textContent=found?'找回了刚保存的记忆':'已保存到'+ownerLabel(owner);
+    $('practiceHint').textContent=found?'核对原文和适用条件。用过后，可以在结果下方评价这次检索。':
+      hits?'当前结果里还没有这条。可以查看原文，换个关键词再试。':
+      example?'试试用问题找回刚才的例子。':'在上方搜一个以后还会想到的词，看看能不能找回来。';
+    const actions=$('practiceActions');
+    actions.replaceChildren();
+    saved.offerExample=!hits&&example&&!query.value;
+    if(saved.offerExample){
+      actions.append(button('试搜示例问题',()=>{
+        if(!query.value){
+          query.value=$('exampleQuery').textContent;
+          $('searchForm').requestSubmit($('searchSubmit'));
+        }else focusQuery();
+      }));
+    }else if(!hits)actions.append(button('输入搜索词',focusQuery));
+    actions.append(button('查看原文',()=>openMemory(id),found?'smallbtn':'text-btn'));
+    practice.hidden=false;
+  }
+  function savedFirst(id,owner,example){
+    if(!id||!connected()||state.view!=='search'||panel.hidden||$('searchOwner').value||$('searchDimension').value)return;
+    saved={id,owner,example};
+    startPanel(false);
+    practiceStep();
+    practice.scrollIntoView({block:'nearest'});
+    return true;
+  }
+  $('endPractice').onclick=()=>{endPractice();query.focus();};
+  query.addEventListener('input',()=>{
+    const blank=query.value.length===0;
+    if(saved?.example&&results.hidden&&!practice.hidden&&saved.offerExample!==blank)practiceStep();
+  });
+  $('startWriting').onclick=e=>run(()=>openMemory(),e.currentTarget);
+  $('startExample').onclick=e=>run(()=>openMemory(undefined,{example:true}),e.currentTarget);
+  $('helpSearch').onclick=()=>{$('recallHelp').close();focusQuery();};
+  $('helpWrite').onclick=e=>{$('recallHelp').close();run(()=>openMemory(),e.currentTarget);};
   function setOptions(value){
     $('searchOptions').setAttribute('aria-expanded',String(value));
     filters.hidden=!value;
   }
+  function filterCount(){
+    return [...filters.querySelectorAll('input,select')].filter(n=>n.tagName==='SELECT'?n.selectedIndex!==(n.id==='searchDepth'?2:0):n.type==='checkbox'?n.checked:n.value!==n.defaultValue).length;
+  }
   function markFilters(){
-    const count=[...filters.querySelectorAll('input,select')].filter(n=>n.tagName==='SELECT'?n.selectedIndex!==(n.id==='searchDepth'?2:0):n.type==='checkbox'?n.checked:n.value!==n.defaultValue).length;
+    const count=filterCount();
     $('searchOptions').lastChild.textContent='高级筛选'+(count?' ('+count+')':'');
   }
   $('searchOptions').onclick=()=>setOptions(filters.hidden);
   filters.addEventListener('change',markFilters);
+  filters.addEventListener('invalid',()=>setOptions(true),true);
   $('resetOptions').onclick=()=>{
     for(const n of filters.querySelectorAll('input,select')){
       if(n.tagName==='SELECT')n.selectedIndex=n.id==='searchDepth'?2:0;
@@ -283,11 +378,26 @@ window.MindPondMemoryWorkspace = function mountMemoryWorkspace({
     const button=e.target.closest('[data-editor-tab]');
     if(button)tab(button.dataset.editorTab);
   };
-  function inspect(data){
+  function ownerHint(){
+    const value=$('memoryNewOwner').value;
+    $('memoryOwnerHint').textContent=value==='user'?'保存在人类记忆中。如需分享，可稍后添加独立副本给角色。':
+      value.startsWith('office:')?'办公室成员可以检索这条记忆。保存前请确认内容适合共享。':
+      '保存在所选角色的私有记忆中，其他角色不会自动获得副本。';
+  }
+  $('memoryNewOwner').addEventListener('change',ownerHint);
+  function inspect(data,{example=false,showRelations=false}={}){
     initialFields=[...dialog.querySelectorAll('#memoryNewOwner,#memoryForm :is(input,textarea,select)[id]')].map(field=>[field,fieldValue(field)]);
     changed();
     window.addEventListener('beforeunload',beforeLeave);
     for(const details of dialog.querySelectorAll('details'))details.open=false;
+    $('memoryOptions').open=!!data;
+    $('memoryScope').hidden=!data;
+    $('exampleDraft').hidden=!example;
+    if(!data)ownerHint();
+    if(example){
+      $('memoryContent').value=$('exampleNote').textContent;
+      changed();
+    }
     const reading=$('readingPane');
     reading.replaceChildren();
     $('memoryTabs').hidden=!data;
@@ -301,7 +411,8 @@ window.MindPondMemoryWorkspace = function mountMemoryWorkspace({
       if(data.node.tags?.length)reading.append(text('p',data.node.tags.map(t=>'#'+t).join('  '),'reading-tags'));
       $('memoryTabs').querySelector('[data-editor-tab=relations]').textContent='关联 '+data.associations.length;
     }
-    tab(data?(dialog.open&&lastRead===data.node.id?dialog.dataset.tab:'read'):'edit');
+    const current=dialog.open&&lastRead===data?.node.id?dialog.dataset.tab:'read';
+    tab(!data?'edit':showRelations?'relations':current);
     lastRead=data?.node.id;
   }
   dialog.addEventListener('close',()=>{
@@ -313,8 +424,10 @@ window.MindPondMemoryWorkspace = function mountMemoryWorkspace({
   });
   function disconnect(){
     ++recentRequest;++statsRevision;overview=null;
+    startPanel(false);endPractice();
     $('knowledgeScope').textContent=$('knowledgeScope').title='';$('dimensionList').replaceChildren();
     $('recentMemories').replaceChildren(empty('需要连接记忆管理','请在右上角填写管理凭据。'));
   }
-  return {setOverview, compactEntry, recent, setSearching, inspect, disconnect, path, confirm, allowClose, closeEditor};
+  return {setOverview, compactEntry, recent, setSearching, searchMiss, savedFirst, practiceStep, endPractice,
+    inspect, disconnect, path, confirm, allowClose, closeEditor};
 };

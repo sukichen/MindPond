@@ -2,12 +2,16 @@
 
 推荐在“宿主连接”下载 Office 与 Memory 配套配置，并安装随配置生成的签名会话插件。每个真实 OpenCode sessionID 独立绑定角色，同一聊天重连恢复原角色。[完整步骤与权限规则](role-memory.md)。
 
+希望压缩后自动接续时，在 **宿主连接 → HTTP MCP 配置与凭据 → 逐聊天身份 → 压缩后自动接续** 生成对应版本的插件。1.x 会话插件与 2.x 服务端插件的安装方式和 MCP 结构不同。详见 [CLI 配置与版本说明](role-cli.md#可选的自动接续)。
+
 本机单独 Memory 可生成原生适配器：
 
 ```sh
 mindpond-connect prepare --client opencode --directory /absolute/connections/memory --db /absolute/data/mindpond.db
 mindpond-connect run --directory /absolute/connections/memory
 ```
+
+在上面的本机 `prepare --client opencode --db …` 命令加 `--compact-resume`，即可让 1.x 适配器通过原有本机进程保存本次可读的压缩摘要。此模式无需向外传输。只安装一套监听，避免与 HTTP 插件同时处理同一个会话。可在[角色接续页面](role-continuity.md#用最近一次压缩自动接续)查看或清除。
 
 Office 必须使用同一数据库。插件把宿主给出的真实 sessionID 交给 Node worker；worker 调用与 HTTP/stdio 相同的分层 Memory：未绑定聊天为人类，绑定后使用角色和当前办公室知识。不能通过 personal/work 域或模型参数选择身份。
 

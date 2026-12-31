@@ -5,8 +5,10 @@ import {digest} from '../growth.js';
 import {MindPondError} from '../errors.js';
 import {episodeSuggestion,invalid,type EpisodeSuggestion,type DirectedLink,type EpisodePoint,type Member} from './model.js';
 import {EpisodeStore,type Pin} from './store.js';
+import {fieldReviews} from './fields.js';
 
-export type EpisodeHint={members:string[];kind:string;cues:string[];conditions:{key:string;value:string}[];reason:string};
+export type EpisodeHint={members:string[];kind:string;cues:string[];conditions:{key:string;value:string}[];reason:string;
+  fields?:{key:string;subject:string;label:string;aliases:string[]}[]};
 type Snapshot={points:{p:EpisodePoint;refs:Member[];witnesses:string[]}[];links:DirectedLink[]};
 // A merged original can serve multiple roles. Preserve explicit cautions
 // in the pending successor until a human has checked the new source.
@@ -32,8 +34,14 @@ export async function episodeHints(s:EpisodeStore,job:OrganizationJob){
   const result:EpisodeHint[]=[];
   for(const p of points){
     const refs=await s.resolve(p);
-    if(refs)result.push({members:refs.map(r=>r.placement.id),kind:p.kind,cues:JSON.parse(p.cues),
-      conditions:JSON.parse(p.conditions),reason:p.reason});
+    if(!refs)continue;
+    const fields=(await fieldReviews(s,p,true)).flatMap(row=>{
+      if(!row.current||!row.definition||row.definition.sourceContext)return [];
+      const {key,subject,label,aliases}=row.definition;
+      return [{key,subject,label,aliases}];
+    });
+    result.push({members:refs.map(r=>r.placement.id),kind:p.kind,cues:JSON.parse(p.cues),
+      conditions:JSON.parse(p.conditions),reason:p.reason,...(fields.length?{fields}:{})});
   }
   return result;
 }
@@ -114,6 +122,9 @@ export async function checkSuggestion(s:EpisodeStore,job:OrganizationJob,op:Epis
     invalid('Episode suggestions were not enabled for this batch.');
   if(!parsed.success)invalid('An episode needs short cues, a reason and exact evidence for each issued member.');
   const a=parsed.data;
+  if(a.fields&&(new Set(a.fields.map(f=>f.key)).size!==a.fields.length||
+    a.fields.some(f=>!a.conditions?.some(c=>c.key===f.key))))
+    invalid('Propose only distinct environment fields used by this occurrence.');
   if(a.membershipIds.length!==a.evidence.length)invalid('Provide one exact quote per issued member, in order.');
   if((a.use==='rule'||a.use==='skill')&&!a.conditions?.length)invalid('Guidance requires explicit conditions.');
   const marked=a.membershipIds.map((membershipId,i)=>{
@@ -131,6 +142,9 @@ export async function checkSuggestion(s:EpisodeStore,job:OrganizationJob,op:Epis
   // not create more queue items or resurrect a retired proposal.
   const origin='curation/'+digest([marked,a.use,a.cues,a.reason,a.conditions]);
   const p=await s.insert({origin,kind:a.use,cues:a.cues,reason:a.reason,conditions:a.conditions,members,active:false});
+  // Never overwrite a human decision or let a retry revive a rejected field.
+  if(p.state==='pending')for(const field of a.fields??[])await s.db.run(
+    'INSERT OR IGNORE INTO episode_fields(episode,name,proposal) VALUES(?,?,?)',[p.id,field.key,JSON.stringify(field)]);
   for(const {pin,start,size} of marked)await s.db.run(
     'INSERT OR IGNORE INTO episode_quotes(episode,node,start,size) VALUES(?,?,?,?)',[p.id,pin.nodeId,start,size]);
   return p.id;

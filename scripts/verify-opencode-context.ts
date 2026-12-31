@@ -169,3 +169,137 @@ assert.equal(await after({...opened,updatedAt:undefined}),2);
 assert.equal(await after(opened,'unrelated_memory_get'),2);
 assert.equal(await after(opened),1);
 console.log('PASS reminder suppression requires the requested evidence, not an incidental ID in other text');
+
+// Exact repeated role reads may be displayed once across intact turns.
+// Every replacement must point directly to a visible original in this chat.
+{
+  const badge={chat:{source:'opencode',id:'s'},bindingId:'active',bindingEpoch:2,roleId:'one'};
+  const role={id:'one',name:'Staff',state:'active'};
+  const id={...badge,mode:'role',protocol:'mindpond.chat-identity.v1'};
+  const snapshots:Record<string,any>={
+    role_sync:{pondId:'A',state:'active',identity:badge,controlRequests:[],waitRecovery:[],
+      guidance:{guidanceRevision:'rev',roleGuidance:'Always verify versions.'},
+      discussions:{active:null,activeUnavailable:false,invitations:[],departures:{total:0}}},
+    memory_identity:{pondId:'A',owner:{kind:'agent',id:'one'},role,identity:{...id,protocol:'mindpond.layered-memory.v2'},
+      offices:[],delegation:{readOthers:false},notice:'Check grants.'},
+    memory_resume:{pondId:'A',protocol:'mindpond.role-continuity.v1',identity:id,role,observedAt:10,
+      tasks:[{id:'t',revision:1,progress:'First trial'}],checkpoints:[],attention:{controlRequests:[]}},
+  };
+  const read=(name:string,callID:string,patch:object={},prefix='mp_')=>({
+    ...tool(prefix+name,{...snapshots[name],...patch}),callID,sessionID:'s'
+  });
+  for(const name of Object.keys(snapshots)){
+    const middle=read(name,'middle');
+    const first=read(name,'first');
+    const final=read(name,'final',name==='memory_resume'?{observedAt:25}:{});
+    const stored=[user,agent(first),user,agent(middle),user,agent(final)];
+    const copy=structuredClone(stored),shown=stored.slice();
+    compactMemoryTurn(shown,['mp_']);
+    assert.deepEqual(stored,copy);
+    for(const p of [1,3]){
+      const short=out(shown[p].parts[0]);
+      assert.deepEqual(short.sameResultAs,{tool:'mp_'+name,callID:'final'});
+      assert.equal(short.observedAt,snapshots[name].observedAt);
+    }
+    assert.equal(shown[5],stored[5]);
+    unchanged(shown,['mp_']);
+    const pair=(other:any)=>[user,agent(first),user,agent(other)];
+    unchanged([user,agent(first,final)],['mp_']);
+    unchanged(pair(first),['mp_']);
+    unchanged(pair(read(name,'other',{},'other_')),['mp_','other_']);
+    unchanged(pair(read(name,'other',{pondId:'B'})),['mp_']);
+    for(const patch of [{bindingEpoch:3},{bindingId:'new'},{roleId:'two'},{chat:{source:'codex',id:'s'}}]){
+      unchanged(pair(read(name,'other',{identity:{...snapshots[name].identity,...patch}})),['mp_']);
+    }
+    for(const part of [tool('other_memory_action',{}),tool('office_receive',{}, {action:'take'}),
+      tool('mp_memory_brief',{pendingControl:{action:'pause'}}),
+      tool('unknown',{}),{type:'compaction'},{type:'text',ignored:true}]){
+      unchanged([user,agent(first),agent(part),user,agent(final)],['mp_']);
+    }
+    for(const extra of [{metadata:{truncated:true}},{status:'error'},{time:{compacted:1}},
+        {input:{includeCompact:true}},{input:{diagnosticId:'probe'}},{output:'not a snapshot'}]){
+      unchanged(pair({...final,state:{...final.state,...extra}}),['mp_']);
+    }
+    for(const patch of [{paged:true},{truncated:true},{pendingControl:{action:'pause'}},{feedbackReview:'Review now'},{fieldAssignment:'Read packet'},
+      ...(name==='role_sync'?[{controlRequests:['stop']},{waitRecovery:[{}]},{discussions:{active:true}},
+        {guidance:{guidanceRevision:'rev',guidanceNextCall:{}}},{processingHasMore:true}]:
+        name==='memory_resume'?[{identity:undefined},{nextCursor:'more'},{hostSummary:{}},{taskEvidence:{}},
+          {attention:{controlRequests:[{action:'pause'}]}},{changedMemorySources:['t']}]:[{owner:{kind:'user'}}])]){
+      unchanged([user,agent(read(name,'one',patch)),user,agent(read(name,'two',patch))],['mp_']);
+    }
+  }
+  const identity={...badge,roleId:'r'.repeat(36),bindingId:'b'.repeat(36),name:'Test',profileRevision:2,primaryAssignmentId:null};
+  const {chat,...subset}=identity;
+  const note={mindpondIdentity:subset,profileChanged:true,notice:'See identity above.'};
+  const sync=(key:string,extra:object=note,patch:object={})=>{
+    const part=read('role_sync',key,{identity,...patch});
+    part.state.output+='\n\n'+JSON.stringify(extra);
+    return part;
+  };
+  for(const profileChanged of [true,false]){
+    const first=sync('a',{...note,profileChanged});
+    const last=sync('b',{...note,profileChanged:!profileChanged,notice:'A separate observation.'});
+    unchanged([user,agent(first)],['mp_']);
+    unchanged([user,agent(first,last)],['mp_']);
+    const input=[user,agent(first),user,agent(last)];
+    const original=structuredClone(input),rendered=input.slice();
+    compactMemoryTurn(rendered,['mp_']);
+    const output=(rendered[1].parts[0]as any).state.output;
+    const [core,second]=output.split('\n\n').map((row:string)=>JSON.parse(row));
+    const {mindpondIdentityKeys,...rest}=second;
+    assert.deepEqual(core.sameResultAs,{tool:'mp_role_sync',callID:last.callID});
+    assert.deepEqual(core.identity,identity);
+    assert.deepEqual({...rest,mindpondIdentity:Object.fromEntries(mindpondIdentityKeys.map((k:string)=>[k,core.identity[k]]))},
+      {...note,profileChanged});
+    assert(output.length<(original[1].parts[0]as any).state.output.length);
+    assert.deepEqual(input,original);
+    assert.equal(rendered[3],input[3]);
+    unchanged(rendered,['mp_']);
+  }
+  for(const patch of [{name:'Different'},{profileRevision:3},{primaryAssignmentId:'other'},
+      {extra:true},{bindingEpoch:1},{roleId:'different'}]){
+    unchanged([user,agent(sync('x',{...note,mindpondIdentity:{...subset,...patch}})),user,agent(sync('y'))],['mp_']);
+  }
+  unchanged([user,agent(sync('x',{...note,pendingControl:{action:'pause'}})),user,agent(sync('y'))],['mp_']);
+  for(const patch of [{paged:true},{controlRequests:['stop']},{waitRecovery:[{}]},
+    {identity:{...identity,chat:{source:'opencode',id:'other'}}}]){
+    unchanged([user,agent(sync('x',note,patch)),user,agent(sync('y'))],['mp_']);
+  }
+  console.log('PASS older identical snapshots retain local identity keys, exact repeated role reads, controls, handoffs and no reference chains');
+}
+
+// Reconstruct without a lookup. Preserve scope, provenance, bodies, states,
+// timestamp differences, unknown keys, cursor scope and the MCP badge verbatim.
+{
+  const a={id:'a',messageId:'a',seq:1,messageSeq:1,sender:'sender',senderName:'North',recipient:'me',recipientName:'User',
+    state:'processing',officeId:null,kind:'inform',replyTo:null,takenAt:120,body:'Review this.',result:null,metadata:{}};
+  const b={...a,id:'b',messageId:'b',seq:2,messageSeq:2,sender:'other',state:'archived',takenAt:234,replyTo:'a',
+    body:'核实🙂',result:'done',artifactIds:['art'],metadata:{future:true}};
+  const base={identity:{roleId:'me'},cursorScope:'page',nextPage:{state:'all',afterSeq:2},
+    messages:[a,b],hasMore:true};
+  const suffix='\n\n'+JSON.stringify({mindpondIdentity:{roleId:'me'},profileChanged:false});
+  const page=tool('o_office_receive',base,{action:'list',state:'all'});
+  page.state.output+=suffix;
+  const original=[user,agent(page)],copy=structuredClone(original),host=original.slice();
+  compactMemoryTurn(host,['o_']);
+  assert.deepEqual(original,copy);
+  const short=host[1].parts[0].state.output;
+  assert(short.length<page.state.output.length&&short.endsWith(suffix));
+  const {messageAliases,sameForEachMessage,...view}=JSON.parse(short.slice(0,-suffix.length));
+  assert.equal(sameForEachMessage.sender,undefined);
+  assert.equal(sameForEachMessage.state,undefined);
+  for(const row of view.messages){
+    Object.assign(row,sameForEachMessage);
+    for(const [k,v]of Object.entries(messageAliases))row[k]=row[String(v)];
+  }
+  assert.deepEqual(view,base);
+  unchanged(host,['o_']);
+  unchanged(original,['other_']);
+  for(const input of [{},{action:'take'},{action:'list',diagnostics:true}]){
+    unchanged([user,agent(tool('o_office_receive',base,input))],['o_']);
+  }
+  for(const data of [{...base,error:'bad'},{...base,paged:true},{...base,pendingControl:{action:'stop'}},{...base,messages:[a]}]){
+    unchanged([user,agent(tool('o_office_receive',data,{action:'list'}))],['o_']);
+  }
+  console.log('PASS mixed-sender inbox display round-trips, no changes to claims or individual reads');
+}

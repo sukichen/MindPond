@@ -1,17 +1,18 @@
 /* Human management. Render untrusted source material as text. No storage,
  * session cache, account-wide event listener or implicit approval. */
 'use strict';
-window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confirm,openMemory,inspect,openGraph}){
+window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confirm,openMemory,ownerLabel,inspect,openGraph}){
   const dialog=$('episodeDialog'),body=$('episodeBody'),title=$('episodeTitle');
   const send=data=>api('./api/memory/episodes',data);
   const desc={active:'已启用',pending:'待复核',stale:'依据已变',retired:'已停用',all:'全部',
     association:'关联依据',experience:'个人经历',work:'工作经历',rule:'规则',skill:'技能',exception:'例外',
     followup:'后续',revision:'修正',counterexample:'反例',recall:'联想',source:'回到原件',
     episode:'沿经历查找',next:'顺延来源',expand:'手动补读',direct:'首次检索',batch:'分组补读',
-    material:'材料',condition:'条件',trigger:'触发点'};
+    proposed:'整理建议',defined:'已登记',defineField:'核准环境字段',revokeField:'撤销环境字段',material:'材料',condition:'条件',trigger:'触发点'};
   const label=k=>desc[k]||k,short=id=>id.slice(0,8);
   const line=(...children)=>{const n=text('div','','row');n.append(...children);return n;};
   const hint=s=>text('p',s,'muted');
+  const owner=p=>p.domain.kind==='personal'&&p.owner&&ownerLabel?ownerLabel(p.owner):p.domain.id;
   const field=(s,input)=>{const l=text('label',s);l.append(input);return l;};
   const select=(keys,current)=>{
     const n=document.createElement('select');
@@ -46,7 +47,7 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
       }
     },cls);
   }
-  const top=()=>line(action('全部经历',()=>list()),action('设置',configure,'text-btn'));
+  const top=()=>line(action('全部经历',()=>list()),action('环境字段',()=>list(undefined,true)),action('设置',configure,'text-btn'));
   const hideError=()=>{$('episodeError').hidden=true;$('episodeError').textContent='';};
   function values(raw){
     const lines=raw.split(/[\n,，]+/u).map(s=>s.trim()).filter(Boolean);
@@ -119,34 +120,52 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
       await send({action:'purge',expected:cfg.revision,confirmed:true});if(v===version)await configure();
     },'text-btn'));
   }
-  async function list(nodeId){
-    const v=show(nodeId?'这条记忆的关联经历':'经历与联想');hideError();
+  async function list(nodeId,catalog=false){
+    const v=show(catalog?'环境字段':nodeId?'这条记忆的关联经历':'经历与联想');hideError();
     const status=await send({action:'status'});
     if(v!==version)return;
     settings=status.settings;
     const {active,pending,stale}=status.counts;
-    const filter=select(['all','pending','active','stale','retired'],'all'),query=input('查找线索、依据或经历 ID');
+    const filter=select(catalog?['all','proposed','defined']:['all','pending','active','stale','retired'],'all');
+    const query=input(catalog?'名称、别名或触发线索':'查找线索、依据或经历 ID');
     const rows=text('div','','episode-list'),more=action('继续查看',()=>read(true));
     let before,serial=0;
     const read=async(append=false)=>{
       const current=++serial;more.hidden=true;
-      const result=await send({action:'list',state:filter.value,nodeId,query:query.value.trim()||undefined,before:append?before:undefined});
+      const result=await send({action:'list',...(catalog?{fields:filter.value}:{state:filter.value}),nodeId,query:query.value.trim()||undefined,before:append?before:undefined});
       if(v!==version||current!==serial)return;
       if(!append)rows.replaceChildren();
       for(const p of result.items){
+        if(catalog){
+          for(const item of p.fields||[]){
+            if(filter.value==='defined'&&!item.definition||filter.value==='proposed'&&!item.proposal)continue;
+            const draft=item.definition||item.proposal,card=block();
+            const status=item.current&&settings.enabled?'已启用':item.definition?'已失效':
+              p.state==='pending'?'先核对经历':item.proposal?'整理建议':item.version?'已撤销':'未定义';
+            card.append(line(text('strong',draft?draft.subject+' · '+draft.label:item.key),text('span',status,'badge')),
+              hint([item.key,...draft?.aliases||[]].join('　·　')),
+              text('p',p.cues.join(' · ')+'　'+p.reason),
+              line(action('核对原文与字段',()=>detail(p.id,item.key)),hint(owner(p))));
+            rows.append(card);
+          }
+          continue;
+        }
         const box=block();
         box.append(line(text('strong',p.cues.join(' · ')||'等待补充触发线索'),text('span',p.expired?'已过期':label(p.state),'badge')),
-          hint([label(p.kind),p.domain.id,when(p.createdAt)].join(' · ')),text('p',p.reason),
+          hint([label(p.kind),owner(p),when(p.createdAt)].join(' · ')),text('p',p.reason),
           line(action('查看与复核',()=>detail(p.id)),text('small',short(p.id),'muted')));
         rows.append(box);
       }
-      if(!rows.children.length)rows.append(hint('暂无匹配记录。可以从记忆库勾选同一归属的原件，再选择「记录经历」。'));
+      if(!rows.children.length)rows.append(hint(catalog?'没有匹配的环境字段。可在整理时提出建议，也可在记录经历时用 env.对象.属性 填写适用条件。':'暂无匹配记录。可以从记忆库勾选同一归属的原件，再选择「记录经历」。'));
       before=result.before;more.hidden=!before;
     };
     filter.onchange=()=>run(read.bind(null,false));
     const find=action('查找',()=>read());
     query.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();find.click();}};
-    body.replaceChildren(line(text('strong',settings.enabled?'检索已开启':'检索已关闭'),action('设置',configure),action('记录所选记忆',record,'primary')),
+    if(catalog)body.replaceChildren(line(action('全部经历',()=>list()),action('设置',configure,'text-btn')),
+      hint('从一条经历开始。先读原文，确认条件会改变做法，再核准名称和沿用时间。未登记的字段仍可按原名查找。'),
+      line(field('显示',filter),field('搜索',query),find),rows,more);
+    else body.replaceChildren(line(text('strong',settings.enabled?'检索已开启':'检索已关闭'),action('设置',configure),action('环境字段',()=>list(undefined,true)),action('记录所选记忆',record,'primary')),
       hint('已启用 '+active+' · 待复核 '+pending+' · 依据已变 '+stale+'。每条经历单独保留当时的线索与适用条件。'),
       line(field('状态',filter),field('搜索',query),find),rows,more);
     await read();
@@ -186,7 +205,94 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
         if(v===version)await detail(p.id);
       },'primary'));
   }
-  async function detail(id){
+  // The material and the vocabulary are two separate decisions. Only an
+  // operator can see this form. Every field starts with the cited condition.
+  function fieldPanel(data,update,v,keyToOpen,container=body){
+    const {point:p}=data;
+    if(!data.fields?.length)return;
+    const ready=data.enabled&&data.current&&!p.expired&&p.state==='active';
+    const section=text('section','','episode-fields');
+    section.setAttribute('aria-label','环境字段');
+    section.append(text('h3','环境字段'),hint(ready
+      ?'只登记会改变处理方式的条件。别名必须指向同一个对象和属性，现场取值由任务提供。'
+      :p.state==='pending'?'先核对原件并启用这条经历，再逐项审核字段。未经批准的别名不会参与检索。'
+      :'原件或经历当前不可用，字段不会参与检索。'));
+    for(const row of data.fields){
+      if(container!==body&&row.key!==keyToOpen)continue;
+      const box=document.createElement('details'),value=p.conditions.find(c=>c.key===row.key)?.value;
+      box.className='episode-field';
+      box.dataset.key=row.key;
+      const draft=row.definition||row.proposal;
+      const stateName=row.current&&data.enabled?'已启用':row.definition?'已失效':
+        row.proposal?'整理建议':row.version?'已撤销':'未定义';
+      const summary=text('summary',''),title=text('strong',draft?draft.subject+' · '+draft.label:row.key);
+      summary.append(title,text('span',stateName,'badge'));
+      const meaning=text('p','当时的条件　'+row.key+' = '+value,'field-sample');
+      box.append(summary,meaning);
+      if(ready){
+        const subject=input('例如，远程服务器',draft?.subject||'');
+        const name=input('例如，操作系统',draft?.label||'');
+        const aliases=input('只填同义的 env.* 名称，逗号分隔',draft?.aliases.join(', ')||'');
+        for(const repair of row.repairs||[]){
+          const evidence=text('section','','field-retries');
+          evidence.setAttribute('aria-label','换名重查记录');
+          evidence.append(text('strong',repair.name+' 是否指同一属性？'),
+            hint(repair.tasks+' 个任务更换字段名后找到了材料。请核对两组原始查询，对象可能不同。'));
+          for(const [i,r] of repair.examples.entries()){
+            const follow=id=>{if($('usageDialog').open)dialog.close();return inspect(id);};
+            evidence.append(line(text('span','第 '+(i+1)+' 组'),action('首次查询',()=>follow(r.ask)),
+              action('换名重查',()=>follow(r.follow))));
+          }
+          evidence.append(action('填入别名供核对',()=>{
+            const current=aliases.value.split(/[,，\n]+/u).map(k=>k.trim()).filter(Boolean);
+            aliases.value=[...new Set([...current,repair.name])].join(', ');
+            aliases.focus();
+          },'text-btn'));
+          (container.querySelector('.field-origin')||box).append(evidence);
+        }
+        const duration=input('0',String(draft?.minutes??0));
+        duration.type='number';duration.min='0';duration.max='1440';duration.step='1';
+        const project=input('留空仅用于没有指定项目的搜索',draft?.sourceContext||'');
+        const grid=text('div','','field-editor');
+        grid.append(field('这个条件描述谁',subject),field('属性名称',name),
+          field('别名（选填）',aliases),field('最长沿用时间（分钟）',duration),
+          field('项目标识（选填）',project));
+        box.append(grid,hint('0 分钟表示每次重新核实。最长 1440 分钟，从首次观察起算。项目标识须与搜索中的 sourceContext 完全一致。'));
+        const save=action(row.definition?'保存修改':'核准字段',async()=>{
+          const names=aliases.value.split(/[,，\n]+/u).map(s=>s.trim()).filter(Boolean);
+          const minutes=Number(duration.value);
+          if(!subject.value.trim()||!name.value.trim())throw Error('请填写描述对象和属性名称。');
+          if(!duration.value||!Number.isInteger(minutes)||minutes<0||minutes>1440)throw Error('请输入 0 至 1440 之间的整数分钟。');
+          if(names.length>6||names.some(k=>!k.startsWith('env.')||k.length<=4||k.length>48)||
+             new Set([row.key,...names]).size!==names.length+1)throw Error('最多填写 6 个不同的 env.* 别名。请去掉重复项和字段原名。');
+          const term={key:row.key,subject:subject.value.trim(),label:name.value.trim(),aliases:names,minutes,
+            sourceContext:project.value.trim()||undefined};
+          const scope=term.sourceContext?'项目 '+term.sourceContext:'未指定项目的搜索';
+          const message='仅适用于 '+owner(p)+' 的'+scope+'。'+term.subject+' 的「'+term.label+'」'+
+            (names.length?'将接受 '+names.join('、')+' 作为 '+row.key+' 的别名。':'使用原名 '+row.key+'。')+
+            (minutes?'角色主动记住的取值最多沿用 '+minutes+' 分钟。':'取值仅在当次使用。')+'不会保存上面的示例值。';
+          if(!await confirm(message,{title:'确认这个字段的含义？',accept:'确认启用'})||v!==version)return;
+          await update({action:'defineField',id:p.id,expected:p.revision,field:term,previous:row.version,confirmed:true});
+          notice('已保存环境字段');
+        },'primary');
+        for(const [n,limit] of [[subject,48],[name,64],[project,256]])n.maxLength=limit;
+        box.append(line(save));
+      }else if(draft)box.append(hint((draft.aliases.length?'别名　'+draft.aliases.join('、')+'　':'')+
+        '最长沿用 '+draft.minutes+' 分钟'+(draft.sourceContext?'　项目 '+draft.sourceContext:'')));
+      if(row.definition||row.proposal){
+        const label=row.definition?'撤销字段':'忽略建议';
+        const cancel=action(label,async()=>{
+          if(!await confirm('将移除这条字段定义或建议。原件和经历保留，仍可按原名查找。',{title:label+'？',accept:label})||v!==version)return;
+          await update({action:'revokeField',id:p.id,expected:p.revision,key:row.key,previous:row.version,confirmed:true});
+        },'text-btn');
+        if(ready)box.lastElementChild.append(cancel);else box.append(cancel);
+      }
+      box.open=row.key===keyToOpen||!keyToOpen&&(!!row.proposal||data.fields.length===1&&!row.definition);
+      section.append(box);
+    }
+    container.append(section);
+  }
+  async function detail(id,keyToOpen){
     const v=show('经历详情');hideError();
     const data=await send({action:'detail',id});
     if(v!==version)return;
@@ -194,10 +300,23 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
     const update=async payload=>{
       const value=await send(payload);
       if(v!==version)return;
-      if(value.forgotten)await list();else await detail(payload.action==='review'?value.id:id);
+      if(value.forgotten)await list();else await detail(payload.action==='review'?value.id:id,payload.field?.key||payload.key||keyToOpen);
     };
+    if(keyToOpen&&data.fields?.some(c=>c.key===keyToOpen)&&p.state!=='pending'){
+      title.textContent='核对环境字段';
+      const layout=text('div','','field-review'),source=text('section','','field-origin');
+      source.append(text('h3','当时的经历'),text('strong',p.cues.join(' · ')),hint(owner(p)+' · '+when(p.createdAt)),
+        text('p',p.reason),text('h3',data.members.every(m=>m.quote)?'原文引用':'原件摘录'));
+      for(const [i,m] of data.members.entries())source.append(text('blockquote',m.quote||m.preview),
+        action(data.members.length===1?'查看原件':'查看原件 '+(i+1),()=>openMemory(m.nodeId),'text-btn'));
+      const conditions=p.conditions.filter(c=>c.key!==keyToOpen);
+      if(conditions.length)source.append(hint('其他必要条件　'+conditions.map(c=>c.key+' = '+c.value).join(' · ')));
+      layout.append(source);fieldPanel(data,update,v,keyToOpen,layout);
+      body.replaceChildren(line(action('环境字段',()=>list(undefined,true)),action('查看完整经历',()=>detail(p.id),'text-btn')),layout);
+      return;
+    }
     body.replaceChildren(top(),text('strong',p.cues.join(' · ')||'待补充线索'),
-      hint([label(p.kind),p.expired?'已过期':label(p.state),p.domain.id,when(p.createdAt)].join(' · ')),text('p',p.reason));
+      hint([label(p.kind),p.expired?'已过期':label(p.state),owner(p),when(p.createdAt)].join(' · ')),text('p',p.reason));
     for(const receipt of data.witnesses)body.append(action('查阅原任务和使用回执 · '+short(receipt),()=>{
       if($('usageDialog').open)dialog.close();
       return inspect(receipt);
@@ -210,6 +329,7 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
     body.append(text('h3','引用的原件'));
     for(const m of data.members)body.append(line(action('查看原件',()=>openMemory(m.nodeId)),hint(label(m.role)+' · '+m.spaceId+' · '+m.memoryType)),
       text('p',m.quote?'原文依据　'+m.quote:m.preview));
+    fieldPanel(data,update,v,keyToOpen);
     if(p.expired)body.append(hint('这段经历已过期。如仍适用，请核对当前原件后另行记录。'));
     if(data.enabled&&!p.expired&&(p.state==='stale'||p.state==='pending'&&data.current)){
       const rebind=p.state==='stale',ready=state.selected.size>0&&state.selected.size<=12;
@@ -373,7 +493,7 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
     }
     body.append(line(action('重新试算',choiceReplay)));
   }
-  function receipt(id,displayed=[],renderScene,entries=[]){
+  function receipt(id,displayed=[],renderScene,entries=[],assumptions){
     const panel=block(),v=auth;
     const originals=new Map(entries.map(row=>[row.id,row]));
     panel.hidden=true;
@@ -381,11 +501,28 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
       const data=await send({action:'receipt',recallId:id});
       if(v!==auth)return;
       panel.replaceChildren();
+      if(assumptions){assumptions.hidden=true;assumptions.replaceChildren();}
       // The task header already presents the situation in plain language.
       const extra=data.situation?.filter(c=>!displayed.some(d=>c.key===d.key&&c.value===d.value));
       panel.hidden=!data.paths.length&&!data.points.length&&!data.parent&&!data.children?.length&&!data.groups?.length&&!extra?.length;
       if(panel.hidden)return;
       panel.append(text('h3','回忆依据与补读'));
+      if(data.inherited){
+        const {assumed,current}=data.inherited;
+        const card=text('section','','usage-sample episode-path');
+        card.setAttribute('aria-label','沿用的环境');
+        card.append(text('strong','沿用的环境 · 当时未重新核实'),
+          renderScene?renderScene(assumed):hint(assumed.map(c=>c.key+'='+c.value).join(' · ')),
+          hint(current?'环境已变化时，可停止沿用。下一次搜索将等待新的现场信息。':'这组假设已停用或已被后来的记录替换。'));
+        if(current)card.append(button('停止沿用这组环境',async()=>{
+          if(!await confirm('停止该角色在这个检索范围内沿用整组环境假设。保留历史回执、记忆和连接权重。',{title:'停止沿用环境？',accept:'停止沿用'}))return;
+          if(v!==auth||!panel.isConnected)return;
+          await send({action:'forgetEnvironment',recallId:id,confirmed:true});
+          await refresh();
+        }));
+        if(assumptions){assumptions.append(card);assumptions.hidden=false;}
+        else panel.append(card);
+      }
       if(extra?.length)panel.append(renderScene?renderScene(extra):hint(extra.map(c=>c.key+'='+c.value).join(' · ')));
       if(data.parent)panel.append(line(hint(label(data.method)),button('查看最初检索',()=>inspect(data.parent))));
       for(const [i,g] of (data.groups||[]).entries())
@@ -404,7 +541,13 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
           links.append(button(p.routeCues?.[i]||'查看经历 '+(i+1),()=>detail(point)));
         });
         item.append(links);
+        if(p.route.interpreted)item.append(hint('检索时按已核准的别名匹配　'+
+          Object.entries(p.route.interpreted).map(([a,b])=>a+' → '+b).join('、')+'。评估连接时请按原名重新检索。'));
         if(p.route.semantic)item.append(hint('由本地语义相似的经历线索触发，请核对原件及适用条件。'));
+        if(p.route.assumed){
+          item.append(hint('这次联想使用了环境假设。确认现场条件后重新检索，再评价连接。'));
+          continue;
+        }
         if(!p.valid){item.append(hint('这条历史路径已失效或已停用。'));continue;}
         if(original?.preview)item.append(text('p',original.preview,'usage-prompt'));
         if(openGraph)item.append(button('在图谱中查看路径',()=>openGraph({kind:'trace',recallId:id,nodeId:p.nodeId})));
@@ -468,8 +611,11 @@ window.MindPondEpisodes=function({$,api,run,text,button,when,state,notice,confir
       rows.append(box);
     });
     groups.onchange=()=>{get.textContent=groups.value==='1'?'补读一组':'按预算补读';};
-    area.append(line(field('补读方法',mode),field('补读字节上限',budget),field('最多补读组数',groups),get),
-      hint('本次补读共用一个预算，保留上方原有结果。'),rows);
+    const options=text('details','');
+    options.append(text('summary','还缺信息？补读原文或关联经历'),
+      hint('保留上方结果，按需多读一组材料。不确定时可以直接使用默认设置。'),
+      line(field('补读方法',mode),field('补读字节上限',budget),field('最多补读组数',groups),get),rows);
+    area.append(options);
   }
   let proposal;
   function prepare(job,changed){

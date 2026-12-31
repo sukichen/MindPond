@@ -179,6 +179,8 @@ import {fieldSources,practiceInbox} from '../src/core/knowledge-sources.js';
   const repeated=await report('same task');
   await report('same task');
   assert.equal((await source()).signal?.positive,1);
+  const basis=async(id:string)=>(await manage('sources',{space:role})).positiveBasis?.[id];
+  assert.deepEqual(await basis('memory:'+practice.id),{delivered:0,reported:0,labels:1});
   // Different labels on the first receipt and the same label on another
   // receipt must not jointly create an extra independent success.
   await graph.reportMemoryUse({recallId:repeated,hostId:'agent:'+roleId,reportId:'retry-labelled-differently',
@@ -348,6 +350,7 @@ import {fieldSources,practiceInbox} from '../src/core/knowledge-sources.js';
   await assess(0,'accept');
   assert.equal((await registeredSource()).signal?.positive,1);
   assert.equal((await describe()).verdict,'accept');
+  assert.deepEqual(await basis('memory:'+registered.id),{delivered:1,reported:0,labels:0});
   const plain={action:'reviewPreview',recallId:link};
   const noSharing=await usage(plain);
   assert(noSharing.canIncludeDelivery&&!noSharing.packet.delivery);
@@ -364,11 +367,13 @@ import {fieldSources,practiceInbox} from '../src/core/knowledge-sources.js';
   assert.equal((await formal(ruleId)).signal?.positive,1);
   assert.equal((await formal(signed.id)).signal?.positive,1);
   const currentRule=await formal(ruleId);
+  assert.deepEqual(await basis(currentRule.id),{delivered:1,reported:0,labels:0});
   assert.equal(currentRule.assetKind,'rule');
   const sourceSelection=[currentRule,await registeredSource(),await formal(signed.id)];
   const selectedPins=sourceSelection.map(({id,fingerprint})=>({id,fingerprint}));
   for(const index of [[0],[1],[2],[2,0,1]]){
     const got=await fieldSources(db,role,0,index.map(i=>selectedPins[i]!));
+    assert(!('positiveBasis' in got),'live operator totals never change the granted packet');
     assert.deepEqual(got.sources,index.map(i=>sourceSelection[i]),'selected grants must include all evidence of each chosen item');
   }
   assert.deepEqual(await practiceInbox(db,role),(await practiceInbox(db)).filter(i=>i.space===role));
@@ -494,7 +499,9 @@ import {fieldSources,practiceInbox} from '../src/core/knowledge-sources.js';
       {key:'environment',value:'workshop'},{key:'level',value:level},
       ...(disposition==='used'?[{key:'comment',value:'Test pair'}]:[])]});
     await mcp('memory_use_report',{recallId,reportId:key,task:'private-label-'+key,outcome:'completed',
-      observations:[{memoryId:contrast.id,disposition,reason:'cable-'+level,context:'test rig'}]});
+      observations:[{memoryId:contrast.id,disposition,actionCheck:{action:'Test cable',
+        prerequisites:disposition==='used'?'met':level==='3'?'unknown':'unmet'},
+        reason:'cable-'+level,context:'test rig'}]});
     return recallId;
   };
   const beforeUse=await other('used','used','1');
@@ -505,6 +512,11 @@ import {fieldSources,practiceInbox} from '../src/core/knowledge-sources.js';
   const overview=await manage('reports',{space:role,pin:point});
   const pair=overview.comparison;
   assert(pair&&pair.receipts.used===beforeUse);
+  assert.equal(pair.used.fit,'applies');
+  assert.equal(pair.used.checkedAction,'Test cable');
+  assert.equal(pair.rejected.checkedAction,'Test cable');
+  assert.equal(pair.rejected.fit,'excluded');
+  assert(overview.text.includes('条件不符'));
   assert(!overview.deliveries.used&&!overview.deliveries.rejected);
   assert(!overview.text.includes('cable-1')&&!overview.text.includes('workshop'));
   assert.deepEqual(pair.rows.map((f:any)=>[f.key,f.status]),[['level','different'],['comment','missing'],['environment','same']]);
@@ -523,6 +535,8 @@ import {fieldSources,practiceInbox} from '../src/core/knowledge-sources.js';
   const pairedJob=await assignPair(anchoredPin);
   const answer=await curatorTool({action:'field_next',jobId:pairedJob.jobId});
   assert.equal(answer.sources[0].text,choice.text+'\n\n'+anchored.text);
+  assert.equal(anchored.rejected.fit,'unknown');
+  assert(answer.sources[0].text.includes('"fit":"unknown"'));
   assert(!JSON.stringify(answer).includes(earliest)&&!JSON.stringify(answer).includes('compareFrom'));
   await manage('cancel',{jobId:pairedJob.jobId});
   console.log('PASS older direct review keeps the requested receipt across the sampling limit and issues only its approved paired excerpt');

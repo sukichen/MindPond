@@ -20,8 +20,8 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'url';
-import { PROTOCOL_VERSION, protocolRulesPayload } from '../src/core/protocol.js';
-import { organizationPlanSchema } from '../src/core/host-contract.js';
+import { PROTOCOL_VERSION, protocolRulesPayload, protocolRulesResponse } from '../src/core/protocol.js';
+import { capabilities, organizationPlanSchema } from '../src/core/host-contract.js';
 import { organizationPolicyPayload } from '../src/core/organization-policy.js';
 import { GraphMemory as InProcessGraph } from '../src/core/graph-memory.js';
 import { MEMORY_BOOTSTRAP } from '../src/core/bootstrap.js';
@@ -104,6 +104,16 @@ try {
 
   // ---- A01: cacheDigests — only genuinely changed sections travel. ----
   const digests = Object.fromEntries(full.body.sections.map((s: any) => [s.id, s.digest]));
+  const office = protocolRulesPayload('office');
+  const rules = office.sections.find(s => s.id === 'work-state')!;
+  assert.equal(rules.text, '9. ' + capabilities('office').collaborationPolicy);
+  const staleOffice = protocolRulesResponse({sinceVersion:'1.8.0-office.3'},'office');
+  assert('full' in staleOffice && staleOffice.full === office.full);
+  const officeDelta = protocolRulesResponse({cacheDigests:digests},'office');
+  assert('sections' in officeDelta);
+  assert.deepEqual(officeDelta.sections, [rules]);
+  assert(!rules.text.includes('work_inbox'));
+  ok('A01 cached clients receive the whole multiline Office rule on a profile switch');
   const tampered = { ...digests, safety: '000000000000' };
   const delta = await get(`/api/protocol/rules?cacheDigests=${encodeURIComponent(JSON.stringify(tampered))}`);
   assert.equal(delta.status, 200);

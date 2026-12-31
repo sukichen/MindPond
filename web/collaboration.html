@@ -3,12 +3,12 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-    <link rel="stylesheet" href="./assets/workspace.css?v=production-0.3.0" />
-    <script src="./assets/workspace.js?v=production-0.3.0" defer></script>
+    <link rel="stylesheet" href="./assets/workspace.css?v=first-use-1" />
+    <script src="./assets/workspace.js?v=first-use-1" defer></script>
     <title>MindPond · 协作办公室</title>
-    <link rel="stylesheet" href="./assets/office.css?v=production-0.3.0" />
+    <link rel="stylesheet" href="./assets/office.css?v=first-use-1" />
     <link rel="stylesheet" href="./assets/office-scene.css?v=production-0.3.0" />
-    <link rel="stylesheet" href="./assets/office-tools.css?v=production-0.3.0" />
+    <link rel="stylesheet" href="./assets/office-tools.css?v=first-use-1" />
     <script src="./assets/office-navigation.js?v=production-0.3.0" defer></script>
     <script src="./assets/office-meetings.js?v=production-0.3.0" defer></script>
     <script src="./assets/office-scene.js?v=production-0.3.0" defer></script>
@@ -23,17 +23,17 @@
     <script src="./assets/role-memory-permissions.js?v=production-0.3.0" defer></script>
     <script src="./assets/role-clones.js?v=production-0.3.0" defer></script>
     <script src="./assets/role-reorganization.js?v=production-0.3.0" defer></script>
-    <script src="./assets/office-reply-wait.js?v=production-0.3.0" defer></script>
+    <script src="./assets/office-reply-wait.js?v=first-use-1" defer></script>
     <script src="./assets/office-guided-tasks.js?v=production-0.3.0" defer></script>
-    <link rel="stylesheet" href="./assets/insights-performance.css?v=production-0.3.0" />
+    <link rel="stylesheet" href="./assets/insights-performance.css?v=first-use-1" />
     <link rel="stylesheet" href="./assets/insights-task.css?v=production-0.3.0" />
-    <script src="./assets/insights-performance.js?v=production-0.3.0" defer></script>
+    <script src="./assets/insights-performance.js?v=first-use-1" defer></script>
     <script src="./assets/insights-knowledge.js?v=production-0.3.0" defer></script>
     <script src="./assets/insights-experiments.js?v=production-0.3.0" defer></script>
     <script src="./assets/insights-task.js?v=production-0.3.0" defer></script>
     <script src="./assets/insights-membership.js?v=production-0.3.0" defer></script>
-    <script src="./assets/insights-hub.js?v=production-0.3.0" defer></script>
-    <script src="./assets/office.js?v=production-0.3.0" defer></script>
+    <script src="./assets/insights-hub.js?v=first-use-1" defer></script>
+    <script src="./assets/office.js?v=review-focus-1" defer></script>
   </head>
   <body class="mp-app office-application" data-surface="office">
     <aside class="mp-rail" id="workspaceNav" data-navigation></aside>
@@ -72,7 +72,7 @@
       <section class="office-panel" id="officeInsights" data-app-view="officeInsights" hidden>
         <div class="office-section-head">
           <div>
-            <h2>效能中心</h2>
+            <h1>效能中心</h1>
           </div>
           <button id="refreshInsights" data-icon="refresh" type="button">刷新</button>
         </div>
@@ -82,7 +82,7 @@
       <section class="office-panel" id="officeOperations" data-app-view="officeOperations" hidden>
         <div class="office-section-head">
           <div>
-            <h2>运行状态</h2>
+            <h1>运行状态</h1>
             <p class="office-hint">查看服务、存储、备份和正在处理的消息。</p>
           </div>
           <button id="officeOperationsRefresh" data-icon="refresh" type="button">刷新状态</button>
@@ -115,13 +115,13 @@
             </details>
             <p id="officeAuthIssue" class="mp-auth-issue" role="alert" hidden></p>
             <button class="office-primary" type="submit">登录协作管理</button>
-            <p class="office-hint">未设置认证的本机可直接登录。请使用管理密钥，勿填宿主的 MCP 令牌。</p>
+            <p class="office-hint">密钥由部署者设置。服务启用了 MEMORY_API_KEY 时，展开「服务密钥与其他凭据」填写。未设置认证的本机可直接登录。请勿填宿主的 MCP 令牌。</p>
           </form>
-          <a href="./collaboration/guide#start" class="office-login-guide">首次使用？查看图解指南</a>
+          <a href="./collaboration/guide#start" target="_blank" rel="noopener noreferrer" class="office-login-guide">首次使用？查看图解指南</a>
         </section>
         <div id="officeSettings" hidden>
           <div class="office-section-head">
-            <h2>连接设置</h2>
+            <h1>连接设置</h1>
             <button id="officeLogout" type="button">退出管理</button>
           </div>
           <nav id="officeSettingsTabs" class="office-segments" aria-label="连接设置">
@@ -131,7 +131,7 @@
             <button type="button" aria-controls="officeDiagnostics" aria-pressed="false">连接诊断</button>
           </nav>
           <section id="officeService" class="office-card">
-            <h3>中心服务</h3>
+            <h2>中心服务</h2>
             <form id="officeEndpoint" class="office-fields">
               <label>
                 中心 HTTP MCP 地址
@@ -143,20 +143,20 @@
               其它电脑接入时，请填写它能访问的中心 MCP 地址，格式为 http://&lt;中心电脑的内网
               IP&gt;:7904/mcp。然后在「宿主连接」复制 Codex 或 OpenCode 配置。
             </p>
-            <p id="officeInstance" class="office-hint"></p>
-            <p class="office-hint">
-              人类可管理全部记忆。角色维护私有知识，并共享所属办公室知识；人类可逐条设为角色只读。Office 与 Memory
-              分开接入，私人记忆与文件独立授权。宿主连接使用 Bearer 凭据。
-            </p>
             <div class="office-toolbar">
               <a class="mp-button" href="#officeAgents" data-icon="officeAgents">管理宿主连接</a>
-              <a href="./collaboration/guide#start">配置指南</a>
+              <a href="./collaboration/guide#start" target="_blank" rel="noopener noreferrer">配置指南</a>
             </div>
+            <details>
+              <summary>查看服务实例与记忆权限</summary>
+              <p id="officeInstance" class="office-hint"></p>
+              <p class="office-hint">人类可管理全部记忆。角色维护私有知识，并共享所属办公室知识。人类可逐条设为角色只读。Office 与 Memory 分开接入，私人记忆与文件独立授权。宿主连接使用 Bearer 凭据。</p>
+            </details>
           </section>
           <section id="officeRecording" class="office-card" hidden>
             <form id="taskRecording" hidden>
               <div class="recording-head">
-                <h3>任务效能记录</h3>
+                <h2>任务效能记录</h2>
                 <span id="recordingCurrent" role="status"></span>
               </div>
               <fieldset>
@@ -195,7 +195,7 @@
       </section>
       <section class="office-panel" id="officeCharacters" data-app-view="officeCharacters" hidden>
         <div class="office-section-head">
-          <h2>角色与申请</h2>
+          <h1>角色与申请</h1>
           <button id="officeRoleRefresh" data-icon="refresh" type="button">刷新</button>
         </div>
         <nav id="officeRoleViews" class="office-role-views office-segments" aria-label="角色目录类别">
@@ -213,13 +213,33 @@
           </button>
         </nav>
         <section id="officeRoster" class="office-roster" aria-label="角色目录">
+          <div id="officeRoleStart" class="office-card" hidden>
+            <h2 id="officeRoleStartTitle">在聊天里申请第一个角色</h2>
+            <ol>
+              <li><strong>连接聊天工具</strong>
+                <p>从「宿主连接」下载配置，装入 Codex 或 OpenCode。已经连上就跳过。</p>
+              </li>
+              <li><strong>在聊天里提出申请</strong>
+                <p id="officeRolePhrase">请在 MindPond 申请一个角色，说明你负责的工作。</p>
+              </li>
+              <li><strong>核对申请，再邀请进办公室</strong>
+                <p>在「申请与激活」里核对并批准。让原聊天同步身份后，回到办公室邀请角色。</p>
+              </li>
+            </ol>
+            <div class="office-toolbar">
+              <button type="button" id="officeStartConnect">去宿主连接</button>
+              <button type="button" id="officeCopyPhrase">复制申请用语</button>
+              <button type="button" id="officeCheckRequest" hidden>查看申请与激活</button>
+              <a href="./collaboration/guide#roles" target="_blank" rel="noopener noreferrer">查看图解</a>
+            </div>
+          </div>
           <div class="office-roster-tools">
             <input
               class="office-search"
               id="officeRoleSearch"
               type="search"
               aria-label="搜索角色"
-              placeholder="搜索姓名、能力、本体、账户或聊天 ID…"
+              placeholder="姓名、能力或聊天 ID"
               autocomplete="off"
             />
             <select id="officeRoleFilter" aria-label="筛选角色">
@@ -234,19 +254,15 @@
           <div id="officeCharacterList" class="office-character-list"></div>
         </section>
         <section id="officeRoleRequests" aria-label="申请与连接激活" hidden>
+          <h2 class="sr-only">待审核的申请与激活请求</h2>
           <div id="officeApplications" class="office-agent-grid">
             <p class="office-empty">登录用户管理后查看。</p>
           </div>
         </section>
         <details class="office-help">
-          <summary>只通过 MCP 怎样申请和使用？</summary>
-          <p class="office-hint">
-            连接一次 HTTP MCP 后，对当前聊天说：“去 MindPond 申请一个角色，名字自己取，介绍由你自己写。”
-            它提交的申请会显示在这里。批准后在原聊天调用 role_sync 同步；批准不会唤醒停止的模型。
-          </p>
+          <summary>通过 MCP 申请和同步角色</summary>
           <p>
-            在宿主原生 MCP 设置中连接中心 HTTP MCP 地址，认证由宿主保管，不能把 token 发进聊天。然后在聊天里说“去
-            MindPond 申请一个角色”。用户在这里批准后，聊天调用 role_sync 读取身份。
+            在宿主设置里连接中心 HTTP MCP 地址，凭据交给宿主保管，请勿把令牌发进聊天。让当前聊天申请角色，经用户批准后，在原聊天调用 role_sync 读取身份。批准不会唤醒停止的模型。
           </p>
           <p>
             支持的宿主通过真实聊天信息自动关联角色。OpenCode
@@ -294,7 +310,7 @@
       <section class="office-panel" id="officeAgents" data-app-view="officeAgents" hidden>
         <div class="office-section-head">
           <div>
-            <h2>宿主连接</h2>
+            <h1>宿主连接</h1>
           </div>
           <span id="officeAgentCount" class="office-pill">0 个连接</span>
         </div>
@@ -344,6 +360,7 @@
             </form>
           </div>
         </details>
+        <h2 class="sr-only">已登记的宿主连接</h2>
         <div id="officeAgentList" class="office-agent-grid">
           <p class="office-empty">登录管理后可登记宿主连接，也可以先建空办公室。</p>
         </div>
@@ -361,7 +378,7 @@
       <section class="office-panel" id="officeProjects" data-app-view="officeProjects" hidden>
         <div class="office-section-head">
           <div>
-            <h2>协作项目</h2>
+            <h1>协作项目</h1>
             <p class="office-hint">复用成员授权，将相关办公室归组。</p>
           </div>
         </div>
@@ -399,7 +416,7 @@
             </div>
             <div class="office-room-tools">
               <span id="officeSync" role="status">正在读取</span>
-              <button id="officeInviteMembers" type="button" hidden data-icon="plus">邀请角色</button>
+              <button id="officeInviteMembers" type="button" hidden data-icon="plus"><span id="officeInviteText">邀请角色</span></button>
               <button id="officeReplyWaitRoles" type="button" data-icon="log">等待回复</button>
               <details class="office-room-actions">
                 <summary class="mp-button" data-icon="officeSetup">办公室设置</summary>
@@ -407,6 +424,7 @@
               </details>
             </div>
           </div>
+          <h2 class="sr-only">办公室内容</h2>
           <div class="room-routes">
             <div class="office-workspace-tabs" role="tablist" id="roomTabs" aria-label="办公室内容">
               <button
@@ -766,11 +784,12 @@
         </section>
         <section id="officeWorkspaceEmpty" class="office-workspace-empty">
           <span data-icon="officeRooms"></span>
-          <h2>进入办公室</h2>
-          <p>在这里查看角色、任务和通信。没有办公室时，可以先建一间，再邀请角色。</p>
+          <h1 id="officeEmptyTitle">进入办公室</h1>
+          <p id="officeEmptyHint">选择办公室，查看角色、任务和通信。</p>
           <div class="office-toolbar">
             <button id="officeEmptyCreate" type="button" data-icon="plus" class="office-primary">新建办公室</button>
             <button type="button" id="officeEmptyChoose">选择已有办公室</button>
+            <a href="#officeCharacters" id="officeEmptyRole" hidden>先接入角色</a>
           </div>
         </section>
       </div>
@@ -856,14 +875,14 @@
           </label>
           <label>
             办公室名字
-            <input name="title" required maxlength="200" placeholder="起一个你喜欢的名字" />
+            <input name="title" required maxlength="200" placeholder="例如，发布协作室" />
           </label>
         </div>
         <label>
           介绍（可选）
           <textarea name="goal" rows="2" maxlength="4000" placeholder="可以留空，由你们自行使用这个空间"></textarea>
         </label>
-        <p class="office-hint">可以先建空办公室。每位角色只能在一间办公室任职，需要同时参与其他办公室时可派遣分身。</p>
+        <p class="office-hint" id="officeSeatHelp">可以先建空办公室。每位角色只能在一间办公室任职，需要同时参与其他办公室时可派遣分身。</p>
         <div id="officeSeatRows"></div>
         <div class="office-dialog-actions">
           <button id="officeAddSeat" data-icon="plus" type="button">添加参与者</button>

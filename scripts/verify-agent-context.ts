@@ -9,6 +9,8 @@ import {createMemoryMcpServer} from '../src/mcp-service.js';
 import {createOwnerMemoryServer} from '../src/role-memory-service.js';
 import {officeCatalog} from '../src/core/office-catalog.js';
 import {compactInput} from '../src/core/mcp-catalog.js';
+import {nativeFields} from '../src/core/role-memory-catalog.js';
+import {expandShape} from '../src/core/memory-expansion.js';
 import {jsonBytes} from '../src/core/office-context.js';
 import {testRole} from './helpers/role-fixture.js';
 import {ReadWindow} from '../src/core/working-reads.js';
@@ -76,6 +78,16 @@ function contract(tools:Tool[]){
 }
 try{
   const memory=await connect(createOwnerMemoryServer(f.graph,{trusted:f.host,catalog:'compact'}));
+  // Only the expansion operation should receive the branch-specific hints.
+  const expansion=memory.tools.find(t=>t.name==='memory_expand')!;
+  assert.match(expansion.description!,/items with optional recallId/);
+  assert.match(expansion.description!,/supplement \+ initial brief\/search recallId/);
+  const general=nativeFields(expandShape,'memory_get'),specific=nativeFields(expandShape,'memory_expand');
+  assert(general.nodeId.description&&!specific.nodeId.description);
+  assert(general.recallId.description&&!general.recallId.description.includes('items'));
+  assert.match(specific.recallId.description!,/items/);
+  assert.deepEqual(contract([expansion]),contract([{...expansion,
+    inputSchema:z.toJSONSchema(z.object(expandShape).strict(),{io:'input'}) as Tool['inputSchema']}]));
   const directIdentity=await memory.raw('memory_identity');
   const routedIdentity=await memory.raw('memory_action',{tool:'memory_identity'});
   assert.deepEqual(routedIdentity.structuredContent,directIdentity.structuredContent);
@@ -87,6 +99,22 @@ try{
   assert.equal(unidentifiedCallsDenied,true);
   const {identity:memoryIdentity,...textFields}=identityText;
   assert.deepEqual(memoryFields,textFields,'structured-only hosts get owner, offices, hints, delegation and notice');
+  for(const restored of [await memory.raw('memory_resume'),await memory.raw('memory_action',{tool:'memory_resume'})]){
+    const page=toolJson(restored,'ok');
+    assert.deepEqual(page.identity,memoryBadge);
+    assert.equal(page.pondId,identityText.pondId);
+    assert.equal(page.contextBudget.used,jsonBytes(page));
+  }
+  const pondIdentity=f.graph.pondIdentity;
+  try{
+    f.graph.pondIdentity=async()=>{throw Object.assign(new Error('Busy'),{code:'SQLITE_BUSY'})};
+    const plain=toolJson(await memory.raw('memory_resume'),'ok');
+    assert(!plain.identity&&!plain.pondId);
+    assert.equal(plain.protocol,'mindpond.role-continuity.v1');
+    assert.equal(plain.contextBudget.used,jsonBytes(plain));
+    f.graph.pondIdentity=async()=>{throw Object.assign(new Error('Changed'),{code:'scope_denied'})};
+    assert((await memory.raw('memory_resume')).isError);
+  }finally{f.graph.pondIdentity=pondIdentity}
   const description=await memory.raw('memory_action',{tool:'memory_identity',describe:true});
   assert(!description.structuredContent&&toolJson(description,'ok').inputSchema);
   assert((await memory.raw('memory_action',{tool:'memory_identity',arguments:{diagnosticId:'bad'}})).isError);
@@ -248,6 +276,13 @@ try{
   const lookup={query:taskText,view:'full',contextBudgetBytes:16000};
   const page=await memory.call('memory_brief',{task:taskText,view:'full',contextBudgetBytes:16000});
   assert.equal(page.results.find((r:any)=>r.id===nodeId)?.content,content);
+  assert(!page.sameText);
+  const repeated=await memory.call('memory_search',lookup);
+  assert.match(repeated.sameText,/shown/);
+  assert.deepEqual(repeated.results,page.results);
+  assert(!toolJson(await memory.raw('memory_search',lookup,'another-chat'),'ok').sameText);
+  assert(!(await memory.call('memory_search',{...lookup,view:'excerpts'})).sameText);
+  assert(!(await memory.call('memory_search',{...lookup,diagnostics:true})).sameText);
   const reuse={nodeId,reuseRecallId:page.recallId};
   const details=await memory.call('memory_get',reuse);
   assert.equal(details.contentRef?.tool,'memory_brief');
@@ -292,6 +327,20 @@ try{
   console.log('PASS routed identity and active work boundaries without losing same-task body reuse');
 
   let now=0;
+  const probe=new ReadWindow(()=>now);
+  const line={id:'one',updatedAt:1,content:'A visible line.'};
+  assert(!probe.recalled('zero',[],'memory_search'));
+  assert(!probe.recalled('first',[line],'memory_search'));
+  assert(probe.recalled('second',[line],'memory_search'));
+  assert(!probe.reference('first',line),'short bodies still travel in full');
+  assert(!probe.recalled('mixed',[line,{...line,id:'two'}],'memory_search'));
+  assert(!probe.recalled('partial',[{...line,representation:'summary'}],'memory_search'));
+  assert(!probe.recalled('truncated',[{...line,truncated:true}],'memory_search'));
+  assert(!probe.recalled('changed',[{...line,content:'A different line.'}],'memory_search'));
+  assert(!probe.recalled('updated',[{...line,updatedAt:2}],'memory_search'));
+  assert(!probe.recalled('older version',[line],'memory_search'));
+  now+=30*60_000;
+  assert(!probe.recalled('expired',[{...line,updatedAt:2}],'memory_search'));
   const window=new ReadWindow(()=>now);
   const row={id:'page',updatedAt:1,content:content+'\ud800'};
   window.recalled('ok',[row],'memory_search');

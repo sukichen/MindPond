@@ -48,7 +48,8 @@ export function scopeOf(space:string){
   return kind;
 }
 export function checkTopic(space:string,value:string){
-  if(!(topics[scopeOf(space)] as readonly string[]).includes(value))invalid('Topic does not belong to this space.');
+  const kind=scopeOf(space),allowed:readonly string[]=topics[kind];
+  if(!allowed.includes(value))invalid(`Topic does not belong to this space. For ${kind} choose ${allowed.join(', ')}.`);
 }
 export function policyFor(space:string){
   const kind=scopeOf(space);
@@ -59,7 +60,7 @@ export function policyFor(space:string){
       '使用说明和情境由调用方报告，可能有遗漏或误判。区分实际采用、主动拒用与未知。若一个条件改变就会让做法失效，写出该条件和验证办法。保留相反证据。缺少决定性条件就用 field_skip 说明需要核对什么。不要把内部报告原文放进发布正文。',
       '每篇写 kind、topic、title、condition、content、limits、citations。写清适用条件、例外、版本和反例。每条引用用 id 指向本批资料，quote 逐字摘录连续原文，supports 指明支撑哪个字段（condition、content、limits、check 或 benefit）。适用条件和例外分别引用。标有 originalLength 的 text 在此长度后为附加说明，不能用自报替代来源。证据不足时用 field_skip 说明缺口。',
       ...(kind==='role'?[
-        '角色 skill 写明可观察的正向收益（benefit）。只有引用 signal.eligible 为真的同版实践、收益跨任务稳定且足够通用时才可另提 rule，写成一句短提示，交给人工判断。频次和任务完成均不能证明因果，任务退回也不代表某条经验必然有误。'
+        '角色 skill 写明可观察的正向收益（benefit）。只有引用 signal.eligible 为真的同版实践、收益跨任务稳定且足够通用时才可另提 rule，写成一句短提示，交给人工判断。计数可含按标题去重的自报，不能据此认定任务独立或收益由记忆带来。任务退回也不代表某条经验必然有误。'
       ]:[]),
       '用 memory_curator 的 field_propose 提交 jobId、drafts 数组。每种类型最多一篇。需要字段细节时用 memory_action 的 describe 查询。草案不生效，由人核对后发布。'
     ],kinds:kind==='role'?['skill','knowledge','rule']:['skill','knowledge'],repeatThreshold};

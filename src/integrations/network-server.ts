@@ -12,6 +12,7 @@ import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import type { GraphMemory } from '../core/graph-memory.js';
 import { MindPondError, httpStatus, httpError } from '../core/errors.js';
 import { roleRuntimeId } from '../core/roles.js';
+import {hostCompactionSchema} from '../core/role-compaction.js';
 import { createMemoryMcpServer } from '../mcp-service.js';
 import {
   authenticateNetworkAccount,
@@ -91,7 +92,7 @@ export function createNetworkMcpApp(
     }
     next();
   });
-  app.all(['/mcp','/memory/mcp','/task-usage','/artifacts/:artifactId/content'], async (req, res, next) => {
+  app.all(['/mcp','/memory/mcp','/task-usage','/role-compaction','/artifacts/:artifactId/content'], async (req, res, next) => {
     try {
       if (closing) {
         res.status(503).json(httpError('temporarily_unavailable','Server is closing'));
@@ -135,6 +136,28 @@ export function createNetworkMcpApp(
       next();
     } catch {
       res.status(503).json(httpError('temporarily_unavailable','Account configuration unavailable'));
+    }
+  });
+  // This is a native host signal, never an agent-facing MCP operation.
+  app.post('/role-compaction',express.json({limit:'40kb'}),async(req,res)=>{
+    res.setHeader('Cache-Control','no-store');
+    try{
+      const grant:NetworkGrant=res.locals.grant,agentId=networkHostId(grant)!;
+      if(res.locals.memoryRole||grant.toolProfile==='memory'||req.header('x-mindpond-identity'))
+        throw new MindPondError('scope_denied','Compaction requires a per-chat Office host.');
+      const token=req.header('authorization')?.replace(/^Bearer /,'')??'';
+      const parsed=hostCompactionSchema.safeParse(req.body);
+      if(!parsed.success)throw new MindPondError('invalid_input','Invalid compaction event.');
+      const session=verifyHostSession(req.header('x-mindpond-host-context'),'role_compaction',req.body,token);
+      const {source}=parsed.data;
+      res.json(await graph.roleContinuity.hostCompaction({v:1,principal:grant.principal,agentId,
+        credentialId:grant.credentialId,assignmentIds:grant.assignmentIds,transport:'http-mcp',
+        runtimeId:roleRuntimeId(grant.principal,agentId,source,session),nativeChatId:session,
+        runtimeMode:source==='codex'?'codex_metadata':'opencode_metadata',
+        issuedAt:Date.now(),expiresAt:Date.now()+30000},parsed.data));
+    }catch(error){
+      if(error instanceof MindPondError)res.status(httpStatus(error.code)).json(error.toJSON());
+      else res.status(500).json(httpError('internal','Unable to record host compaction'));
     }
   });
   app.post('/task-usage',express.json({limit:'8kb'}),async(req,res)=>{
@@ -385,8 +408,14 @@ export function createNetworkMcpApp(
           if(params?._meta){
             delete params._meta['mindpond/verifiedSessionID'];
             delete params._meta['mindpond/verifiedModel'];
+            delete params._meta['mindpond/verifiedWorkspace'];
           }
-          if(args.hostContext!==undefined){const proof=verifiedHostCall(args.hostContext,params.name,args,req.header('authorization')?.replace(/^Bearer /,'')??'');delete args.hostContext;params._meta={...params._meta,'mindpond/verifiedSessionID':proof.sessionId,'mindpond/verifiedModel':proof.model};}
+          if(args.hostContext!==undefined){
+            const proof=verifiedHostCall(args.hostContext,params.name,args,req.header('authorization')?.replace(/^Bearer /,'')??'');
+            delete args.hostContext;
+            params._meta={...params._meta,'mindpond/verifiedSessionID':proof.sessionId,'mindpond/verifiedModel':proof.model,
+              ...(proof.workspace?{'mindpond/verifiedWorkspace':proof.workspace}:{})};
+          }
           // Explicit connection scope is selected in host configuration, never tool arguments.
           // Both MCP endpoints derive one stable identity from the authenticated credential.
           if(c.connectionIdentity)continue; // Preserve progress/task metadata for standard MCP clients.

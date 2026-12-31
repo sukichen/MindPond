@@ -63,7 +63,8 @@ try {
     const mockPort=(mock.address() as net.AddressInfo).port;
     const cfg = {model:'fixture/fixture',small_model:'fixture/fixture',enabled_providers:['fixture'],provider:{fixture:{npm:'@ai-sdk/openai-compatible',name:'Fixture',options:{baseURL:'http://127.0.0.1:'+mockPort+'/v1',apiKey:'test'},models:{fixture:{name:'Fixture'}}}},mcp: { mindpond_office: { type: 'remote', url: `http://127.0.0.1:${port}/mcp`, oauth: false, headers: { Authorization: 'Bearer ' + token } }, mindpond_memory: { type: 'remote', url: `http://127.0.0.1:${port}/memory/mcp`, oauth: false, headers: { Authorization: 'Bearer ' + token } } } };
     const configFile = path.join(dir, 'opencode.json');
-    const permission=Object.fromEntries(['brief','search','get'].map(op=>['mindpond_memory_memory_'+op,'allow']));
+    const permission=Object.fromEntries(['brief','search','get','identity','resume'].map(op=>['mindpond_memory_memory_'+op,'allow']));
+    permission.mindpond_office_role_sync='allow';
     await fs.writeFile(configFile, JSON.stringify({...cfg,permission}), { mode: 0o600 });
     const reserve = net.createServer();
     await new Promise<void>(r => reserve.listen(0, '127.0.0.1', r));
@@ -185,6 +186,29 @@ try {
             assert(!part.state.output.includes('contentRef'));
           }
           console.log('PASS original persisted reads and stable duplicate references across two real OpenCode requests');
+          const recover=async(text:string)=>{
+            for(const name of ['mindpond_office_role_sync','mindpond_memory_memory_identity','mindpond_memory_memory_resume'])
+              plan.push([name,{}]);
+            await chat(text);
+            assert.equal(plan.length,0);
+          };
+          await recover('Check my working context.');
+          const first=outgoing.at(-1)!.slice(-3);
+          assert(first.every(x=>!x.includes('sameResultAs')));
+          await recover('Recheck my working context.');
+          const replay=outgoing.at(-1)!.slice(-6);
+          const stored=(await api('/session/'+session.id+'/message')).flatMap((m:any)=>m.parts??[])
+            .filter((p:any)=>p.type==='tool').slice(-6);
+          assert.equal(stored.length,6);
+          assert(stored.every((p:any)=>!p.state.output.includes('sameResultAs')));
+          for(let i=0;i<3;i++){
+            const old=JSON.parse(replay[i].split('\n\n')[0]);
+            const actual=stored[i+3];
+            assert.deepEqual(old.sameResultAs,{tool:actual.tool,callID:actual.callID});
+            assert.equal(replay[i+3],actual.state.output);
+            assert.equal(first[i],stored[i].state.output);
+          }
+          console.log('PASS three role reads repeated in separate turns, current and persistent outputs intact');
         }
         seen.push(owner.id);
     }

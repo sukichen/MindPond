@@ -10,7 +10,7 @@ import { configureSQLite, reservePrivateBackup } from './sqlite-files.js';
 
 const logger = createModuleLogger('graph-memory');
 
-async function columns(db: Database, table: 'nodes' | 'nodes_zh' | 'organization_jobs' | 'edges' | 'memory_action_log') {
+async function columns(db: Database, table: 'nodes' | 'nodes_zh' | 'organization_jobs' | 'edges' | 'memory_action_log' | 'memory_usage_context') {
   const rows = await db.all<{name: string}[]>(`PRAGMA table_info(${table})`);
   return new Set(rows.map(row => row.name));
 }
@@ -379,6 +379,8 @@ export async function initializeGraphSchema(
     if (!node.has('superseded_by')) await db.exec('ALTER TABLE nodes ADD COLUMN superseded_by TEXT');
     if (!node.has('embedding_profile')) await db.exec('ALTER TABLE nodes ADD COLUMN embedding_profile TEXT');
     if (!(await columns(db, 'nodes_zh')).has('embedding_profile')) await db.exec('ALTER TABLE nodes_zh ADD COLUMN embedding_profile TEXT');
+    if (!(await columns(db, 'memory_usage_context')).has('evidence_fields'))
+      await db.exec('ALTER TABLE memory_usage_context ADD COLUMN evidence_fields TEXT');
     const log = await columns(db, 'memory_action_log');
     if (!log.has('domain_kind')) await db.exec('ALTER TABLE memory_action_log ADD COLUMN domain_kind TEXT');
     if (!log.has('domain_id')) await db.exec('ALTER TABLE memory_action_log ADD COLUMN domain_id TEXT');

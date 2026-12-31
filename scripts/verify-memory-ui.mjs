@@ -23,7 +23,8 @@ assert.notEqual(duplicateLabels[0],duplicateLabels[1]);assert.match(duplicateLab
 assert.equal(context.memoryRoleName(context.memoryRoles[2]),'李四');
 assert(context.ownerLabel({kind:'agent',id:'12345678-b'}).includes(duplicateLabels[1]));
 context.memoryRoles=originalRoles;
-context.memoryUI={setSearching(){},recent(){}};
+const guidedResults=[];
+context.memoryUI={setSearching(){},recent(){},searchMiss:()=>({empty:true}),practiceStep:hits=>guidedResults.push(hits.map(hit=>hit.id))};
 let feedbackPages=[];
 context.usageUI={search(pages){feedbackPages=pages.slice();}};
 const episodes=await fs.readFile(new URL('../web/memory-episodes.js',import.meta.url),'utf8');
@@ -42,6 +43,9 @@ const response={results:[],recallId:'fixture'};requests[1].resolve(response);awa
 requests[0].resolve(response);await first;assert.equal(element('searchSummary').textContent,applied,'late first result must not overwrite current scope');assert.equal(state.search.request.ownerRoleId,'role-b');
 assert.equal(state.search.request.situation[1].value,'预发');assert.equal(state.search.request.runId,'task-42');
 assert.deepEqual(feedbackPages.map(page=>page.recallId).join(','),'fixture','only the latest visible page is rateable');
+assert.equal(guidedResults.length,1,'a late response cannot change the guidance for the current result');
+assert.equal(element('recallActions').hidden,true);
+assert.equal(element('searchResults').children[0].empty,true);
 const clear=source.slice(source.indexOf('function clearAssignmentSelection()'),source.indexOf("on('assignSelected'"));vm.runInContext(clear,context);
 element('query').value='obsolete';const pending=context.invoke();context.assignmentSelection.set('before','old');element('searchOwner').value='role-a';element('searchOwner').onchange();
 assert.equal(feedbackPages.length,0,'feedback receipt must clear with owner change');
@@ -54,7 +58,7 @@ requests[2].reject(Error('old request failed'));await pending;assert.equal(state
   const calls=[];
   context.button=(label,action)=>({label,action});
   context.document.createElement=()=>({append(){}});
-  context.card=()=>({append(){},querySelector:()=>({append(){}})});
+  context.card=()=>({append(){},querySelector:()=>({prepend(){}})});
   context.api=async(url,body)=>{
     calls.push(body);
     return {results:[{id:String(calls.length),depth:0,content:'full '+calls.length,score:1}],nextCursor:body.cursor?null:'opaque',remaining:body.cursor?0:1};
@@ -66,6 +70,8 @@ requests[2].reject(Error('old request failed'));await pending;assert.equal(state
   assert.equal(calls[1].cursor,'opaque');
   assert.equal(calls[0].ownerRoleId,calls[1].ownerRoleId);
   assert.equal(element('searchResults').children.length,2);
+  assert.equal(element('recallActions').hidden,false);
+  assert.equal(guidedResults.at(-1).join(','),'1,2','finding a saved note must consider every loaded page');
   assert.equal(state.search.continuations[0].results[0].content,'full 2');
   context.api=originalApi;
 }
@@ -152,6 +158,7 @@ assert.equal(context.tab.read('draft'),null);
 context.sessionStorage={getItem(){return null;},setItem(){},removeItem(){}};
 context.ownerSelection=value=>value==='user'?{kind:'user',id:'default'}:{kind:value.split(':')[0],id:value.split(':').slice(1).join(':')};
 context.types=()=>{};context.options=()=>{};
+context.organizationGuide={reset(){}};
 vm.runInContext(source.slice(source.indexOf('const requestEventPages='),source.indexOf('async function nextOrganizationBatch()')),context);
 const organizationRequests=[];context.api=url=>new Promise(resolve=>organizationRequests.push({url,resolve}));
 element('orgOwner').value='agent:role-a';const orgA=context.loadOrganizationRequests();
@@ -166,10 +173,13 @@ assert.equal(organizationRequests.length,3,'an invalidated detail must not fetch
 state.request={requestId:'removed-owner'};element('orgOwner').value='agent:same-id';
 context.applyMemoryOwners({roles:[],offices:[]});assert.equal(state.request,null,'owner deletion in a different tab clears organization detail');assert.equal(element('orgOwner').value,'user');
 vm.runInContext(source.slice(source.indexOf('function lockOrganizationScope('),source.indexOf("on('seeAssist'")),context);
-vm.runInContext(source.slice(source.indexOf('async function claim(ids)'),source.indexOf('function displayOrganizationTask(')),context);
+vm.runInContext(source.slice(source.indexOf('async function claim('),source.indexOf('function displayOrganizationTask(')),context);
+let emptyClaims=0;
+context.organizationGuide={empty(){emptyClaims++;}};
 context.scope=()=>({spaceId:'fixture',memoryType:'fact'});context.notice=()=>{};let completeClaim;
 context.api=()=>new Promise(resolve=>completeClaim=resolve);const claiming=context.claim();assert(state.claiming);for(const id of ['orgOwner','orgSpace','orgType','reviewMode','claim','startRequest'])assert(element(id).disabled);
 await assert.rejects(context.claim(),/当前领取/);completeClaim({job:null});await claiming;assert(!state.claiming);assert(!element('orgOwner').disabled);
+assert.equal(emptyClaims,1,'show guidance when the server issued no lease');
 console.log('PASS organization owner changes/deletion fence delayed lists and details; pending claims cannot overlap or change owner');
 
 {

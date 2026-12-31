@@ -1,19 +1,28 @@
 import {visibleEpisodes,visibleVotes} from './schema.js';
-import {OPEN_SESSION_SQL,DOMAIN_GRANT_SQL,resolveReadDomains} from '../domain.js';
+import {OPEN_SESSION_SQL,DOMAIN_GRANT_SQL,resolveReadDomains,sameDomain} from '../domain.js';
 import {CueIndex,type CueQuery} from './cue-index.js';
 import {recallSubject} from '../usage-context.js';
 import {digest} from '../growth.js';
-import type {MemoryQuery,SearchResult} from '../graph-types.js';
+import type {SearchResult} from '../graph-types.js';
 import {sourceWindows} from '../evidence-context.js';
 import {adjusted,matchedKeys,conditions,contextRank,entrances,taskContext,relevance,tokens,type EpisodePoint,
   type DirectedLink,type EpisodeSettings,type Route,type Situation} from './model.js';
 import {type Binding,EpisodeStore,live} from './store.js';
+import {searchState,type Situated} from './environment.js';
+import {distinguishingField,interpret} from './fields.js';
 
-export type Request=MemoryQuery&{hostId?:string;runId?:string};
+export type Request=Situated&{hostId?:string;runId?:string};
 export const routes=new WeakMap<SearchResult,Route>();
+export function interpretations(shown:SearchResult[]):{interpreted?:Record<string,string>}{
+  const names=shown.flatMap(hit=>Object.entries(routes.get(hit)?.interpreted??{}));
+  return names.length?{interpreted:Object.fromEntries(names)}:{};
+}
 // Cross-channel evidence for the current request only. Sharing a node
 // with the read set alone does not establish that an episode is relevant.
 export const supported=new WeakSet<SearchResult>();
+// Direct shared membership is stronger provenance than a lexical cue.
+// Keep the distinction only for this delivery, never in a vote or score.
+export const sharedOccurrence=new WeakSet<SearchResult>();
 // A terminal episode is one reading unit. Never let pagination, compact
 // summaries or independent item limits drop a condition or a counterexample.
 export const units=new WeakMap<SearchResult,SearchResult[]>();
@@ -41,6 +50,8 @@ export function scenario(q:Request){
 // Eligibility must precede LIMIT. An unrelated deployment with the same cue
 // must not exhaust the local shortlist. Both sides are canonical JSON pairs
 // from conditions(). Check the actual records again on load and delivery.
+const seedLimit=96;
+const sharedScore=.5;
 const fits=(alias:'n'|'e'|'d')=>`(${alias}.conditions='[]' OR NOT EXISTS (
   SELECT 1 FROM json_each(${alias}.conditions) rule
   WHERE rule.value NOT IN (SELECT value FROM json_each(?))))`;
@@ -101,6 +112,50 @@ function selectPaths(paths:Seed[],read?:Set<string>){
 export class EpisodeRetrieval {
   readonly cues:CueIndex;
   constructor(private s:EpisodeStore){this.cues=new CueIndex(s);}
+  // Check the receipt as before. Only pay to validate an occurrence when
+  // an ordinary full page has at least one indexed membership. Never
+  // expose an unchecked edge, even through the presence of a hint.
+  async hint(id:string,check?:{query:Request;selected:SearchResult[]}):Promise<{supplementAvailable?:boolean;companion?:boolean}>{
+    const probe=check&&(check.query.minScore??0)<=sharedScore&&!check.selected.some(hit=>hit.episodeUse);
+    const receipt=await this.s.db.get<{pins:string|null}>(probe?`
+      SELECT (SELECT e.pins FROM json_each(e.pins) pin
+        CROSS JOIN episode_members m ON m.node=json_extract(pin.value,'$.id') LIMIT 1) pins
+      FROM episode_reads e WHERE e.id=?`:'SELECT NULL AS pins FROM episode_reads WHERE id=?',[id]);
+    if(!receipt)return {};
+    const pins=receipt.pins;
+    const companion=check&&pins&&await this.s.u.read(()=>this.companion(check.query,pins,check.selected));
+    return {supplementAvailable:true,...(companion?{companion:true}:{})};
+  }
+
+  // One optional cue about a shared occurrence, never an expansion or a
+  // claim about the next ranked result. Do not walk the graph or run the
+  // encoder during ordinary recall. The absence of this cue is inconclusive.
+  private async companion(q:Request,pins:string,shown:SearchResult[]){
+    const now=this.s.u.now();
+    const point=await this.s.db.get<EpisodePoint>(`
+      -- Bound the optional probe before checking visibility/conditions.
+      -- Explicit retrieval below always filters before its ranking limit.
+      WITH local AS MATERIALIZED (
+        SELECT m.episode,m.body_version,m.placement,m.version,pin.value AS stamp
+        FROM json_each(?) pin CROSS JOIN episode_members m ON m.node=json_extract(pin.value,'$.id')
+        LIMIT ${seedLimit}
+      )
+      SELECT n.* FROM local m CROSS JOIN ${visibleEpisodes} n ON n.id=m.episode
+      WHERE m.body_version=json_extract(m.stamp,'$.version') AND m.placement=json_extract(m.stamp,'$.placement')
+        AND m.version=json_extract(m.stamp,'$.revision')
+        AND n.state='active' AND (n.expires_at IS NULL OR n.expires_at>?) AND ${fits('n')}
+        AND EXISTS (SELECT 1 FROM episode_members other WHERE other.episode=n.id
+          AND other.node NOT IN (SELECT value FROM json_each(?)))
+      LIMIT 1`,[pins,now,conditions(q.situation),JSON.stringify(shown.map(h=>h.node.id))]);
+    if(!point||!matchedKeys(point.conditions,q.situation??[]))return false;
+    // A raw edge or matching cue is insufficient. Validate every original
+    // in this occurrence, including grants, filters, versions and freshness.
+    const members=await this.s.resolve(point,q);
+    if(!members)return false;
+    const texts=new Set(shown.map(h=>h.node.content.normalize('NFKC').trim()));
+    return members.some(m=>!texts.has(m.node.content.normalize('NFKC').trim()));
+  }
+
   async weights(edges:DirectedLink[],bucket:string,config:EpisodeSettings){
     // Two virtual observations at the reviewed prior. Only live, independent
     // decisions from this task context can alter a directed link.
@@ -115,7 +170,46 @@ export class EpisodeRetrieval {
     }
     return new Map(edges.map(e=>[e.id,adjusted(e.prior,counts.get(e.id)??[],config.halfLifeDays,now)]));
   }
-  async search(q:Request,config:EpisodeSettings,read?:string[],prepared?:CueQuery){
+  async search(q:Request,config:EpisodeSettings,read?:string[],prepared?:CueQuery,allowAssumptions=true){
+    // Give the full budget to explicitly supported paths first. An extra
+    // entrance cannot evict an ordinary result, group, or stronger warning.
+    const state=q[searchState];
+    const reading=state?.book.size?interpret(state.book,q.situation):undefined;
+    // A contradiction cannot be resolved by the order of the supplied keys.
+    const direct=reading?.conflict?{...q,situation:q.situation?.filter(c=>!state!.book.has(c.key))}:q;
+    const found=await this.find(direct,config,read,prepared);
+    if(found.length||!state||reading?.conflict)return found;
+    let request=q;
+    if(reading?.owner){
+      request={...q,domains:[reading.owner],situation:reading.facts};
+      const named=await this.find(request,config,read,prepared,undefined,reading.aliases);
+      if(named.length)return named;
+    }
+    const hints=state?.borrow??state?.probe;
+    const miss=async()=>{
+      if(!read&&!q.cursor&&!state.asked&&!state.probe&&config.enabled&&allowed(q))
+        state.question=await distinguishingField(this.s,q,state.book,state.checkNames);
+      return found;
+    };
+    if(!allowAssumptions)return found;
+    if(!hints?.length)return miss();
+    // A reviewed name cannot supply a fact to a different office.
+    let owner=reading?.owner;
+    for(const hint of hints){
+      const d=state.book.get(hint.key)?.domain;
+      if(d&&owner&&!sameDomain(d,owner))return found;
+      owner??=d;
+    }
+    const extra=await this.find({...request,...(owner?{domains:[owner]}:{}),
+      situation:[...request.situation??[],...hints]},config,read,prepared,hints,reading?.aliases);
+    if(!state.probe)return extra.length?extra:miss();
+    // Keep each candidate's requirements intact. Ask for the smallest
+    // sufficient set of keys, never their provisional values or materials.
+    const keys=extra.map(hit=>Object.keys(hit.assumed??{})).filter(group=>group.length);
+    if(keys.length)state.verifyEnvironment=keys.reduce((a,b)=>a.length<=b.length?a:b);
+    return [];
+  }
+  private async find(q:Request,config:EpisodeSettings,read?:string[],prepared?:CueQuery,hints?:Situation,aliases?:Map<string,string>){
     const situation=conditions(q.situation);
     const facts:Situation=JSON.parse(situation);
     // Only the search cue can seed a lexical entrance. Purpose may direct
@@ -136,7 +230,7 @@ export class EpisodeRetrieval {
       SELECT n.*,max(m.shared) shared FROM matches m JOIN ${visibleEpisodes} n ON n.id=m.episode
       WHERE n.state='active' AND (n.expires_at IS NULL OR n.expires_at>?) AND ${scope} AND ${OPEN_SESSION_SQL}
         AND ${fits('n')}
-      GROUP BY n.id ORDER BY sum(m.matches) DESC,max(m.shared) DESC,json_array_length(n.conditions) DESC,n.seq DESC LIMIT 96`,
+      GROUP BY n.id ORDER BY sum(m.matches) DESC,max(m.shared) DESC,json_array_length(n.conditions) DESC,n.seq DESC LIMIT ${seedLimit}`,
       [JSON.stringify(words),JSON.stringify(read??[]),now,...(q.operatorAll?[]:[JSON.stringify(resolveReadDomains(q))]),situation]);
     const cache=new Map<string,Visit|null>();
     const load=async(points:EpisodePoint[])=>{
@@ -158,7 +252,7 @@ export class EpisodeRetrieval {
       const event=cache.get(p.id);
       if(!event)continue;
       const cues=entrances(JSON.parse(p.cues));
-      const score=Math.max(relevance(vectors,event.terms),...cues.map(c=>relevance(vectors,c)),p.shared ? .5 : 0);
+      const score=Math.max(relevance(vectors,event.terms),...cues.map(c=>relevance(vectors,c)),p.shared ? sharedScore : 0);
       if(score>0&&score>=(q.minScore??.3))seeds.push({event,matched:event.keys,score,points:[p.id],links:[],revisions:[p.revision]});
     }
     // If a single occurrence covers a complete entrance, do not manufacture
@@ -236,17 +330,26 @@ export class EpisodeRetrieval {
       const directGroup=!links.length&&members.length>1&&(path.semantic||
         vectors.some(v=>[...v].every(t=>path.event.terms.has(t))));
       const batch:SearchResult[]=[];
+      const borrowed=hints?.filter(p=>path.matched.has(p.key));
+      const interpreted=aliases&&[...aliases].filter(([key])=>path.matched.has(key)).map(([key,alias])=>[alias,key]);
+      const assumed=borrowed?.length?Object.fromEntries(borrowed.map(p=>[p.key,p.value])):undefined;
+      const positions=q[searchState]?.positions;
       for(const {node,placement,role:originalRole} of members){
         if(base.has(node.id))continue;
         const useAs=role??originalRole;
         const hit:SearchResult={node,score,depth:links.length,path:[node.id],routes:['episode'],
           membershipPath:[placement.id],memoryType:placement.memoryType,spaceId:placement.spaceId,
-          episodeUse:warning(useAs),...(q.asOf?{sourceWindows:sourceWindows(node.sourceRefs,q.asOf)}:{})};
+          ...(assumed?{assumed}:{}),episodeUse:assumed&&warning(useAs)==='reference'?'check_conditions':warning(useAs),
+          ...(q.asOf?{sourceWindows:sourceWindows(node.sourceRefs,q.asOf)}:{})};
         routes.set(hit,{points,links,revisions,strength:score,role:useAs,...(path.semantic?{semantic:true}:{}),
+          ...(interpreted?.length?{interpreted:Object.fromEntries(interpreted)}:{}),
+          ...(assumed&&positions?{assumed:Object.keys(assumed).map(key=>positions.get(key)!)}:{}),
           ...(path.matched.size?{matchedConditions:path.matched.size}:{})});
         batch.push(hit);
       }
+      const shared=!links.length&&members.some(m=>base.has(m.node.id));
       for(const hit of batch){
+        if(shared)sharedOccurrence.add(hit);
         if(path.matched.size||directGroup)supported.add(hit);
         if(batch.length>1||hit.episodeUse!=='reference')units.set(hit,batch);
         hits.push(hit);
@@ -257,10 +360,18 @@ export class EpisodeRetrieval {
 
   async valid(route:Route,nodeId:string,q:Request,settings:EpisodeSettings){
     if(!settings.enabled||route.semantic&&!settings.semantic||route.links.length>settings.hops||route.points.length!==route.links.length+1)return false;
-    const facts:Situation=JSON.parse(conditions(q.situation));
+    const state=q[searchState];
+    const extra=route.assumed?state?.borrow?.filter(p=>route.assumed!.includes(state.positions?.get(p.key)??-1)):undefined;
+    if(route.assumed&&extra?.length!==route.assumed.length)return false;
+    const named=route.interpreted&&state?interpret(state.book,q.situation):undefined;
+    if(route.interpreted&&(!named||named.conflict||!named.owner||
+      Object.entries(route.interpreted).some(([alias,key])=>named.aliases.get(key)!==alias)))return false;
+    const explicit=named&&!named.conflict?named.facts:q.situation??[];
+    const facts:Situation=JSON.parse(conditions([...explicit,...extra??[]]));
     for(const [k,id] of route.points.entries()){
       const p=await this.s.db.get<EpisodePoint>(`SELECT * FROM ${visibleEpisodes} WHERE id=?`,[id]);
       if(!p||!live(p,this.s.u.now())||p.revision!==route.revisions[2*k]||!matchedKeys(p.conditions,facts))return false;
+      if(named&&!named.conflict&&named.owner&&!sameDomain(named.owner,{kind:p.domain_kind,id:p.domain_id}))return false;
       const members=await this.s.resolve(p,q);
       if(!members||k===route.points.length-1&&!members.some(m=>m.node.id===nodeId))return false;
       if(k){

@@ -29,6 +29,7 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
   const assessments=['helpful','missed','outdated','incorrect','incomplete','irrelevant','bad_link','misapplied','neutral'];
   const interventions=['memory','association','curation','retrieval','guidance','upgrade'];
   const phrase=(k)=>labels[k]||k;
+  const fitName=key=>({applies:'适用',excluded:'条件不符',unknown:'条件未明'})[key];
   const hint=msg=>text('p',msg,'muted');
   const short=v=>v.slice(0,8);
   const total=obj=>Object.values(obj).reduce((a,b)=>a+b,0);
@@ -55,6 +56,19 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
   const prompt=r=>r.prompt||r.taskTitle||r.reportedTask;
 
   $('usageJump').onclick=()=>$('usageSummary').scrollIntoView({block:'start'});
+  $('usageChanges').onclick=()=>{
+    const learning=$('usageLearning');
+    learning.open=true;
+    learning.querySelector('summary').focus();
+    learning.scrollIntoView({block:'start'});
+  };
+  $('usageFirstSearch').onclick=()=>run(async()=>{
+    await show('search');
+    if(state.view==='search'){
+      $('query').focus();
+      $('query').scrollIntoView({block:'center'});
+    }
+  });
   $('usageBack').onclick=()=>$('usageInbox').scrollIntoView({block:'start'});
 
   function scene(facts,limit=12){
@@ -82,19 +96,31 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     }catch{if(version===attentionVersion)attentionCount(0);}
   }
   async function readyCases(){filters.value='ready';await show('usage');}
+  $('jumpToFeedback').onclick=()=>{
+    const feedback=$('searchFeedback');
+    feedback.querySelector('select,button')?.focus({preventScroll:true});
+    feedback.scrollIntoView({block:'center'});
+  };
   function search(pages){
     episodeUI.search(pages);
     const version=++searchVersion;
     const box=$('searchFeedback');
     box.replaceChildren();box.hidden=!pages.length;
+    $('jumpToFeedback').hidden=pages.length<2&&(pages[0]?.results.length??0)<4;
     if(!pages.length)return;
     const picker=document.createElement('select');
     picker.setAttribute('aria-label','要反馈的检索页');
     pages.forEach((page,i)=>picker.append(new Option('第 '+(i+1)+' 页 · '+page.results.length+' 条',page.recallId)));
-    picker.value=pages.at(-1).recallId;
-    box.append(text('span',pages.at(-1).results.length?'这次回忆帮上忙了吗？':'原本应该找到记忆吗？'));
+    picker.selectedIndex=pages.length-1;
+    const question=text('span','');
+    picker.onchange=()=>{
+      question.textContent=pages[picker.selectedIndex].results.length?'这次回忆帮上忙了吗？':'原本应该找到记忆吗？';
+    };
+    picker.onchange();box.append(question);
     if(pages.length>1)box.append(picker);
     box.append(button('评价这次检索',()=>inspect(picker.value)),button('跟进与复验',()=>show('usage'),'text-btn'));
+    // Rechecks are for the search as a whole. Continuations can be rated
+    // individually above but the server only accepts an initial receipt here.
     const recallId=pages[0].recallId;
     if(!recallId)return;
     // Hints must never delay, invalidate or replace a delivered search page.
@@ -152,7 +178,10 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     choices.push(new Option('升级前 · 版本未知','legacy'));
     build.replaceChildren(...choices);build.value=data.report.build;
     ++attentionVersion;attentionCount(data.queue.ready);
-    $('usageQueue').replaceChildren(...['suggested','open','waiting','ready','verified'].map(key=>{
+    const focus=button('优先回看',async()=>{filters.value='focus';await list();});
+    focus.setAttribute('aria-pressed',String(filters.value==='focus'));
+    focus.dataset.filter='focus';
+    $('usageQueue').replaceChildren(focus,...['suggested','open','waiting','ready','verified'].map(key=>{
       const b=button(phrase(key)+' '+data.queue[key],async()=>{filters.value=key;await list();});
       b.dataset.filter=key;b.dataset.count=String(data.queue[key]);b.setAttribute('aria-pressed',String(key===filters.value));return b;
     }));
@@ -263,12 +292,19 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     $('usagePurposeRow').hidden=!annotated;
     if(!annotated)purpose.value='';
     $('usageMore').hidden=true;
-    if(!more){before=undefined;container.replaceChildren();impactRows.clear();}
+    if(!more){
+      before=undefined;
+      $('usageStart').hidden=true;
+      container.replaceChildren(hint('正在读取检索记录…'));
+      impactRows.clear();
+    }
     for(const b of $('usageQueue').children)b.setAttribute('aria-pressed',String(b.dataset.filter===filter));
     $('usageInboxHint').textContent=({
-      declined:'请判断拒用是否合理。记忆可能准确，但适用于不同环境。',
+      recent:'评价可选。优先回看会合并同版疑点。查看所有提醒时请选「Agent 提醒」。',
+      focus:'同一版本的同类疑点只列最近一次。另列执行与复核对适用条件判断相反、尚未评价的记录。原报告均保留。',
+      declined:'记忆可能准确，但不适合当时的环境。未采用本身无需处理。',
       annotated:'按检索查看你标记的作用。同一条记忆可以有多种作用，未标记的情况留作未知。',
-      suggested:'这些检索有 Agent 提出的待核线索。请先核实来源和实际影响，再单独处理每条线索。',
+      suggested:'这里保留 Agent 的全部待核线索。可以只看重要的几条，核对来源和实际影响。',
       curator:'这里列出已交给整理角色的回执。整理建议与用户评价分别保存。',
       experiences:'这些检索留下了待核实的经历。打开后在「回忆依据与补读」中复核，确认线索、原件和使用条件再启用。',
       connections:'这些原件通过有向连接找到，Agent 已说明是否采用。打开后查看「回忆依据与补读」，核实连接有无帮助。未采用不必扣分。',
@@ -278,17 +314,35 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
       recurred:'最近一次复验仍有问题。对照当时的任务和原文，实施改动后再登记，保留之前的复验结果。',
       verified:'遇到相似任务时，选择新的检索记录，核对改动是否持续有效或发生复发。',
       empty:'没有返回结果本身不代表漏召回。只有实际缺失时才标记问题。'
-    })[filter]||'检索词与会话 ID 仅保存在本机，不进入开发反馈。信息不足时可以暂不评价。';
+    })[filter]||'开发反馈不含检索词和会话 ID。';
+    if($('usageCompareReads').checked)$('usageInboxHint').textContent+=' 只标出能核实的补读，重读可能有必要。';
     $('usageClear').hidden=!searchTerm;
-    const data=await send({action:'list',filter,before,search:searchTerm||undefined,
-      ...(annotated&&requestedPurpose?{purpose:requestedPurpose}:{})});
+    let data;
+    try{
+      data=await send({action:'list',filter,before,search:searchTerm||undefined,
+        ...($('usageCompareReads').checked?{compareReads:true}:{}),
+        ...(annotated&&requestedPurpose?{purpose:requestedPurpose}:{})});
+    }catch(error){
+      if(version!==listRequest)return;
+      if(more)$('usageMore').hidden=false;
+      else{
+        const issue=empty('检索记录暂时无法读取',error.message);
+        issue.append(button('重新读取',()=>list(false,requestedPurpose)));
+        container.replaceChildren(issue);
+      }
+      throw error;
+    }
     if(version!==listRequest)return;
+    if(!more)container.replaceChildren();
     if(annotated&&!more){
       purpose.replaceChildren(new Option('全部作用',''),...Object.entries(data.impactOptions).map(([key,opt])=>new Option(opt.label,key)));
       purpose.value=requestedPurpose;
     }
     if(!data.rows.length&&!more&&searchTerm){
-      container.append(empty('没有找到匹配的记录','可调整筛选或缩短关键词。旧回执可能没有保存搜索词。'));return;
+      const none=empty('没有找到匹配的记录','可调整筛选或缩短关键词。旧回执可能没有保存搜索词。');
+      none.append(button('修改关键词',()=>{$('usageSearch').focus();$('usageSearch').select();}));
+      container.append(none);
+      return;
     }
     if(!data.rows.length&&!more&&annotated){
       container.append(empty(requestedPurpose?'没有这个作用的标记':'还没有作用标记',
@@ -296,10 +350,15 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
         button('查看最近检索',()=>{filters.value='recent';return list();}));
       return;
     }
-    if(!data.rows.length&&!more)container.append(empty(filter==='recent'?'还没有可评价的检索':'当前没有此类记录',
-      filter==='recent'?'完成一次搜索或任务简报后，在这里查看。':'可切换筛选条件查看其他记录。'));
-    if(!data.rows.length&&!more&&filter==='recent')
-      container.append(button('去搜索记忆',()=>show('search')));
+    if(!data.rows.length&&!more){
+      if(filter==='recent')$('usageStart').hidden=false;
+      else{
+        const none=empty('当前没有此类记录','可以查看其他检索，或等下次有新记录时再来。');
+        none.append(button('查看全部记录',()=>{filters.value='recent';return list();}));
+        container.append(none);
+      }
+      return;
+    }
     for(const r of data.rows){
       const item=text('article','','usage-record'),left=text('div'),impact=text('div','','usage-impact');
       const task=r.taskTitle||r.reportedTask,manual=r.channel==='manual';
@@ -316,8 +375,21 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
         meta.append(document.createTextNode(' · '+sourceLabel(r.sessionSource)+' '+r.sessionId));
       }
       left.append(meta);
+      if(r.reread){
+        const {basis,count,forms,withAdded}=r.reread;
+        const changes=describeForms(forms);
+        if(withAdded)changes.push(withAdded+' 条补充了信息');
+        const line=text('div',changes.join(' · '),'usage-read-fields');
+        line.append(hint(comparisonScope(basis)+' · 对照此前 '+count+' 次回执'));
+        left.append(line);
+      }
       const badges=text('div','','row');
-      if(r.suggestions)badges.append(text('span',r.suggestions+' 条建议待核','usage-flag'));
+      for(const item of r.focusReasons||[]){
+        const why={incorrect:'疑似有误',outdated:'可能过期',disagreement:'适用条件判断相反'}[item.issue];
+        const count=item.receipts>1?' · 同版 '+item.receipts+' 次检索':'';
+        badges.append(text('span','第 '+item.position+' 条 · '+why+count,'usage-flag'));
+      }
+      if(r.suggestions&&!r.focusReasons)badges.append(text('span',r.suggestions+' 条建议','usage-flag'));
       if(r.curator)badges.append(text('span','整理角色 · '+phrase(r.curator),'usage-tag'));
       if(!manual&&r.verdict)badges.append(text('span',phrase(r.verdict),'usage-tag'));
       if(badges.childElementCount)impact.append(badges);
@@ -325,14 +397,17 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
         const observed=text('div','','row');
         impactBadges(observed,r.impact);impact.append(observed);impactRows.set(r.recallId,observed);
       }
-      if(r.example?.reason){
+      // An arbitrary example can point at a different memory from the flagged one.
+      if(r.example?.reason&&(!r.focusReasons||r.returned===1)){
         const line=text('p','','usage-reason');
         line.append(text('b',r.example.disposition==='rejected'?'未采用 · ':'已采用 · '),document.createTextNode(r.example.reason));
         impact.append(line);
       }
       if(r.used||r.rejected||r.unassessed)impact.append(hint(summary({used:r.used,rejected:r.rejected,unassessed:r.unassessed})));
       else if(!r.verdict)impact.append(hint(r.returned?'尚无逐条反馈，请对照实际任务。':'没有返回记忆，请核实是否有遗漏。'));
-      const action=button(r.rootId?'跟进记录':'查看并评价',()=>inspect(r.recallId||r.rootId),r.suggestions?'primary':'');
+      const pinpoint=r.focusReasons?{position:r.focusReasons[0].position}:undefined;
+      const action=button(r.rootId?'跟进记录':pinpoint?'查看疑点':'查看并评价',
+        ()=>inspect(r.recallId||r.rootId,undefined,pinpoint),r.suggestions||pinpoint?'primary':'');
       item.append(left,impact,action);container.append(item);
     }
     before=data.before;$('usageMore').hidden=!before;
@@ -372,9 +447,38 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     return box;
   }
 
-  function callContext(data){
+  const readLabels={first:'此前回执中未出现',version:'版本变化',toFull:'首次补全正文',
+    sameFull:'同版全文再次返回',afterFull:'曾返回全文，本次仅部分',partial:'仅返回部分内容'};
+  const fieldLabels={sourceRefs:'来源信息',dates:'有效期',sourceWindows:'指定日期与有效期的对照',profiles:'适用条件',
+    unknowns:'待核实事项',freshness:'时效提醒',episodeUse:'经历用途',check:'关联条件',lead:'关联线索'};
+  const comparisonScope=basis=>basis==='run'?'同一次执行':basis==='task'?'同一任务':'同一会话，任务未确认';
+  const describeForms=forms=>Object.entries(readLabels).flatMap(([key,label])=>forms[key]?[label+' '+forms[key]+' 条']:[]);
+  function readComparison(progress,records){
+    const {count,basis,items}=progress;
+    const box=text('section','','usage-read-comparison usage-delivery');
+    const row=text('div','','between');
+    row.append(text('strong','这次检索有什么变化'));
+    if(records)row.append(button('逐条核对',()=>{
+      records.open=true;
+      records.querySelector('summary').focus({preventScroll:true});
+      records.scrollIntoView({block:'start'});
+    },'text-btn'));
+    const scope=comparisonScope(basis),forms={};
+    for(const item of items)forms[item.text]=(forms[item.text]||0)+1;
+    const changes=describeForms(forms);
+    const fields=new Set(items.flatMap(o=>o.added||[]).map(k=>fieldLabels[k]));
+    box.append(row,hint(scope+' · 对照相同范围内此前 '+count+' 次回执'),text('p',changes.join(' · ')));
+    if(fields.size)box.append(text('p','同版记忆这次补充了'+[...fields].join('、')+'。','usage-read-fields'));
+    box.append(hint('只比较可核实的返回内容。回执顺序不代表 Agent 阅读顺序，重读也可能是在核实。'));
+    return box;
+  }
+
+  function callContext(data,records){
     const {receipt:r,context:c}=data,box=text('section','','usage-context');
-    if(!c)return box;
+    if(!c){
+      box.append(hint('这次检索没有留存任务或会话信息。可以暂不评价。'));
+      return box;
+    }
     const input=c.input||{},f=c.focus;
     const task=input.task||(r.channel==='brief'&&!f?.id?input.query:undefined);
     const title=f?.title||task||c.tasks.find(t=>t.task)?.task;
@@ -387,7 +491,11 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     }else if(input.nodeId)box.append(heading('起点记忆',input.nodeId));
     else box.append(hint('该回执没有留存原始检索词。'));
     if(input.situation?.length)box.append(scene(input.situation));
-    if(!title&&!input.situation?.length)box.append(hint('没有记录任务或使用情境。若无法从会话判断，可以暂不评价。'));
+    const assumptions=text('div','','usage-assumptions');
+    assumptions.hidden=true;
+    box.append(assumptions);
+    if(data.progress)box.append(readComparison(data.progress,records));
+    if(!title&&!input.situation?.length)box.append(hint('缺少明确的任务或现场条件。若无法从会话判断，可以暂不评价。'));
     for(const t of c.tasks)box.append(heading('Agent 报告',phrase(t.outcome)+(t.task&&t.task!==title?' · '+t.task:'')));
     if(c.moreTasks)box.append(hint('只展示最近 8 份任务报告。'));
     if(data.delivery)box.append(deliverySummary(data.delivery));
@@ -458,7 +566,7 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     for(const e of p.entries){
       const parts=e.withheld?['未共享原始事件片段']:[
         e.preview?(e.representation==='summary'?'摘要 · ':'原文 · ')+e.preview:'无可核实片段',
-        e.context&&'报告情境 · '+e.context,e.reason&&'报告理由 · '+e.reason];
+        e.checkedAction&&'核对操作 · '+e.checkedAction,e.context&&'报告情境 · '+e.context,e.reason&&'报告理由 · '+e.reason];
       block.append(heading('第 '+e.position+' 条 · '+(p.conditionsOnly?'待核对条件':e.disposition?phrase(e.disposition):'无反馈'),parts.filter(Boolean).join('\n')));
     }
     if(p.returned>p.entries.length)block.append(hint('共有 '+p.returned+' 条，仅分享列出的 '+p.entries.length+' 条。优先保留有明确判断的记忆。'));
@@ -472,6 +580,10 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     box.dataset.alignment=check.alignment;
     const fit={applies:'适用',excluded:'不适用',unknown:'证据不足'}[check.fit];
     box.append(text('strong','第 '+check.position+' 条 · '+choice+' · 角色判断'+fit));
+    if(check.checkedAction)box.append(hint('核对操作 · '+check.checkedAction));
+    if(check.reportedFit)box.append(hint('执行角色自报 · '+fitName(check.reportedFit)+'　整理角色复核 · '+fitName(check.fit)));
+    if(check.reportedFit&&check.reportedFit!=='unknown'&&check.fit!=='unknown'&&check.reportedFit!==check.fit)
+      box.append(hint('两者判断相反。请核对各自依据的条件与例外，保留有用的反例。'));
     if(check.fit==='unknown'){
       const step={version:'原件已变化或不可读，请核对当时版本。',
         withheld:'这次没有分享原始片段，可先在本机核对。',
@@ -484,7 +596,7 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     }
     const source={context:'Agent 报告的情境',reason:'Agent 报告的理由',situation:'检索条件 · '+check.key}[check.via];
     box.append(heading(check.whole?'记忆原文':'原文摘引',check.condition),heading(source,check.fact));
-    if(check.alignment==='conflict')box.append(hint('条件可能不满足却采用了。请先核对是否另有例外。'));
+    if(check.alignment==='conflict')box.append(hint('条件可能不满足。这条记忆也可能帮助避开了不适用的做法，请对照实际操作。'));
     if(check.alignment==='ask')box.append(hint('条件可能满足。请查看是否因别的约束未采用。'));
     return box;
   }
@@ -764,7 +876,11 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
   function decisions(data,attach,focus){
     const panel=text('section','','usage-decisions');
     const marked=data.entries.filter(n=>n.id&&(n.disposition==='used'||n.disposition==='rejected'));
-    const target=focus&&data.entries.find(n=>n.id&&n.id===focus.id&&n.version!=null&&n.version===focus.version);
+    // Positions belong to this immutable receipt. Other views use exact
+    // memory/version pairs when linking in from a different receipt.
+    const pinpoint=focus?.position!=null&&focus.id==null;
+    const target=focus&&data.entries.find(n=>n.id&&n.version!=null&&
+      (pinpoint?n.position===focus.position:n.id===focus.id&&n.version===focus.version));
     const term=state.view==='usage'&&searchTerm.toLowerCase();
     const matched=term&&marked.find(n=>n.reason?.toLowerCase().includes(term));
     const active=new Map((data.impacts||[]).filter(i=>Object.keys(i.marks).length).map(i=>[i.id,i]));
@@ -778,7 +894,7 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
       panel.append(hint(data.receipt.returned?'尚无逐条采用说明。请对照返回内容和实际工作，单凭检索命中无法判断帮助。':'这次没有返回记忆。确认存在该找的材料时，再标记漏查。'));
       return panel;
     }
-    panel.append(text('h3',target?'从复盘定位的记忆':'哪些记忆影响了这次工作？'));
+    panel.append(text('h3',target?(pinpoint?'本次优先核对的记忆':'从复盘定位的记忆'):'哪些记忆影响了这次工作？'));
     const examples=['rejected','used'].map(k=>marked.find(n=>n.disposition===k));
     const picks=[...new Set([target,selected[0],matched,...examples].filter(Boolean))];
     for(const n of picks){
@@ -786,8 +902,11 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
       box.dataset.choice=n.disposition||'unassessed';
       const row=text('div','','row');
       const choice=n.disposition==='used'?'Agent 已采用':n.disposition==='rejected'?'Agent 未采用':'Agent 未说明选择';
-      row.append(text('b',choice),text('span',(n===target?'复盘所选 · ':'')+'第 '+n.position+' 条','muted'));
+      row.append(text('b',choice),text('span',(n===target?(pinpoint?'优先核对 · ':'复盘所选 · '):'')+'第 '+n.position+' 条','muted'));
+      if(n.fit)row.append(text('span','本次'+fitName(n.fit),'usage-tag'));
       box.append(row);
+      if(n.checkedAction)box.append(hint('核对操作 · '+n.checkedAction));
+      if(n.fit==='excluded'&&n.disposition==='used')box.append(hint('可能采纳了提醒，从而避开不适用的操作。'));
       if(n.reason)box.append(text('p',n.reason,'usage-record-text'));
       if(n.context)box.append(hint('报告中的情境 · '+n.context));
       if(n.preview)box.append(text('p',(n.representation==='summary'?'记忆摘要 · ':n.representation==='excerpts'?'原文片段 · ':'记忆原文 · ')+n.preview,'usage-quote'));
@@ -821,8 +940,15 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
       if(n.id)row.append(button('查看 '+short(n.id)+(n.changed?' · 已变化':''),()=>openMemory(n.id)));
       else row.append(hint('已移除或不可读'));
       sample.append(row);
+      const change=data.progress?.items.find(item=>item.position===i+1);
+      if(change){
+        const fields=change.added?.map(k=>fieldLabels[k]);
+        sample.append(text('p',readLabels[change.text]+(fields?.length?' · 补充了'+fields.join('、'):''),'usage-read-fields'));
+      }
       if(n.preview)sample.append(text('p',n.preview,'usage-record-text'));
       else if(n.id)sample.append(hint(n.changed?'版本已变化，无法还原当时交付的内容。':'未保留可验证的片段。'));
+      if(n.checkedAction)sample.append(hint('核对操作 · '+n.checkedAction));
+      if(n.fit)sample.append(hint('当时的适用性 · '+fitName(n.fit)));
       if(n.reason)sample.append(hint('判断依据 · '+n.reason));
       if(n.context)sample.append(heading('使用情境',n.context));
       attach?.(sample,n);
@@ -892,28 +1018,37 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     if(v!==detailRequest)return;
     const {receipt:r,events,state:phase}=data;
     const rootId=r.rootId||recallId,last=events.at(-1),expected=last?.id;
-    $('usageTitle').textContent='使用反馈 · '+phrase(phase);
+    $('usageTitle').textContent='使用反馈 · '+(phase==='new'?'待评价（可选）':phrase(phase));
     const head=text('div','','between');
     head.append(hint(describe(r)));
     const actionsBar=text('div','','row');
     const openReview=button('请角色复核',jumpToCurator,'text-btn');
     if(r.recallId)actionsBar.append(openReview);
-    if(phase==='new')actionsBar.append(button('前往评价',()=>$('usageVerdict')?.focus(),'text-btn'));
+    if(phase==='new')actionsBar.append(button('前往评价',()=>{
+      $('usageVerdict')?.focus({preventScroll:true});
+      $('usageRateHeading')?.scrollIntoView({block:'start'});
+    },'text-btn'));
     if(actionsBar.childElementCount)head.append(actionsBar);
     body.replaceChildren(head);
     if(r.rootId&&r.rootId!==r.recallId&&r.recallId)body.append(button('查看最初报告的问题',()=>inspect(r.rootId),'text-btn'));
+    const review=r.recallId?text('div','','usage-work'):body;
     if(r.recallId){
+      const pair=text('div','','usage-pair');
       const attach=impactEditor(data,v),records=evidence(data,attach);
+      const context=callContext(data,records);
+      context.setAttribute('aria-label','检索时的任务与条件');
+      pair.append(context,review);
+      body.append(pair);
       records.open=r.returned>0&&r.returned<=4&&!r.used&&!r.rejected&&!focus&&!data.impacts?.some(i=>Object.keys(i.marks).length);
-      body.append(callContext(data),decisions(data,attach,focus));
+      review.append(decisions(data,attach,focus));
       if(data.impacts?.length)actionsBar.append(button('查看逐条作用',()=>{
         records.open=true;
         const entry=records.querySelector('.usage-observation summary');
         if(entry){entry.focus({preventScroll:true});entry.scrollIntoView({block:'center'});}
       },'text-btn'));
-      if(data.signals.length)body.append(signals(data));
-      if(r.returned)body.append(records);
-      body.append(episodeUI.receipt(r.recallId,data.context?.input?.situation,scene,data.entries),
+      if(data.signals.length)review.append(signals(data));
+      if(r.returned)review.append(records);
+      review.append(episodeUI.receipt(r.recallId,data.context?.input?.situation,scene,data.entries,context.querySelector('.usage-assumptions')),
         mountCurator(r.recallId,data.review,openReview,v));
     }
     if(events.length){
@@ -932,7 +1067,7 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
         }
         history.append(line);
       }
-      body.append(history);
+      review.append(history);
     }
     const input=document.createElement('textarea');
     input.maxLength=240;input.rows=2;input.placeholder='选填。简述任务、影响或改动，不要填写密钥或对话原文。';
@@ -956,7 +1091,8 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     };
     if(phase==='new'){
       const verdict=fixed(r.returned?assessments:['missed','neutral']);verdict.id='usageVerdict';
-      body.append(text('h3','你会怎样评价这次检索？'),field('对实际工作的影响',verdict),field('本地备注',input),
+      const heading=text('h3','你会怎样评价这次检索？');heading.id='usageRateHeading';
+      review.append(heading,field('对实际工作的影响',verdict),field('本地备注',input),
         hint('如果这是为旧问题做的复验，请从「待复验」中选择这次检索，保留这条回执。'),
         button('记录评价',()=>{
           if(!verdict.value)throw Error('请先选择对任务的影响。');
@@ -965,7 +1101,7 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     }else if(phase==='waiting'||phase==='verified'){
       const prompt=phase==='waiting'?'选择改动后的相似任务':'再次核对是否持续有效';
       const chooser=text('div','','usage-chooser');
-      body.append(text('h3',prompt),hint('需要同一读取范围、尚未评价的新检索首页。相似性和实际帮助由你核实。'),chooser);
+      review.append(text('h3',prompt),hint('需要同一读取范围、尚未评价的新检索首页。相似性和实际帮助由你核实。'),chooser);
       await followups(chooser,rootId,expected,phase,save,input,()=>v===detailRequest,preferred,data);
       if(v!==detailRequest)return;
     }
@@ -979,13 +1115,13 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
         if(!change.value)throw Error('请选择已经完成的改动。');
         return save('change',{applied:true,value:change.value});
       },'primary'));
-      body.append(block,button('暂时搁置',()=>save('dismiss'),'text-btn'));
+      review.append(block,button('暂时搁置',()=>save('dismiss'),'text-btn'));
     }
-    if(last)body.append(button('清除本问题的人工反馈',async()=>{
+    if(last)review.append(button('清除本问题的人工反馈',async()=>{
       if(await confirm('删除本问题及复验检索的作用标记、评价、备注、改动和复验历史。原检索、Agent 报告和记忆内容会保留。',{title:'清除这组反馈？',accept:'确认清除',danger:true}))
         await save('forget',{confirmed:true});
     },'text-btn'));
-    body.append(hint('构建 '+short(r.buildId)+' · 反馈仅保存在这台服务上。'));
+    review.append(hint('构建 '+short(r.buildId)+' · 反馈仅保存在这台服务上。'));
     if(!dialog.open)dialog.showModal();
     body.scrollTop=0;
   }
@@ -1118,7 +1254,7 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
       const result=await send({action:'detail',itemId:recallId});
       if(!current()||picker.value!==recallId||n!==reading)return;
       const records=evidence(result);records.open=true;
-      details.replaceChildren(compareUse(original,result,reminder),hint('检索构建 '+short(result.receipt.buildId)),callContext(result),records);
+      details.replaceChildren(compareUse(original,result,reminder),hint('检索构建 '+short(result.receipt.buildId)),callContext(result,records),records);
       canHelp=!!result.receipt.returned;same.disabled=false;enable();
     });
     box.append(refresh,form,content);
@@ -1127,6 +1263,7 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
   }
   function clear(){
     saving(false);
+    $('usageCompareReads').checked=false;
     changedImpacts=false;impactRows.clear();purpose.value='';$('usagePurposeRow').hidden=true;
     window.removeEventListener('message',receive);
     pendingReview=undefined;episodeUI.clear();
@@ -1136,7 +1273,7 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
     for(const node of [dialog,$('usagePreview')])if(node.open)node.close();
     for(const id of ['usageMetrics','usageRows','usageBreakdown','usageQueue','usageJson','usageDetail','usageFollowups'])$(id).replaceChildren();
     build.replaceChildren(new Option('全部版本','all'));
-    $('usageExport').disabled=true;$('usageMore').hidden=true;search([]);
+    $('usageExport').disabled=true;$('usageMore').hidden=true;$('usageStart').hidden=true;search([]);
   }
   dialog.addEventListener('cancel',e=>{if(dialog.dataset.saving==='true')e.preventDefault();});
   dialog.addEventListener('close',()=>{
@@ -1162,7 +1299,7 @@ window.MindPondFeedback = function ({$,api,run,show,episodeUI,openMemory,locate,
   $('usageGap').onclick=reportGap;
   $('usageRefresh').onclick=()=>run(load,$('usageRefresh'));
   $('usageMore').onclick=()=>run(()=>list(true),$('usageMore'));
-  filters.onchange=purpose.onchange=()=>run(()=>list());
+  filters.onchange=purpose.onchange=$('usageCompareReads').onchange=()=>run(()=>list());
   $('usageDays').onchange=build.onchange=()=>run(metrics);
   $('usageExport').onclick=()=>{
     if(!report)return;

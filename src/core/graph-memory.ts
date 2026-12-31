@@ -1,8 +1,10 @@
 import {afterOrganization,beforeOrganization,checkHints,checkSuggestion,episodeHints} from './episodes/organization.js';
 import {initializeEpisodes} from './episodes/schema.js';
+import {assumptions,environmentSchema,planSearch,searchState,type EnvironmentMode,type Situated} from './episodes/environment.js';
+import {fieldTables} from './episodes/fields.js';
 import {EpisodeStore} from './episodes/store.js';
 import {EpisodeManagement,type EpisodeResult} from './episodes/management.js';
-import {EpisodeRetrieval,episodePage,allowed as episodeAllowed} from './episodes/retrieve.js';
+import {EpisodeRetrieval,episodePage,interpretations,allowed as episodeAllowed} from './episodes/retrieve.js';
 import {EpisodeLedger,type Grants} from './episodes/ledger.js';
 import {Supplements,type SupplementInput,type Metadata as EpisodeMetadata} from './episodes/supplement.js';
 import {normalizeSituation,type EpisodeCommand} from './episodes/model.js';
@@ -384,15 +386,16 @@ export class GraphMemory {
     await this.offices.init();
     this.roles=this.coordinator.service(new RoleStore(this.db,work=>this.growthWrite(work),this.offices,this.clock),['connectionRequest','activate','connect','disconnect','fenceRole','init','migrateModel','application','sync','identity','binding','review','configure','workingGuidance','deleteRole','deleteOffice','registry','state','configureOffice','link']);
     await this.roles.init();
+    await this.db.exec(environmentSchema+fieldTables);
     this.building=this.coordinator.service(new OfficeBuilding(this.db,work=>this.growthWrite(work),work=>this.coordinator.exclusive(work),this.roles,this.offices,this.clock),['init','directory','receive','message','container','snapshot','material','replay','pollWait']);
     await this.growthWrite(()=>this.building.init());
-    this.officeCollaboration=this.coordinator.service(new OfficeCollaboration(this.db,this,work=>this.growthWrite(work),this.dataPath,this.clock),['init','publish','records','handoffContext','relations','controls','requestControl','responsePage','boundResponse','layout','captureLayout','observations','permissions','impact','exportPage','operations']);
+    this.officeCollaboration=this.coordinator.service(new OfficeCollaboration(this.db,this,work=>this.growthWrite(work),this.dataPath,this.clock),['init','publish','records','handoffContext','relations','controls','readControl','requestControl','responsePage','boundResponse','layout','captureLayout','observations','permissions','impact','exportPage','operations']);
     await this.officeCollaboration.init();
     this.memoryOwners=this.coordinator.service(new MemoryOwners(this.db,this,work=>this.growthWrite(work)),['init','domain','role','owner','roles','issue','credential','nativeBinding','office','offices','context','ownerContext','policy','setPolicy','assertWritable','assertCloneMemoryWritable','roleBinding','present']);
     await this.memoryOwners.init();
     this.roleMemoryPermissions=this.coordinator.service(new RoleMemoryPermissions(this.db,work=>this.growthWrite(work),this.clock),['init','get','manage','authorize','directory','revoke','audit']);await this.roleMemoryPermissions.init();
     await this.roles.migrateModel();
-    this.roleContinuity=this.coordinator.service(new RoleContinuityStore(this.db,this,work=>this.growthWrite(work),this.clock),['init','workingReadScope','resume','assign','claim','execution','checkpoint','updateTask','tasks','history','archive']);
+    this.roleContinuity=this.coordinator.service(new RoleContinuityStore(this.db,this,work=>this.growthWrite(work),this.clock),['init','workingReadScope','resume','resumeUpdates','assign','claim','execution','checkpoint','updateTask','tasks','history','archive','hostCompaction','clearCompaction','reviewCompaction']);
     await this.roleContinuity.init();
     this.guidedTasks=this.coordinator.service(new OfficeGuidanceTasks(this.db,this,work=>this.growthWrite(work),this.clock,work=>this.coordinator.transaction(this.db!,work,'read')),['init','run','readTask','settings','attention','usage','console']);
     await this.guidedTasks.init();
@@ -3906,25 +3909,41 @@ export class GraphMemory {
     authorize?:()=>Promise<void>,
     defaultBudget?:number,
     channel:RecallChannel='api',
-    presentation:RecallDelivery & {concise?:boolean}={},
+    presentation:RecallDelivery & {concise?:boolean;environment?:EnvironmentMode}={},
   ) {
     query=normalizeSituation(query);
+    const mode=presentation.environment;
+    let state:Situated[typeof searchState];
+    if(mode&&mode!=='once'){
+      const prepare=()=>planSearch(this.episodes.s,query,mode,this.clock());
+      state=mode==='remember'
+        ?await this.growthWrite(async()=>{await authorize?.();return prepare();})
+        :await this.episodes.s.u.read(prepare);
+    }
+    if(state)query=Object.assign({...query} as Situated,{[searchState]:state});
     const {cursor,contextBudgetBytes,...scope}=query;
     const budget=contextBudgetBytes??defaultBudget;
     const {candidates,resultLimit}=await this.recallCandidates({...query,contextBudgetBytes:budget});
+    const pageScope=state?.fieldStamp?digest([!!presentation.concise,scope,state.fieldStamp]):
+      presentation.concise?digest(['concise',scope]):digest(scope);
     const {selected,results,contextBudget,nextCursor,remaining}=await assemblePresentedRecall(candidates,budget,resultLimit,present,
-      {cursor,scope:presentation.concise?digest(['concise',scope]):digest(scope),concise:presentation.concise,
+      {cursor,scope:state?.borrow&&candidates.some(hit=>hit.assumed)?digest([pageScope,state.basis]):pageScope,concise:presentation.concise,
        excerpts:query.view==='excerpts',cards:query.view==='compact'?await this.anchors.recallCards(candidates):undefined,
        query:[query.query,...(query.queries??[])].join(' '),softLimit:contextBudgetBytes===undefined&&defaultBudget!==undefined});
     const suggestions=evidenceNotes(selected);
     const recallId=await this.history.recordRecall(query,selected,authorize,results,channel,presentation,{tail:candidates});
-    return {recallId,results,...await this.episodeHint(recallId),...(results.some(r=>r.representation==='summary'||r.representation==='excerpts')?{expansionHint:EXPANSION_HINT}:{}),
+    const environment=state?.status;
+    const partial=results.some(r=>r.representation==='summary'||r.representation==='excerpts');
+    const check=presentation.concise&&!presentation.guidedTaskId&&selected.length&&!partial&&!cursor&&!nextCursor&&!contextBudget?.omitted.length;
+    return {recallId,...assumptions(selected,state),...interpretations(selected),results,...(environment?{environment}:{}),
+      ...(state?.verifyEnvironment?{verifyEnvironment:state.verifyEnvironment}:{}),
+      ...await this.episodeHint(recallId,check?{query,selected}:undefined),...(partial?{expansionHint:EXPANSION_HINT}:{}),
       nextCursor,remaining,retrieval:candidates.retrieval,...(suggestions.length?{suggestions}:{}),...(contextBudget?{contextBudget}:{})};
   }
 
-  private async episodeHint(recallId:string){
-    return process.env.MINDPOND_USAGE_CONTEXT!=='off'&&await this.db!.get('SELECT 1 FROM episode_reads WHERE id=?',[recallId])
-      ?{supplementAvailable:true}:{};
+  private async episodeHint(recallId:string,check?:{query:MemoryQuery;selected:SearchResult[]}){
+    if(process.env.MINDPOND_USAGE_CONTEXT==='off')return {};
+    return this.episodes.ranking.hint(recallId,check);
   }
 
   /** Only the trusted host supplies grants. The receipt narrows them again. */
@@ -3939,7 +3958,7 @@ export class GraphMemory {
   /** No management decision is available as a model argument. */
   async manageEpisodes<T extends EpisodeCommand>(input:T,actor:import('./trust.js').TrustedCallContext){
     if(!this.db)throw new Error('Database not initialized');
-    return new EpisodeManagement(this.episodes).run(input,actor) as Promise<EpisodeResult<T['action']>>;
+    return new EpisodeManagement(this.episodes,this.memoryOwners).run(input,actor) as Promise<EpisodeResult<T['action']>>;
   }
 
   private async recallCandidates(query:MemoryQuery) {
